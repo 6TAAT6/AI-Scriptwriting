@@ -21,13 +21,19 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
 
-      - name: Set up locked Python and Node toolchain
+      - name: Set up locked Python test environment
         id: pm
         uses: ./.github/actions/setup-pm
         with:
-          toolchain: all
+          toolchain: python
           extras: '[]'
           test-environment: 'true'
+
+      - name: Set up Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # 7.0.0
+        with:
+          node-version: '24'
+          cache: 'npm'
 
       - name: Link repo venv for server integration tests
         run: |
