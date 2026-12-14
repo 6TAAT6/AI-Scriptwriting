@@ -26,7 +26,7 @@ from hermes_state_common import (
     LEGACY_FTS_TRIGRAM_SQL, SCHEMA_SQL,
     SCHEMA_VERSION, _FTS_CJK_TRIGGERS, _FTS_TRIGGERS, _ephemeral_child_sql, _sql_json_extract, fts_rebuild_admission,
 )
-from hermes_state_fts import _drop_orphan_fts_shadow_tables
+from hermes_state_fts import _drop_orphan_fts_shadow_tables, _trigram_fts_config_enabled
 from hermes_state_holders import _read_proc_argv
 from hermes_state_search import _delete_meta, _meta_row
 from hermes_state_errors import is_sqlite_lock_error
@@ -49,6 +49,10 @@ _MESSAGE_UID_BACKFILL_DONE = "message_uid_backfill"
 _MESSAGE_UID_BACKFILL_CURSOR = "message_uid_backfill_id"
 _MESSAGE_UID_BACKFILL_CHUNK = 2000
 _MESSAGE_UID_BACKFILL_BUDGET_S = 1.0
+# is_model_only 物化回填与 sessions 列表列物化标记（均幂等分片、支持断点续跑）。
+_IS_MODEL_ONLY_BACKFILL_DONE = "is_model_only_backfill"
+_IS_MODEL_ONLY_BACKFILL_CURSOR = "is_model_only_backfill_id"
+_SESSIONS_LIST_MATERIALIZED_DONE = "sessions_list_materialized"
 
 
 def _holder_cmdline(pid: int) -> str:
@@ -264,7 +268,11 @@ class SessionSchemaMixin:
         # Re-apply current DDL (legacy vs v23 as _init_schema does) so CREATE TRIGGER installs OF variants.
         base_sql, trigram_sql = _FTS_DDL[legacy_layout]
         self._ensure_fts_schema(cursor, "messages_fts", base_sql)
-        self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
+        if self._should_maintain_trigram():
+            self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
+        else:
+            self._drop_trigram_fts_triggers(cursor)
+            self._trigram_available = False
         # Only recreate the CJK trigger this migration dropped. ``_ensure_fts_cjk_schema`` soft-fails
         # (never raises), so afterwards require a narrowed trigger or durable quarantine.
         if "messages_fts_cjk_update" in to_drop:
@@ -960,6 +968,18 @@ class SessionSchemaMixin:
             )
         except sqlite3.OperationalError as exc:
             logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
+        # 若旧库上的 idx_messages_display_page 尚未包含 is_model_only 列，先卸载旧索引再由 DEFERRED_INDEX_SQL 重建。
+        with contextlib.suppress(sqlite3.OperationalError):
+            idx_row = cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_display_page'"
+            ).fetchone()
+            if idx_row is not None and "is_model_only" not in (idx_row[0] or ""):
+                cursor.execute("DROP INDEX IF EXISTS idx_messages_display_page")
+            list_idx_row = cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_list_order'"
+            ).fetchone()
+            if list_idx_row is not None and "is_listable" not in (list_idx_row[0] or ""):
+                cursor.execute("DROP INDEX IF EXISTS idx_sessions_list_order")
         self._execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
 
         # Heal NULL ``active`` rows on every startup: older reconciler builds added ``active``
@@ -993,7 +1013,9 @@ class SessionSchemaMixin:
             cursor.executemany(
                 "INSERT OR IGNORE INTO state_meta (key, value) VALUES (?, ?)",
                 [("store_instance_id", str(uuid.uuid4())), ("store_created_at_utc", now_iso),
-                 (_MESSAGE_UID_BACKFILL_DONE, "1")],  # a fresh store has no legacy rows to backfill
+                 (_MESSAGE_UID_BACKFILL_DONE, "1"),
+                 (_IS_MODEL_ONLY_BACKFILL_DONE, "1"),
+                 (_SESSIONS_LIST_MATERIALIZED_DONE, "1")],  # 全新库无历史行待回填
             )
         else:
             self._run_data_migrations(cursor, row[0], fts5_available)
@@ -1059,6 +1081,8 @@ class SessionSchemaMixin:
             # v25: de-duplicate system prompt snapshots (old column stays a read fallback).
             self._dedupe_legacy_system_prompts(cursor)
         self._advance_message_uid_backfill(cursor)
+        self._advance_is_model_only_backfill(cursor)
+        self._backfill_sessions_list_columns(cursor)
         fts_migrations_complete = True
         if current_version < 30 and fts5_available:
             # v29: cron sessions leave the trigram substring index (they stay in the word index);
@@ -1135,6 +1159,134 @@ class SessionSchemaMixin:
         self.set_meta(_MESSAGE_UID_BACKFILL_DONE, "1", cursor=cursor)
         _delete_meta(cursor, _MESSAGE_UID_BACKFILL_CURSOR)
 
+    def _advance_is_model_only_backfill(self, cursor: sqlite3.Cursor) -> None:
+        """分片回填 messages.is_model_only，避免在 1.47 GB 大库上一次性全表锁写。"""
+        if _meta_row(cursor, _IS_MODEL_ONLY_BACKFILL_DONE) is not None:
+            return
+        from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+        row = _meta_row(cursor, _IS_MODEL_ONLY_BACKFILL_CURSOR)
+        done_through = int(row[0]) if row else 0
+        high = cursor.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
+        deadline = time.monotonic() + _MESSAGE_UID_BACKFILL_BUDGET_S
+        json_pred = f"COALESCE({_sql_json_extract('display_metadata', '$.' + MODEL_ONLY_DISPLAY_METADATA_KEY)}, 0) <> 0"
+        while done_through < high:
+            upper = done_through + _MESSAGE_UID_BACKFILL_CHUNK
+            cursor.execute(
+                f"UPDATE messages SET is_model_only = 1 "
+                f"WHERE id > ? AND id <= ? AND display_metadata IS NOT NULL "
+                f"AND is_model_only = 0 AND {json_pred}",
+                (done_through, upper),
+            )
+            done_through = upper
+            if done_through < high and time.monotonic() >= deadline:
+                self.set_meta(_IS_MODEL_ONLY_BACKFILL_CURSOR, str(done_through), cursor=cursor)
+                return
+        self.set_meta(_IS_MODEL_ONLY_BACKFILL_DONE, "1", cursor=cursor)
+        _delete_meta(cursor, _IS_MODEL_ONLY_BACKFILL_CURSOR)
+
+    def _backfill_sessions_list_columns(self, cursor: sqlite3.Cursor) -> None:
+        """幂等回填 sessions 的物化列表列（last_active_at / preview_text / is_listable / compression_root_id）。"""
+        if _meta_row(cursor, _SESSIONS_LIST_MATERIALIZED_DONE) is not None:
+            return
+        from hermes_state_common import (
+            _LISTABLE_CHILD_SQL,
+            _RESET_CHILD_SQL,
+            _shape_preview,
+            _sql_preview_raw,
+            _sql_session_last_active,
+        )
+        # 1. 回填 is_listable（与 list_sessions_rich 的 exclude_children=True 可见语义保持一致）。
+        cursor.execute(
+            f"""UPDATE sessions
+                SET is_listable = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM sessions s
+                        WHERE s.id = sessions.id
+                          AND {_LISTABLE_CHILD_SQL}
+                          AND {_sql_json_extract('s.model_config', '$._delegate_from')} IS NULL
+                    ) THEN 1
+                    ELSE 0
+                END
+                WHERE is_listable IS NULL"""
+        )
+        # 2. 一次性用递归 CTE 计算每个会话的压缩链根 ID（compression_root_id）。
+        cursor.execute(
+            f"""WITH RECURSIVE
+                roots(id) AS (
+                    SELECT s.id FROM sessions s
+                    WHERE s.parent_session_id IS NULL
+                       OR NOT EXISTS (
+                           SELECT 1 FROM sessions p
+                           WHERE p.id = s.parent_session_id
+                             AND p.end_reason = 'compression'
+                             AND {_sql_json_extract('s.model_config', '$._branched_from')} IS NULL
+                             AND {_sql_json_extract('s.model_config', '$._delegate_from')} IS NULL
+                             AND NOT ({_RESET_CHILD_SQL.format(a='s')})
+                             AND COALESCE(s.source, '') != 'tool'
+                       )
+                ),
+                chain(root_id, cur_id) AS (
+                    SELECT id, id FROM roots
+                    UNION
+                    SELECT c.root_id, child.id
+                    FROM chain c
+                    JOIN sessions parent ON parent.id = c.cur_id
+                    JOIN sessions child ON child.parent_session_id = c.cur_id
+                    WHERE parent.end_reason = 'compression'
+                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
+                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
+                      AND COALESCE(child.source, '') != 'tool'
+                )
+                UPDATE sessions
+                SET compression_root_id = COALESCE(
+                    (SELECT root_id FROM chain WHERE cur_id = sessions.id LIMIT 1),
+                    id
+                )
+                WHERE compression_root_id IS NULL"""
+        )
+        # 3. 回填 last_active_at 与 preview_text（按单条索引查询填充，空预览写 '' 以区分未回填 NULL）。
+        rows = cursor.execute(
+            f"""SELECT s.id,
+                       {_sql_session_last_active('s')} AS last_active,
+                       {_sql_preview_raw('s.id')}
+                FROM sessions s
+                WHERE s.last_active_at IS NULL OR s.preview_text IS NULL"""
+        ).fetchall()
+        if rows:
+            updates = [
+                (row[1], _shape_preview(row[2]), row[0])
+                for row in rows
+            ]
+            cursor.executemany(
+                "UPDATE sessions SET last_active_at = COALESCE(last_active_at, ?), "
+                "preview_text = COALESCE(preview_text, ?) WHERE id = ?",
+                updates,
+            )
+        # 4. 将压缩延续链末端及各段的最大 last_active_at 传播到根会话，确保 Top-K 索引排序与压缩链语义一致。
+        cursor.execute(
+            """UPDATE sessions
+               SET last_active_at = (
+                   SELECT MAX(c.last_active_at)
+                   FROM sessions c
+                   WHERE c.compression_root_id = sessions.id
+                     AND c.last_active_at IS NOT NULL
+               )
+               WHERE id IN (
+                   SELECT DISTINCT compression_root_id
+                   FROM sessions
+                   WHERE compression_root_id IS NOT NULL
+                     AND compression_root_id != id
+               )
+                 AND EXISTS (
+                     SELECT 1 FROM sessions c
+                     WHERE c.compression_root_id = sessions.id
+                       AND c.last_active_at IS NOT NULL
+                       AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+                 )"""
+        )
+        self.set_meta(_SESSIONS_LIST_MATERIALIZED_DONE, "1", cursor=cursor)
+
     def _migrate_v22_session_model_usage(self, cursor: sqlite3.Cursor) -> None:
         """v22: ``task`` joins the session_model_usage PRIMARY KEY ('' = main loop; aux calls
         named). SQLite cannot ALTER a PK, so rebuild; existing rows → task=''."""
@@ -1192,6 +1344,10 @@ class SessionSchemaMixin:
         except sqlite3.OperationalError:
             pass  # Index already exists
 
+    def _should_maintain_trigram(self) -> bool:
+        """当 ``sessions.trigram_fts=false`` 且 ``messages_fts_cjk`` 可用时跳过 trigram 写入。"""
+        return _trigram_fts_config_enabled() or not self._fts_cjk_available
+
     def _init_fts(self, cursor: sqlite3.Cursor) -> None:
         """Create/repair the FTS objects on an FTS5-capable runtime. The DDL runs even when the
         vtable exists so CREATE TRIGGER IF NOT EXISTS repairs trigger-only degradation.
@@ -1210,6 +1366,9 @@ class SessionSchemaMixin:
             if self._recover_stale_fts(cursor, legacy=legacy_fts):
                 # CJK was detached alongside the base indexes; its ensure path decides when it returns.
                 self._ensure_fts_cjk_schema(cursor)
+                if not self._should_maintain_trigram():
+                    self._drop_trigram_fts_triggers(cursor)
+                    self._trigram_available = False
             else:
                 self._fts_enabled = self._trigram_available = self._fts_cjk_available = False
         else:
@@ -1227,12 +1386,16 @@ class SessionSchemaMixin:
                 self._fts_enabled = self._ensure_fts_schema(cursor, "messages_fts", base_sql)
                 if not self._fts_enabled:
                     return
-                self._trigram_available = self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
+                if not legacy_fts:
+                    self._ensure_fts_cjk_schema(cursor)
+                if self._should_maintain_trigram():
+                    self._trigram_available = self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
+                else:
+                    self._drop_trigram_fts_triggers(cursor)
+                    self._trigram_available = False
                 self._rebuild_fts_indexes(
                     cursor, legacy=legacy_fts, include_trigram=self._trigram_available,
                 )
-                if not legacy_fts:
-                    self._ensure_fts_cjk_schema(cursor)
 
             if base_triggers_missing:
                 # The authority covers the whole first-publication sequence, not merely the final rebuild.
@@ -1241,20 +1404,24 @@ class SessionSchemaMixin:
                 self._run_admitted_startup_rebuild(cursor, ensure_and_rebuild)
             else:
                 self._fts_enabled = self._ensure_fts_schema(cursor, "messages_fts", base_sql)
+                if self._fts_enabled and not legacy_fts:
+                    # 先初始化 CJK 双字索引，再判断是否可按配置跳过 trigram 写入。
+                    self._ensure_fts_cjk_schema(cursor)
                 if self._fts_enabled:
-                    # Trigram is optional; without it CJK search falls back to LIKE.
-                    trigram_enabled = self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
-                    self._trigram_available = trigram_enabled
-                    if trigram_enabled and trigram_triggers_missing:
-                        self._run_admitted_startup_rebuild(
-                            cursor,
-                            lambda: self._rebuild_fts_indexes(
-                                cursor, legacy=legacy_fts, include_trigram=trigram_enabled,
-                            ),
-                        )
-            if self._fts_enabled and not legacy_fts and not base_triggers_missing:
-                # CJK-bigram index: strictly additive, gated on the loadable tokenizer.
-                self._ensure_fts_cjk_schema(cursor)
+                    if self._should_maintain_trigram():
+                        # Trigram is optional; without it CJK search falls back to LIKE.
+                        trigram_enabled = self._ensure_fts_schema(cursor, "messages_fts_trigram", trigram_sql)
+                        self._trigram_available = trigram_enabled
+                        if trigram_enabled and trigram_triggers_missing:
+                            self._run_admitted_startup_rebuild(
+                                cursor,
+                                lambda: self._rebuild_fts_indexes(
+                                    cursor, legacy=legacy_fts, include_trigram=trigram_enabled,
+                                ),
+                            )
+                    else:
+                        self._drop_trigram_fts_triggers(cursor)
+                        self._trigram_available = False
         # IF NOT EXISTS cannot rewrite pre-existing broad AFTER UPDATE triggers.
         if self._fts_enabled:
             self._migrate_broad_fts_update_triggers(cursor)

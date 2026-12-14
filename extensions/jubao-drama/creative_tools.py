@@ -106,7 +106,7 @@ def requirements_handler(args, **kwargs):
             # 本轮原话的提取在后台进行；等它完成后附到最新的一条格式/文风要求上。
             ledger.wait_pending(scope)
             # 先找格式要求，其次文风；“本次交付第几集”之类仅本轮的条目不承载细则。
-            items = [item for item in ledger.list_requirements(scope) if item["lifetime"] != "turn"]
+            items = [item for item in ledger.list_requirements(scope, session_id=session_id) if item["lifetime"] != "turn"]
             candidates = ([item for item in items if item["category"] == "format"]
                           or [item for item in items if item["category"] == "style"])
             if not candidates:
@@ -121,7 +121,7 @@ def requirements_handler(args, **kwargs):
         item = ledger.set_detail(scope, identifier, args.get("detail"))
         return _json({"ok": True, "requirement": {key: item[key] for key in ("id", "text", "category", "lasting", "detail")},
                       "next": "执行细则已附在用户这条要求上，之后每轮随要求清单提供；用户可在“创作资料 → 要求”中查看。"})
-    items = ledger.list_requirements(scope, include_inactive=bool(args.get("include_inactive")))
+    items = ledger.list_requirements(scope, include_inactive=bool(args.get("include_inactive")), session_id=session_id)
     return _json({"ok": True, "pending_extraction": ledger.extraction_pending(scope),
                   "requirements": [{key: item[key] for key in ("id", "text", "category", "lifetime", "lasting", "status", "pinned",
                                                                "quote", "constraint", "origin", "detail")} for item in items]})

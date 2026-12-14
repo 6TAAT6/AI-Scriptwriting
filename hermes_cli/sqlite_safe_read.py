@@ -221,11 +221,21 @@ def file_length_matches_header(conn: sqlite3.Connection) -> Optional[bool]:
         return None
 
 
+def _evict_idle_readonly_for(path: Path | str) -> None:
+    """在执行原始文件字节探测或取证备份前，先回收对应路径上仅处于空闲态的只读池句柄。"""
+    try:
+        from hermes_state_registry import evict_idle_readonly
+        evict_idle_readonly(path)
+    except Exception:
+        pass
+
+
 def read_header_bytes_preopen(path: Path | str, *, length: int = 100, force: bool = False) -> Optional[bytes]:
     """Read the first *length* bytes of *path* -- only when no connection is live. The ONLY
     sanctioned byte-level read of a database file, for first-open validation (real SQLite? zeroed?
     overwritten?). Check and open/read/close run together under ``_live_lock`` so a connection
     cannot be opened between deciding "nothing is live" and closing this descriptor."""
+    _evict_idle_readonly_for(path)
     with _live_lock:
         if not force and _live_main_key(_key(path)) is not None:
             logger.debug(
@@ -245,6 +255,7 @@ def offline_file_access(path: Path | str, *, what: str = "read"):
     """Hold the connection-lifecycle lock across a raw read of a database file: checking
     :func:`has_live_connection` and *then* doing raw I/O is a check/use race (a connection opened
     in between loses its POSIX locks to the raw ``close()``). Held only for the raw I/O."""
+    _evict_idle_readonly_for(path)
     with _live_lock:
         main = _live_main_key(_key(path))
         if main is not None:

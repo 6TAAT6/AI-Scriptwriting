@@ -218,9 +218,8 @@ def _in_process_catalog() -> dict[str, Any] | None:
     return None
 
 
-def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
-    """Parsed model catalog manifest, or ``{}`` on failure — never raises, so the CLI works offline
-    (callers treat a missing provider/model as "use the in-repo fallback")."""
+def get_catalog(*, force_refresh: bool = False, cache_only: bool = False) -> dict[str, Any]:
+    """解析模型目录清单；cache_only=True 时冷缓存直接返回空字典并在后台异步预热，不阻塞界面。"""
     cfg = _load_catalog_config()
     if not cfg["enabled"]:
         return {}
@@ -229,7 +228,6 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
     now = time.time()
     cache_key = str(_cache_path())
     if not force_refresh and now < _catalog_failure_until.get(cache_key, 0.0):
-        # Keep serving a stale/empty result during the cooldown.  No DNS or HTTP work is done.
         return _remember(disk_data, disk_mtime) if disk_data is not None else (_in_process_catalog() or {})
     disk_fresh = disk_data is not None and (now - disk_mtime) < ttl_seconds
 
@@ -238,11 +236,12 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
         if disk_fresh and cached is not None and disk_mtime == _catalog_cache_source_mtime:
             return cached
         if not disk_fresh:
-            # Stale-while-revalidate: serve the expired disk copy now and refresh off-thread so the
-            # /model picker (which calls this on every open) never blocks on the manifest fetch.
-            # Only a cold cache (no disk copy at all) still blocks.
             _spawn_catalog_swr_refresh(cfg["url"])
         return _remember(disk_data, disk_mtime)
+
+    if cache_only and not force_refresh:
+        _spawn_catalog_swr_refresh(cfg["url"])
+        return _in_process_catalog() or {}
 
     fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT)
     if fetched is not None:
@@ -301,9 +300,10 @@ def _block_of(manifest: dict[str, Any] | None, provider: str) -> dict[str, Any] 
     return block if isinstance(block, dict) else None
 
 
-def _get_provider_block(provider: str) -> dict[str, Any] | None:
-    """Return the provider's manifest block, respecting per-provider overrides."""
-    return _block_of(_fetch_provider_override(provider), provider) or _block_of(get_catalog(), provider)
+def _get_provider_block(provider: str, *, cache_only: bool = False) -> dict[str, Any] | None:
+    """返回指定供应商的目录块；cache_only=True 时跳过同步远程拉取。"""
+    override = None if cache_only else _fetch_provider_override(provider)
+    return _block_of(override, provider) or _block_of(get_catalog(cache_only=cache_only), provider)
 
 
 def _block_ids(block: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
@@ -318,9 +318,9 @@ def get_curated_openrouter_models() -> list[tuple[str, str]] | None:
     return [(mid, str(m.get("description") or "")) for mid, m in rows] or None
 
 
-def get_curated_nous_models() -> list[str] | None:
-    """Nous Portal's curated model ids from the manifest."""
-    return [mid for mid, _ in _block_ids(_get_provider_block("nous"))] or None
+def get_curated_nous_models(*, cache_only: bool = False) -> list[str] | None:
+    """返回 Nous Portal 精选模型 ID 列表；cache_only=True 时仅读本地缓存。"""
+    return [mid for mid, _ in _block_ids(_get_provider_block("nous", cache_only=cache_only))] or None
 
 
 def _default_model_from_block(block: dict[str, Any] | None) -> str | None:

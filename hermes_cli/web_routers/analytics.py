@@ -5,6 +5,7 @@ Extracted from ``hermes_cli.web_server``; app state and helpers are late-bound t
 """
 
 import asyncio
+import functools
 import time
 from typing import Any, Dict, List, Optional
 
@@ -13,9 +14,13 @@ from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli.config import get_config_path, read_raw_config
 from hermes_cli.web_deps import late
+from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli.web_routers._common import corrupt_store_as_status
 from hermes_cli.web_server_profiles import (
     _approval_mode_of, _aux_task_summary, _aux_usage_rows, _broadcast_gateway_session_info, _is_other_profile, _merge_aux_into_by_model,
+)
+from hermes_cli.web_server_sessions import (
+    _db_read_cache_get, _db_read_cache_identity, _db_read_cache_put,
 )
 from hermes_cli.web_models import RawConfigUpdate
 
@@ -81,6 +86,11 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
 
     db = _open_session_db_for_profile(profile, read_only=True)
     try:
+        db_ident = _db_read_cache_identity(db)
+        cache_key = ("analytics_usage", db_ident, int(days)) if db_ident is not None else None
+        cached = _db_read_cache_get(cache_key)
+        if cached is not None:
+            return cached
         cutoff = time.time() - (days * 86400)
         # Local calendar day, per-row (DST-correct), the same day /insights uses (agent/insights.py).
         daily = _rows(db, """
@@ -128,7 +138,7 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
         """, cutoff)[0]
         usage = InsightsEngine(db).get_usage_breakdown(days=days)
 
-        return {
+        payload = {
             "daily": daily,
             "by_model": by_model,
             "by_task": _aux_task_summary(aux_rows),  # "what is compression costing me"
@@ -137,8 +147,17 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             "skills": usage["skills"],
             "tools": usage["tools"],  # per-tool-name counts; desktop aggregates per toolset
         }
+        _db_read_cache_put(cache_key, payload)
+        return payload
     finally:
         db.close()
+
+
+def _run_usage_analytics_coalesced(days: int = 30, profile: Optional[str] = None):
+    return _get_usage_analytics(days, profile)
+
+
+_coalesced_usage_analytics = coalesced_read(_run_usage_analytics_coalesced, thread_runner=asyncio.to_thread)
 
 
 @router.get("/api/analytics/usage")
@@ -151,7 +170,7 @@ async def get_usage_analytics(
     produce empty/inverted time windows. The UI only offers 7/30/90-day
     presets."""
     with corrupt_store_as_status(_session_db_path_for_profile(profile)):
-        return await asyncio.to_thread(_get_usage_analytics, days, profile)
+        return await _coalesced_usage_analytics(days, profile)
 
 
 _USAGE_KEYS = (
@@ -233,6 +252,11 @@ def _get_models_analytics(days: int = 30, profile: Optional[str] = None):
     """Per-model token/cost/session breakdown plus models.dev capability metadata."""
     db = _open_session_db_for_profile(profile, read_only=True)
     try:
+        db_ident = _db_read_cache_identity(db)
+        cache_key = ("analytics_models", db_ident, int(days)) if db_ident is not None else None
+        cached = _db_read_cache_get(cache_key)
+        if cached is not None:
+            return cached
         cutoff = time.time() - (days * 86400)
 
         raw_rows = _rows(db, """
@@ -298,9 +322,18 @@ def _get_models_analytics(days: int = 30, profile: Optional[str] = None):
             FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
         """, cutoff)[0]
 
-        return {"models": models, "totals": totals, "period_days": days}
+        payload = {"models": models, "totals": totals, "period_days": days}
+        _db_read_cache_put(cache_key, payload)
+        return payload
     finally:
         db.close()
+
+
+def _run_models_analytics_coalesced(days: int = 30, profile: Optional[str] = None):
+    return _get_models_analytics(days, profile)
+
+
+_coalesced_models_analytics = coalesced_read(_run_models_analytics_coalesced, thread_runner=asyncio.to_thread)
 
 
 @router.get("/api/analytics/models")
@@ -310,4 +343,4 @@ async def get_models_analytics(
 ):
     """Return model analytics without blocking the serving event loop."""
     with corrupt_store_as_status(_session_db_path_for_profile(profile)):
-        return await asyncio.to_thread(_get_models_analytics, days, profile)
+        return await _coalesced_models_analytics(days, profile)

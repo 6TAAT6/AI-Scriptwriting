@@ -32,6 +32,9 @@ def test_writable_startup_reconciles_legacy_activity_column_before_index(tmp_pat
     conn = sqlite3.connect(path)
     try:
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        conn.execute("DROP TRIGGER IF EXISTS messages_session_list_raw_insert")
+        conn.execute("DROP TRIGGER IF EXISTS messages_session_list_ts_update")
+        conn.execute("DROP TRIGGER IF EXISTS sessions_list_activity_raw_update")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
         conn.commit()
     finally:

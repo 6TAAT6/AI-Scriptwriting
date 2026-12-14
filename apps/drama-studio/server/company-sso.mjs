@@ -1,6 +1,13 @@
 import { randomBytes, createHash } from 'node:crypto'
 import { fail } from './accounts.mjs'
+import { createUpstreamDispatcher } from './inference-broker.mjs'
 import { validOrganization } from '../shared/organizations.mjs'
+
+// 公司 SSO 持久化 Keep-Alive 连接池参数：复用 TCP/TLS 连接以降低每次 /sso/session 握手延迟，绝不引入跨请求缓存。
+const SSO_AGENT_OPTIONS = Object.freeze({
+  keepAliveTimeout: 60_000,
+  connections: 32,
+})
 
 const random = () => randomBytes(32).toString('base64url')
 const opaque = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value)
@@ -11,7 +18,7 @@ const text = (value, size) => typeof value === 'string' && value.trim() ? value.
 
 /** Fixed application configuration and browser-bound, one-use company login transactions. */
 export class CompanySso {
-  constructor(config, { fetcher = fetch, clock = now } = {}) {
+  constructor(config, { fetcher = fetch, clock = now, createDispatcher = () => createUpstreamDispatcher(SSO_AGENT_OPTIONS) } = {}) {
     const server = new URL(config.serverUrl)
     const switchServer = config.switchServerUrl ? new URL(config.switchServerUrl) : null
     const callback = new URL(config.callbackUrl)
@@ -21,16 +28,49 @@ export class CompanySso {
     if (typeof config.appId !== 'string' || !/^web-[A-Za-z0-9-]{1,80}$/.test(config.appId) || typeof config.secret !== 'string' || config.secret.length < 16) throw new Error('公司登录配置不完整。')
     this.server = server.origin; this.switchServer = switchServer?.origin || null; this.callback = callback.href; this.appId = config.appId
     this.secret = config.secret; this.fetcher = fetcher; this.clock = clock; this.transactions = new Map(); this.inflight = new Map()
+    this._createDispatcher = createDispatcher; this._dispatcher = undefined; this._dispatcherPromise = null; this._closingDispatcher = null; this.closed = false
     this.organizationByDepartment = config.organizationByDepartment && typeof config.organizationByDepartment === 'object'
       ? { ...config.organizationByDepartment } : {}
     this.organizationByEmployee = config.organizationByEmployee && typeof config.organizationByEmployee === 'object'
       ? { ...config.organizationByEmployee } : {}
   }
+  async _disposeAgent(agent) {
+    if (!agent) return
+    try {
+      if (typeof agent.close === 'function') await agent.close()
+      else if (typeof agent.destroy === 'function') await agent.destroy()
+    } catch {
+      await agent.destroy?.().catch(() => {})
+    }
+  }
+  async _ensureDispatcher() {
+    if (this.closed) return undefined
+    if (this._dispatcher !== undefined) return this._dispatcher
+    if (!this._dispatcherPromise) {
+      this._dispatcherPromise = Promise.resolve()
+        .then(() => this._createDispatcher?.())
+        .then(agent => {
+          if (this.closed) {
+            void this._disposeAgent(agent)
+            return undefined
+          }
+          this._dispatcher = agent
+          return agent
+        })
+        .catch(() => undefined)
+    }
+    return this._dispatcherPromise
+  }
   async request(route, data, server = this.server) {
     let response, envelope
     try {
-      response = await this.fetcher(server + route, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
-        headers: { 'Content-Type': 'application/json', 'X-SSO-Secret': this.secret }, body: JSON.stringify({ ...data, appId: this.appId }) })
+      const dispatcher = await this._ensureDispatcher()
+      response = await this.fetcher(server + route, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: { 'Content-Type': 'application/json', 'X-SSO-Secret': this.secret },
+        body: JSON.stringify({ ...data, appId: this.appId }),
+        ...(dispatcher ? { dispatcher } : {}),
+      })
       const body = await response.text()
       if (body.length > 128_000) throw new Error('oversized response')
       envelope = JSON.parse(body)
@@ -129,5 +169,18 @@ export class CompanySso {
       return identity
     } finally { if (this.inflight.get(upstream) === request) this.inflight.delete(upstream) }
   }
-  close() { this.transactions.clear(); this.inflight.clear() }
+  close() {
+    this.closed = true
+    this.transactions.clear()
+    this.inflight.clear()
+    if (!this._closingDispatcher) {
+      this._closingDispatcher = (async () => {
+        const pending = this._dispatcherPromise
+        const agent = this._dispatcher ?? (pending ? await pending.catch(() => undefined) : undefined)
+        this._dispatcher = undefined
+        await this._disposeAgent(agent)
+      })()
+    }
+    return this._closingDispatcher
+  }
 }

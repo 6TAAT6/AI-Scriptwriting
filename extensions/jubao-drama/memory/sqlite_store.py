@@ -77,10 +77,12 @@ class SqliteStoryMemory:
             grams = _grams(query)
             if grams:
                 expression = " OR ".join('"' + gram.replace('"', '""') + '"' for gram in grams)
+                # 类别在排序截断之前过滤：高分人物、关系条目不能挤掉排在后面的匹配地点或备注。
+                kind_filter = (" AND kind IN (" + ",".join("?" for _ in kinds) + ")") if kinds else ""
                 rows = conn.execute(
                     "SELECT key,kind,title,bm25(story_memory_fts,0,0,0,4,2,1) FROM story_memory_fts "
-                    "WHERE story_memory_fts MATCH ? AND scope=? ORDER BY 4 LIMIT ?",
-                    (expression, scope, limit * 3)).fetchall()
+                    f"WHERE story_memory_fts MATCH ? AND scope=?{kind_filter} ORDER BY 4 LIMIT ?",
+                    (expression, scope, *kinds, limit * 3)).fetchall()
                 for key, kind, title, rank in rows:
                     if kinds and kind not in kinds or key in scores:
                         continue

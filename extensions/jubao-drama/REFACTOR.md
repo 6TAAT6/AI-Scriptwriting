@@ -27,7 +27,7 @@
 ```
 
 - **作用域**：一个“创作范围”= 侧栏项目；不在项目里的聊天以会话链根为范围。同一项目内的多个聊天共享要求清单和设定库。
-- **压缩**：创作账号设置 `compression.threshold_tokens`，在约 16 万 token 时压缩，并开启旧工具结果的确定性裁剪。被压缩掉的事实由胶囊每轮补回。
+- **压缩**：创作账号设置 `compression.threshold_tokens` 为 27 万 token 上限（单次摘要输入超过 16 万字符时按首尾预算采样省略），并关闭旧工具结果的提前破缓存裁剪。被压缩掉的事实由胶囊每轮补回。
 - **记忆后端接口**：`memory/` 定义 `StoryMemory`，当前实现为 SQLite（条目名命中 + FTS5 trigram）。OpenViking 不另建适配器：Hermes 自带 `plugins/memory/openviking`，在 profile 配置 `memory.provider: openviking` 即可启用。
 
 ## 保留

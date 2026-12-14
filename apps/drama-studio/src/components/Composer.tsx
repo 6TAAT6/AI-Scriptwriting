@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { ArrowUp, BrainCircuit, Check, Layers, LoaderCircle, Paperclip, SlidersHorizontal, Square, X } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { DIALOGUE_LANGUAGES } from '../lib/creative'
 import { attachmentBlockReason } from '../lib/attachments'
@@ -13,7 +13,7 @@ import { creationModelOptions, modelDisplayName } from '../lib/model-options'
 import { AttachmentLabel } from './AttachmentLabel'
 import { CapabilityTag } from './CapabilityTag'
 import { publicError } from '../../shared/public-errors.mjs'
-import { CAPABILITIES, SELECTABLE_CAPABILITIES, conversationSelection, selectionAfter, composerCapabilityDraft, type Capability } from '../lib/capabilities'
+import { CAPABILITIES, SELECTABLE_CAPABILITIES, selectionAfter, composerCapabilityDraft, type Capability, type CapabilitySelection } from '../lib/capabilities'
 
 const capabilityEnvironments = [...new Set(CAPABILITIES.flatMap(row => row.environment_badge ? [row.environment_badge] : []))]
 const capabilityGroups = [
@@ -26,14 +26,19 @@ let welcomeLaunch: { top: number; at: number } | null = null
 
 export function Composer() {
   const draft = useStore(workspace.composer)
-  const conversation = useStore(workspace.conversation)
+  // 脱离 workspace.conversation / workspace.navigation 整对象订阅，流式 delta 与侧栏刷新期间零重渲染。
+  const conversationRunning = useStore(workspace.conversationRunning)
+  const conversationActive = useStore(workspace.conversationActive)
+  const needsVerification = useStore(workspace.conversationNeedsVerification)
+  const hasConversationEntries = useStore(workspace.hasConversationEntries)
+  const capabilitiesKey = useStore(workspace.conversationCapabilitiesKey)
   const connection = useStore(workspace.connection)
   const session = useStore(workspace.session)
   const catalog = useStore(workspace.models)
   const reasoning = useStore(workspace.reasoning)
   const modelSwitch = useStore(workspace.modelSwitch)
   const preferenceError = useStore(workspace.preferenceError)
-  const navigation = useStore(workspace.navigation)
+  const navigationLoading = useStore(workspace.navigationLoading)
   const startup = useStore(workspace.startup)
   const preparing = useStore(workspace.preparing)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -62,11 +67,11 @@ export function Composer() {
   // 技能选择独立于正文，旧草稿中的调用前缀在读取时兼容。
   const draftParts = composerCapabilityDraft(draft.text, draft.capabilityCommands)
   const inputText = draftParts.body
-  const activeSelection = conversationSelection(conversation.entries)
+  const activeSelection = useMemo<CapabilitySelection>(() => JSON.parse(capabilitiesKey), [capabilitiesKey])
   const nextSelection = selectionAfter(activeSelection, draft.text, draftParts.commands)
   const isSelected = (row: Capability) => row.id === nextSelection.agent || nextSelection.skills.includes(row.id)
   const selectedCapabilities = CAPABILITIES.filter(isSelected)
-  const selectionLocked = conversation.running || Boolean(conversation.asyncPending) || draft.busy || navigation.loading || preparing
+  const selectionLocked = conversationActive || draft.busy || navigationLoading || preparing
   useEffect(() => { setAgentMenuOpen(false) }, [session.runtimeId])
   useLayoutEffect(() => {
     if (!input.current) return
@@ -86,26 +91,25 @@ export function Composer() {
   const actualEffort = session.info.reasoning_effort_wire
   const requestedEffort = modelInfo.reasoning_effort || reasoningOptions.defaultEffort || ''
   const reasoningHint = !reasoningOptions.options.length ? (reasoningOptions.supported === false ? '当前模型不支持调节思考强度。' : '当前模型尚未声明可调节的思考档位。') :
-    conversation.running ? '本轮完成后可调整，下一轮生效。' : '只影响本段对话，下一轮创作生效。'
+    conversationRunning ? '本轮完成后可调整，下一轮生效。' : '只影响本段对话，下一轮创作生效。'
   const preparation = startup.history ? '正在连接创作服务，可以先输入创作需求。' : startup.models ? '正在加载可用模型，可以先输入创作需求。' : preparing ? '正在同步最新进度，可以继续输入。' : ''
-  const needsVerification = conversation.turn?.state === 'unknown'
-  const composerHint = preparation || (needsVerification ? '本轮状态待核对，请重新打开这段对话后继续。' : conversation.running ? '正在创作，你可以随时停止' : '')
+  const composerHint = preparation || (needsVerification ? '本轮状态待核对，请重新打开这段对话后继续。' : conversationRunning ? '正在创作，你可以随时停止' : '')
   const modelDisabledReason = !modelOptions.length ? (startup.models ? '正在加载可用模型，请稍后。' : '当前没有可用的创作模型。') :
-    conversation.running ? '本轮结束或停止后可切换模型。' :
+    conversationRunning ? '本轮结束或停止后可切换模型。' :
       needsVerification ? '本轮状态待核对，请重新打开这段对话后继续。' :
-        preparing ? '正在同步创作服务，请稍后。' : navigation.loading ? '正在切换对话，请稍后。' :
+        preparing ? '正在同步创作服务，请稍后。' : navigationLoading ? '正在切换对话，请稍后。' :
           draft.busy ? '当前创作正在处理，请稍后。' : modelSwitch.saving ? '正在切换模型，请稍后。' :
             reasoning.saving ? '正在保存思考强度，请稍后。' :
               Boolean(session.runtimeId) && connection !== 'open' ? '连接创作服务后才能切换模型。' : '选择当前对话使用的模型，切换后下一轮生效。'
   const reasoningDisabledReason = modelSelectionError ? '请先选择可用的创作模型，再调整思考强度。' : !reasoningOptions.options.length ? reasoningHint :
-    conversation.running ? '本轮完成后可调整，下一轮生效。' :
-      preparing ? '正在同步创作服务，请稍后。' : navigation.loading ? '正在切换对话，请稍后。' :
+    conversationRunning ? '本轮完成后可调整，下一轮生效。' :
+      preparing ? '正在同步创作服务，请稍后。' : navigationLoading ? '正在切换对话，请稍后。' :
         draft.busy ? '当前创作正在处理，请稍后。' : modelSwitch.saving ? '正在切换模型，请稍后。' :
           reasoning.saving ? '正在保存思考强度，请稍后。' :
             Boolean(session.runtimeId) && connection !== 'open' ? '连接创作服务后才能调整思考强度。' : `思考强度：${reasoningHint}`
-  const capabilityDisabledReason = selectionLocked ? (conversation.running ? '本轮创作完成或停止后可选择 Agent 或独立技能。' : draft.busy ? '当前创作正在处理，请稍后。' : navigation.loading ? '正在切换对话，请稍后。' : preparing ? '正在同步创作服务，请稍后。' : '连接创作服务后才能选择 Agent 或独立技能。') : '选择 Agent 或独立技能'
+  const capabilityDisabledReason = selectionLocked ? (conversationRunning ? '本轮创作完成或停止后可选择 Agent 或独立技能。' : draft.busy ? '当前创作正在处理，请稍后。' : navigationLoading ? '正在切换对话，请稍后。' : preparing ? '正在同步创作服务，请稍后。' : '连接创作服务后才能选择 Agent 或独立技能。') : '选择 Agent 或独立技能'
   const slashQuery = !agentMenuOpen && inputText.startsWith('/') && !inputText.includes('\n') ? inputText.slice(1).trim().replace(/^调用\s*/, '').toLocaleLowerCase() : ''
-  const slashOpen = (agentMenuOpen || inputText.startsWith('/') && !slashDismissed) && !conversation.running && !draft.busy && !navigation.loading
+  const slashOpen = (agentMenuOpen || inputText.startsWith('/') && !slashDismissed) && !conversationRunning && !draft.busy && !navigationLoading
   const slashOptions = SELECTABLE_CAPABILITIES.filter(agent => !slashQuery || `${agent.display_name} ${agent.aliases} ${(agent.legacy_names ?? []).join(' ')}`.toLocaleLowerCase().includes(slashQuery))
   const setCapability = (capability: Capability, action = '调用') => {
     const commands = draftParts.commands.filter(row => capability.kind === 'agent' ? row.capability.kind !== 'agent' : row.capability.id !== capability.id)
@@ -167,10 +171,18 @@ export function Composer() {
     }
   }, [slashOpen, draft.text, selectedCapabilities.length])
   useEffect(() => {
-    if (slashOpen && slashPosition.ready) document.getElementById(`${agentMenuId}-option-${slashActive}`)?.scrollIntoView?.({ block: 'nearest' })
+    if (!slashOpen || !slashPosition.ready) return
+    const option = document.getElementById(`${agentMenuId}-option-${slashActive}`)
+    const menu = document.getElementById(agentMenuId)
+    if (!option || !menu) return
+    // 仅滚动能力菜单浮层自身，避免触发外层工作区容器程序化滚动。
+    const menuRect = menu.getBoundingClientRect()
+    const optionRect = option.getBoundingClientRect()
+    if (optionRect.top < menuRect.top) menu.scrollTop -= menuRect.top - optionRect.top
+    else if (optionRect.bottom > menuRect.bottom) menu.scrollTop += optionRect.bottom - menuRect.bottom
   }, [slashOpen, slashPosition.ready, slashActive, agentMenuId])
-  const canSend = !modelSelectionError && connection === 'open' && !preparing && !draft.busy && !reasoning.saving && !modelSwitch.saving && !navigation.loading && !needsVerification && (inputText.trim() || draft.attachments.length || draftParts.commands.length)
-  const uploadBlocked = modelSwitch.saving ? '正在切换模型，请稍后添加附件。' : attachmentBlockReason({ busy: draft.busy, running: conversation.running, loading: navigation.loading, preparing, connection })
+  const canSend = !modelSelectionError && connection === 'open' && !preparing && !draft.busy && !reasoning.saving && !modelSwitch.saving && !navigationLoading && !needsVerification && (inputText.trim() || draft.attachments.length || draftParts.commands.length)
+  const uploadBlocked = modelSwitch.saving ? '正在切换模型，请稍后添加附件。' : attachmentBlockReason({ busy: draft.busy, running: conversationRunning, loading: navigationLoading, preparing, connection })
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if (draftParts.commands.length && event.key === 'Backspace' && event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0) {
@@ -196,7 +208,7 @@ export function Composer() {
     }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
       event.preventDefault()
-      if (canSend && !conversation.running) { markLaunch(); void workspace.send() }
+      if (canSend && !conversationRunning) { markLaunch(); void workspace.send() }
     }
   }
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -212,7 +224,7 @@ export function Composer() {
       ? new File([file], `截图-${Date.now()}-${index + 1}.${extensions[file.type]}`, { type: file.type }) : file))
   }
   return <div className="composer-region" ref={region}>
-    <div className={`composer-box ${conversation.running ? 'is-running' : ''}`}>
+    <div className={`composer-box ${conversationRunning ? 'is-running' : ''}`}>
       {draft.attachments.length > 0 && <div className="attachment-chips">{draft.attachments.map((file, index) =>
         <div className="attachment-chip" key={file.path}>{isImageFile(file.name) ? <><SourceImage path={file.path} name={file.name} compact /><span>{file.name}</span></> : <AttachmentLabel name={file.name} />}
           <button disabled={draft.busy} aria-label={`移除附件 ${file.name}`} onClick={() => workspace.editComposer({ attachments: draft.attachments.filter((_, i) => i !== index) })}><X size={13} /></button>
@@ -230,8 +242,8 @@ export function Composer() {
         })}
       </div>}
       <textarea ref={input} aria-label="给巨豹智能体发送消息" aria-controls={slashOpen ? agentMenuId : undefined} aria-activedescendant={slashOpen && slashOptions.length ? `${agentMenuId}-option-${slashActive}` : undefined} lang="zh-CN" translate="no" className="notranslate" spellCheck={false} autoCorrect="off" autoCapitalize="off" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false"
-        placeholder={conversation.entries.length ? '继续聊天，或提出新的需求…' : '输入问题、创作需求，或描述想生成的图片…'}
-        rows={2} value={inputText} onChange={event => { setAgentMenuOpen(false); setSlashDismissed(false); setSlashActive(0); workspace.editComposer({ text: event.target.value, capabilityCommands: draftParts.commands }) }} onKeyDown={onKeyDown} onPaste={onPaste} disabled={draft.busy || navigation.loading} />
+        placeholder={hasConversationEntries ? '继续聊天，或提出新的需求…' : '输入问题、创作需求，或描述想生成的图片…'}
+        rows={2} value={inputText} onChange={event => { setAgentMenuOpen(false); setSlashDismissed(false); setSlashActive(0); workspace.editComposer({ text: event.target.value, capabilityCommands: draftParts.commands }) }} onKeyDown={onKeyDown} onPaste={onPaste} disabled={draft.busy || navigationLoading} />
       </div>
       {slashOpen && slashPosition.ready && createPortal(<div id={agentMenuId} className="agent-slash-menu" role="listbox" aria-label="剧本 Agent" aria-multiselectable="true"
         style={{ left: slashPosition.left, top: slashPosition.top, bottom: slashPosition.bottom, maxHeight: slashPosition.maxHeight, overflowY: 'auto' }}>
@@ -269,7 +281,7 @@ export function Composer() {
           <span className="toolbar-divider" />
           <SelectMenu className="model-select" label="创作模型" value={selectedModel?.value || ''}
             placeholder={modelPlaceholder} options={modelOptions} leading={modelSwitch.saving ? <LoaderCircle className="spin" size={15} /> : <span className="status-dot" />}
-            disabled={!modelOptions.length || draft.busy || modelSwitch.saving || reasoning.saving || navigation.loading || preparing || conversation.running || needsVerification || (Boolean(session.runtimeId) && connection !== 'open')}
+            disabled={!modelOptions.length || draft.busy || modelSwitch.saving || reasoning.saving || navigationLoading || preparing || conversationRunning || needsVerification || (Boolean(session.runtimeId) && connection !== 'open')}
             title={modelDisabledReason}
             onChange={value => {
               const choice = modelOptions.find(option => option.value === value)!
@@ -279,18 +291,18 @@ export function Composer() {
           <SelectMenu className="reasoning-select" label="思考强度" value={requestedEffort} options={reasoningOptions.options}
             leading={reasoning.saving ? <LoaderCircle className="spin" size={15} /> : <BrainCircuit size={15} />}
             placeholder={requestedEffort ? reasoningLabel(requestedEffort) : '默认'}
-            disabled={Boolean(modelSelectionError) || !reasoningOptions.options.length || reasoning.saving || modelSwitch.saving || draft.busy || navigation.loading || preparing || conversation.running || (Boolean(session.runtimeId) && connection !== 'open')}
+            disabled={Boolean(modelSelectionError) || !reasoningOptions.options.length || reasoning.saving || modelSwitch.saving || draft.busy || navigationLoading || preparing || conversationRunning || (Boolean(session.runtimeId) && connection !== 'open')}
             title={`${reasoningDisabledReason}${actualEffort && actualEffort !== requestedEffort ? `当前模型实际使用${reasoningLabel(actualEffort)}。` : ''}`}
             onChange={value => void workspace.setReasoningEffort(value)} />
           <button className={`text-button composer-settings ${settings ? 'selected' : ''}`} aria-label="创作设置" aria-expanded={settings} onClick={() => setSettings(!settings)}><SlidersHorizontal size={15} /><span>创作偏好</span></button>
         </div>
-        {conversation.running ? <button className="send-button stop" aria-label="停止创作" onClick={() => void workspace.interrupt()}><Square size={15} fill="currentColor" /></button> :
+        {conversationRunning ? <button className="send-button stop" aria-label="停止创作" onClick={() => void workspace.interrupt()}><Square size={15} fill="currentColor" /></button> :
           <button className="send-button" aria-label="发送消息" disabled={!canSend} onClick={() => { setSentAt(Date.now()); markLaunch(); void workspace.send() }}>{sentAt > 0 && <span key={sentAt} className="send-ripple" aria-hidden="true" />}<ArrowUp size={19} /></button>}
       </div>
       <div className="composer-options-fold" data-expanded={settings} inert={!settings} aria-hidden={!settings}><div className="composer-options-clip"><div className="composer-options">
-        <div className="composer-option"><span>故事地区</span><SelectMenu label="故事地区" value={draft.region} options={['中国', '北美'].map(value => ({ value, label: value }))} disabled={navigation.loading || preparing || draft.busy}
+        <div className="composer-option"><span>故事地区</span><SelectMenu label="故事地区" value={draft.region} options={['中国', '北美'].map(value => ({ value, label: value }))} disabled={navigationLoading || preparing || draft.busy}
           onChange={value => workspace.editComposer({ region: value })} /></div>
-        <div className="composer-option"><span>台词语言</span><SelectMenu label="台词语言" value={draft.language} options={DIALOGUE_LANGUAGES.map(value => ({ value, label: value }))} disabled={navigation.loading || preparing || draft.busy}
+        <div className="composer-option"><span>台词语言</span><SelectMenu label="台词语言" value={draft.language} options={DIALOGUE_LANGUAGES.map(value => ({ value, label: value }))} disabled={navigationLoading || preparing || draft.busy}
           onChange={value => workspace.editComposer({ language: value })} /></div>
       </div></div></div>
     </div>

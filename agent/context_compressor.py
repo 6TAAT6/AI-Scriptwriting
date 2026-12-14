@@ -1020,7 +1020,9 @@ def _build_recovery_footer(session_id: str, region_len: int) -> str:
         "session history. If you need any detail this summary does not carry "
         "(exact command output, file contents, error text, earlier "
         "reasoning), recover it with: "
-        f"session_search(query='<keywords>', session_id='{session_id}') — "
+        f"session_search(query='<keywords>', session_id='{session_id}') "
+        "(or pass session_id alone to inspect real global message IDs — never "
+        "guess a 1-based ordinal as around_message_id) — "
         "do not guess at lost specifics when you can look them up."
     )
 
@@ -4217,7 +4219,15 @@ Write only the summary body. Do not include any preamble or prefix."""
         _route_model = str(
             self.summary_model or getattr(self, "_last_aux_resolved_model", "") or ""
         ).strip()
-        if _route_model and _route_model != self.model and not getattr(self, "_summary_model_fallen_back", False):
+        from agent.auxiliary_client import _get_auxiliary_task_config
+        from agent.auxiliary_fallback_policy import main_model_fallback_allowed
+        _allow_main_fallback = main_model_fallback_allowed(_get_auxiliary_task_config("compression"))
+        if (
+            _allow_main_fallback
+            and _route_model
+            and _route_model != self.model
+            and not getattr(self, "_summary_model_fallen_back", False)
+        ):
             self._fallback_to_main_for_compression(e, kind.fallback_reason(), failed_model=_route_model)
             # Retry immediately on the main model.
             return self._generate_summary(turns_to_summarize, focus_topic=focus_topic, memory_context=memory_context)

@@ -28311,6 +28311,18 @@
             "default": null,
             "title": "Messages Omitted"
           },
+          "tool_results_complete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Results Complete"
+          },
           "hydrating": {
             "anyOf": [
               {
@@ -30656,6 +30668,18 @@
             "default": null,
             "title": "Limit"
           },
+          "offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Offset"
+          },
           "include_hidden": {
             "default": false,
             "title": "Include Hidden",
@@ -31217,6 +31241,11 @@
             "default": true,
             "title": "Inline Images",
             "type": "boolean"
+          },
+          "include_tool_results": {
+            "default": false,
+            "title": "Include Tool Results",
+            "type": "boolean"
           }
         },
         "required": [
@@ -31336,6 +31365,18 @@
             ],
             "default": null,
             "title": "Messages Omitted"
+          },
+          "tool_results_complete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Results Complete"
           },
           "hydrating": {
             "anyOf": [
@@ -36793,6 +36834,18 @@
             ],
             "default": null,
             "title": "Reasoning"
+          },
+          "content_omitted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content Omitted"
           }
         },
         "required": [

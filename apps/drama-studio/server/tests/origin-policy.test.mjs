@@ -128,3 +128,100 @@ test('非回环监听需显式来源，真实WebSocket仅接受该来源和已�
     assert.equal(code, 401)
   }
 })
+
+test('单一实例同时承载 HTTPS 公网入口与 HTTP 内网白名单入口：隔离 Cookie、阻断跨入口 HTTP/WebSocket 并将内网公司登录导航至公网入口', async t => {
+  const f = await fixture(t)
+  const store = await AccountStore.open(f.options.dataDir, f.options.workerPool.provision, async () => {}, { organizations: true })
+  await store.seedRoot(password)
+  const publicHttps = 'https://ai.jbhyai.com'
+  const lanHttp = 'http://192.168.10.36:10659'
+  const companySso = {
+    callback: `${publicHttps}/auth/company/callback`,
+    employees: async () => ({ employees: [], departments: [] }),
+    close: async () => {},
+    begin: ({ switchAccount }) => ({
+      transaction: 'tx-token-123',
+      url: `https://account.jbhyai.com/sso/login.html?switch=${switchAccount ? 1 : 0}`,
+    }),
+  }
+  const running = await startStudioServer({
+    ...f.options,
+    publicOrigin: publicHttps,
+    allowedOrigins: [lanHttp],
+    cookieName: 'drama_studio_clone_session',
+    identity: { enabled: true },
+    companySso,
+    host: '0.0.0.0',
+    port: 0,
+  })
+  t.after(() => running.close())
+
+  // 1. 公网入口发起公司登录：下发两个带 Secure 的 Cookie（清会话 + _company 事务）
+  const pubStart = await request(running.httpServer, '/studio/auth/company/start', {
+    method: 'POST',
+    headers: { host: 'ai.jbhyai.com', origin: publicHttps },
+    body: { switch_account: true },
+  })
+  assert.equal(pubStart.status, 200)
+  assert.equal(pubStart.body.url, 'https://account.jbhyai.com/sso/login.html?switch=1')
+  assert.equal(pubStart.headers['set-cookie'].length, 2)
+  assert.ok(pubStart.headers['set-cookie'][0].startsWith('drama_studio_clone_session=;'))
+  assert.ok(pubStart.headers['set-cookie'][0].includes('; Secure'))
+  assert.ok(pubStart.headers['set-cookie'][1].startsWith('drama_studio_clone_session_company=tx-token-123;'))
+  assert.ok(pubStart.headers['set-cookie'][1].includes('; Secure'))
+
+  // 2. 内网入口发起公司登录：不向 IP 写入无效 _company 事务 Cookie，而是导航至正式公网入口发起事务
+  const lanStart = await request(running.httpServer, '/studio/auth/company/start', {
+    method: 'POST',
+    headers: { host: '192.168.10.36:10659', origin: lanHttp },
+    body: { switch_account: true },
+  })
+  assert.equal(lanStart.status, 200)
+  assert.equal(lanStart.body.url, 'https://ai.jbhyai.com/#company_login=switch')
+  const lanStartCookies = Array.isArray(lanStart.headers['set-cookie']) ? lanStart.headers['set-cookie'] : [lanStart.headers['set-cookie']]
+  assert.equal(lanStartCookies.length, 1)
+  assert.ok(lanStartCookies[0].startsWith('drama_studio_clone_session=;'))
+  assert.ok(!lanStartCookies[0].includes('; Secure'))
+  assert.ok(!lanStartCookies[0].includes('_company='))
+
+  // 3. 两个合法入口各自完成本地登录与 WebSocket 连接，Cookie Secure 属性各自严格隔离
+  const endpoint = `ws://127.0.0.1:${running.httpServer.address().port}/api/ws`
+  for (const [entryOrigin, expectSecure] of [[publicHttps, true], [lanHttp, false]]) {
+    const entryHost = new URL(entryOrigin).host
+    const login = await request(running.httpServer, '/studio/auth/login', {
+      method: 'POST',
+      headers: { host: entryHost, origin: entryOrigin },
+      body: { username: 'root', password },
+    })
+    assert.equal(login.status, 200)
+    const rawCookie = login.headers['set-cookie'][0]
+    assert.equal(rawCookie.includes('; Secure'), expectSecure)
+    const cookiePair = rawCookie.split(';')[0]
+    const ws = new WebSocket(endpoint, { headers: { host: entryHost, origin: entryOrigin, cookie: cookiePair } })
+    await once(ws, 'open')
+    const reply = once(ws, 'message')
+    ws.send(JSON.stringify({ jsonrpc: '2.0', id: 'dual-ping', method: 'gateway.ping', params: {} }))
+    assert.deepEqual(JSON.parse((await reply)[0]).result, { pong: true })
+    ws.terminate()
+
+    // 4. 跨入口 HTTP 与 WebSocket 握手在鉴权/升级前即被拒绝
+    const otherOrigin = entryOrigin === publicHttps ? lanHttp : publicHttps
+    const crossPost = await request(running.httpServer, '/studio/account', {
+      method: 'PATCH',
+      headers: { host: entryHost, origin: otherOrigin, cookie: cookiePair, 'x-studio-csrf': login.body.csrfToken },
+      body: { display_name: '跨入口拒绝' },
+    })
+    assert.equal(crossPost.status, 403)
+
+    const wsStatus = await new Promise((resolve, reject) => {
+      const candidate = new WebSocket(endpoint, {
+        headers: { host: entryHost, origin: otherOrigin, cookie: cookiePair },
+        handshakeTimeout: 2000,
+      })
+      candidate.once('open', () => { candidate.terminate(); reject(new Error('不应允许跨入口升级')) })
+      candidate.on('error', reject)
+      candidate.once('unexpected-response', (_req, res) => { res.resume(); resolve(res.statusCode) })
+    })
+    assert.equal(wsStatus, 401)
+  }
+})

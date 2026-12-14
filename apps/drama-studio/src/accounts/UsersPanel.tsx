@@ -16,20 +16,25 @@ export function UsersPanel({ actor }: { actor: StudioUser }) {
   const [collapsed, setCollapsed] = useState({ chongqing: false, hangzhou: false, unassigned: false })
   const [editor, setEditor] = useState<UserEditorMode | null>(null)
   const [deleting, setDeleting] = useState<StudioUser | null>(null)
-  useEffect(() => {
-    let mounted = true
-    void listUsers().then(result => { if (mounted) setUsers(result) })
-      .catch(reason => { if (mounted) setError(reason instanceof Error ? reason.message : '人员列表读取失败。') })
-      .finally(() => { if (mounted) setLoading(false) })
-    return () => { mounted = false }
-  }, [])
-  async function refresh() {
-    setLoading(true); setError(''); setNotice('')
-    try { setUsers(await listUsers()) }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '人员列表读取失败。') }
-    finally { setLoading(false) }
+  // 首次加载、手动刷新和公司同步后的刷新可能同时在途：只采用最后发出的那次结果，晚到的旧名单不能盖掉新成员。
+  const request = useRef(0)
+  async function load(clearNotice: boolean, silent = false) {
+    const current = ++request.current
+    if (!silent) { setLoading(true); setError('') }
+    if (clearNotice) setNotice('')
+    try { const result = await listUsers(); if (current === request.current) setUsers(result) }
+    catch (reason) { if (current === request.current && !silent) setError(reason instanceof Error ? reason.message : '人员列表读取失败。') }
+    finally { if (current === request.current) setLoading(false) }
   }
+  useEffect(() => {
+    void load(false)
+    return () => { request.current++ }
+  }, [])
+  const refresh = () => load(true)
+  // 本地刚保存或删除的结果比在途的旧名单新：先在本页更新，再取一次最新名单，使先前发出的读取全部作废。
+  const settle = () => { void load(false, true) }
   function saved(user: StudioUser | null, message: string) {
+    settle()
     if (user) setUsers(previous => previous.some(item => item.id === user.id) ? previous.map(item => item.id === user.id ? user : item) : [...previous, user])
     setEditor(null); setNotice(message); setError('')
   }
@@ -39,13 +44,13 @@ export function UsersPanel({ actor }: { actor: StudioUser }) {
   if (editor) return <section className="account-editor-page">
     <UserEditor actor={actor} mode={editor} onCancel={() => setEditor(null)} onSaved={saved} />
   </section>
-  if (deleting) return <DeleteUserDialog user={deleting} onClose={() => setDeleting(null)} onDeleted={() => { setUsers(previous => previous.filter(item => item.id !== deleting.id)); setDeleting(null); setNotice('账号已删除'); setError('') }} />
+  if (deleting) return <DeleteUserDialog user={deleting} onClose={() => setDeleting(null)} onDeleted={() => { settle(); setUsers(previous => previous.filter(item => item.id !== deleting.id)); setDeleting(null); setNotice('账号已删除'); setError('') }} />
   return <section className="account-users">
     <div className="account-page-heading"><div><h2>用户列表</h2><p>管理团队成员与账号访问权限。</p></div><button type="button" className="primary-button" onClick={() => setEditor({ kind: 'create' })}><Plus size={16} />创建账号</button></div>
     <div className="account-stats">
       <div><span className="account-stat-icon total"><UsersRound size={19} /></span><span><small>用户总数</small><strong>{loading ? '—' : users.length}</strong></span></div>
       <div><span className="account-stat-icon admin"><ShieldCheck size={19} /></span><span><small>管理员</small><strong>{loading ? '—' : users.filter(user => user.role !== 'employee').length}</strong></span></div>
-      <div><span className="account-stat-icon employee"><UserRound size={19} /></span><span><small>员工</small><strong>{loading ? '—' : users.filter(user => user.role === 'employee').length}</strong></span></div>
+      <div><span className="account-stat-icon employee"><UserRound size={19} /></span><span><small>编剧</small><strong>{loading ? '—' : users.filter(user => user.role === 'employee').length}</strong></span></div>
     </div>
     {actor.organization_policy && <CompanyPendingPanel onSynced={() => void refresh()} onAssigned={saved} />}
     <div className="account-list-toolbar"><label className="account-search"><Search size={16} /><input type="search" aria-label="搜索人员" placeholder="搜索用户名或昵称…" value={query} onChange={event => setQuery(event.target.value)} /></label><button type="button" className="secondary-button" onClick={() => void refresh()} disabled={loading} aria-busy={loading}><RefreshCw size={15} className={loading ? 'account-spin' : ''} />刷新</button></div>

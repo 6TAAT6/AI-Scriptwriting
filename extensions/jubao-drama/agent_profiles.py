@@ -52,7 +52,7 @@ def active_profile(session_id) -> dict:
     return AGENT_PROFILES.get(active_agent(session_id) or "", {})
 
 
-def _table(conn) -> None:
+def _init_table(conn) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS drama_agent_sessions (
@@ -65,30 +65,41 @@ def _table(conn) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS drama_agent_requests (session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, updated_at REAL NOT NULL)")
 
 
+def _creative_scope():
+    """兼容插件包加载与单文件独立加载两种方式的 creative_scope 获取器。"""
+    if __package__:
+        from . import creative_scope
+        return creative_scope
+    import sys
+    from importlib.util import module_from_spec, spec_from_file_location
+    key = "_jubao_drama_standalone_creative_scope"
+    mod = sys.modules.get(key)
+    if mod is None:
+        spec = spec_from_file_location(key, Path(__file__).resolve().parent / "creative_scope.py")
+        assert spec is not None and spec.loader is not None
+        mod = module_from_spec(spec)
+        sys.modules[key] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _table(conn) -> None:
+    _creative_scope().ensure_plugin_schema(conn, "drama_agent_sessions", _init_table)
+
+
 def active_agent(session_id: str) -> str | None:
     if not isinstance(session_id, str) or not session_id.strip():
         return None
-    from hermes_constants import get_hermes_home
-    state = get_hermes_home() / "state.db"
-    parents = None
-    try:
-        if state.is_file():
-            parents = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)
-        with closing(plugin_db("jubao-drama")) as conn:
-            _table(conn)
-            seen = set()
-            while session_id and session_id not in seen and len(seen) < 100:
-                seen.add(session_id)
-                row = conn.execute("SELECT agent_id FROM drama_agent_sessions WHERE session_id=?", (session_id,)).fetchone()
-                if row:
-                    return row[0] or None
-                if parents is None:
-                    break
-                parent = parents.execute("SELECT parent_session_id FROM sessions WHERE id=?", (session_id,)).fetchone()
-                session_id = parent[0] if parent else ""
-    finally:
-        if parents is not None:
-            parents.close()
+    lookup_parent_session_id = _creative_scope().lookup_parent_session_id
+    with closing(plugin_db("jubao-drama")) as conn:
+        _table(conn)
+        seen = set()
+        while session_id and session_id not in seen and len(seen) < 100:
+            seen.add(session_id)
+            row = conn.execute("SELECT agent_id FROM drama_agent_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row:
+                return row[0] or None
+            session_id = lookup_parent_session_id(session_id)
     return None
 
 
@@ -163,9 +174,17 @@ def activation_required() -> bool:
 def register_skills(ctx) -> None:
     for row in CAPABILITIES.values():
         skill_dir = _ROOT / row["skill"]
-        if not (skill_dir / "SKILL.md").is_file():
-            raise FileNotFoundError(f"剧本 Agent 规则缺失：{skill_dir / 'SKILL.md'}")
+        skill_md = skill_dir / "SKILL.md"
+        if (
+            _ROOT.parent.is_symlink()
+            or _ROOT.is_symlink()
+            or skill_dir.is_symlink()
+            or not skill_dir.is_dir()
+            or skill_md.is_symlink()
+            or not skill_md.is_file()
+        ):
+            raise FileNotFoundError(f"剧本 Agent 规则缺失或包含不安全符号链接：{skill_md}")
         ctx.register_skill(
-            row["skill"], skill_dir / "SKILL.md",
+            row["skill"], skill_md,
             description=f"{row['display_name']}：{row['description']} 调用后仅在当前会话生效。",
         )

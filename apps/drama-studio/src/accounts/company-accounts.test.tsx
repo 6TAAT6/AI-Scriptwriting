@@ -67,3 +67,23 @@ test('管理员沿用原创建与角色限制，员工操作不按公司隐藏�
   await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
   expect(payload).toEqual({ username: 'branch-new', display_name: '重庆新员工', password: 'fixture-local-password', role: 'employee', organization: 'chongqing' })
 })
+
+test('内网导航至公网 #company_login=switch 时立即清理哈希并在公网同源发起切换账号事务', async () => {
+  const calls: Array<{ url: string; body: unknown }> = []
+  let startRejected!: (reason: Error) => void
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
+    if (url === '/studio/auth/options') return json({ company: true, organizations: true })
+    if (url === '/studio/auth/company/start') {
+      return new Promise<Response>((_, reject) => { startRejected = reject })
+    }
+    throw new Error('不应请求 /studio/auth/me：' + url)
+  })
+  window.history.replaceState(null, '', '/#company_login=switch')
+  render(<AuthGate><div>受保护工作区</div></AuthGate>)
+  expect(window.location.hash).toBe('')
+  await waitFor(() => expect(calls.some(c => c.url === '/studio/auth/company/start')).toBe(true))
+  expect(calls.find(c => c.url === '/studio/auth/company/start')?.body).toEqual({ switch_account: true })
+  expect(calls.some(c => c.url === '/studio/auth/me')).toBe(false)
+  await act(async () => { startRejected(new Error('测试中止跳转')) })
+})

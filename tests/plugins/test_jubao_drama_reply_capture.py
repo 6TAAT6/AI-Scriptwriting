@@ -78,18 +78,19 @@ def _select_agent():
         "skill_view", {"name": "巨豹 Agent-适配 GM3.1 版本"}, session_id="employee")).get("success")
 
 
-def _response(api_request_id, *, content="", commentary=""):
+def _response(api_request_id, *, content="", commentary="", finish_reason=None):
     """按宿主 turn_response_intake 的方式对插件触发 post_api_request。"""
     from agent.transports.types import NormalizedResponse
     from hermes_cli.lifecycle import invoke_hook
 
     items = [{"type": "message", "role": "assistant", "phase": "commentary",
               "content": [{"type": "output_text", "text": commentary}]}] if commentary else None
+    resolved_finish = finish_reason if finish_reason is not None else ("tool_calls" if not content else "stop")
     message = NormalizedResponse(content=content or None, tool_calls=None,
-                                 finish_reason="tool_calls" if not content else "stop",
+                                 finish_reason=resolved_finish,
                                  provider_data={"codex_message_items": items} if items else None)
     invoke_hook("post_api_request", session_id="employee", turn_id=api_request_id.split(":")[0],
-                api_request_id=api_request_id, assistant_message=message)
+                api_request_id=api_request_id, assistant_message=message, finish_reason=resolved_finish)
 
 
 def _save(api_request_id, name):
@@ -294,3 +295,382 @@ def test_turn_end_capture_keeps_every_episode_the_checker_counts(employee):
         assert evidence.text_statistics(captured[0]["content"])["episodes"] == evidence.text_statistics(reply)["episodes"]
     novel = "第 1 章 雨夜来信\n\n" + "雨下了一整夜，许舟推开旧站的铁门，左肩的伤口又渗出血来。\n\n" * 4
     assert delivery._manuscripts(novel, "写第一章")[0]["content"].startswith("第 1 章")
+
+
+def test_same_turn_split_stream_and_save_reuses_unsaved_reply_and_clears_after_save(employee):
+    """同一轮先流式写出完整稿件，下一跳单独调用 save(from_reply=true) 时安全承接，成功落库后立即清空防止二次复用。"""
+    _creative_turn("t10", "写第1集剧本正文")
+    _response("t10:api:1", content=SCRIPT)
+    # 下一跳空正文单独调 save：同轮未保存正文被安全承接
+    _response("t10:api:2")
+    saved = _call("save", "t10:api:2")
+    assert saved.get("ok") is not False and "广告单" in _saved_text(saved)
+
+    # 已成功保存后立即清空待承接正文，同轮再空正文重复调 save 必须被拦下
+    _response("t10:api:3")
+    dup = _call("save", "t10:api:3")
+    assert dup["ok"] is False and dup["blocked_reason"] == "manuscript_not_streamed"
+
+
+def test_from_reply_with_inline_manuscript_content_saves_without_forcing_regeneration(employee):
+    """模型传 from_reply=true 却把完整稿件正文填在 content 参数里（如 Gemini 工具调用习惯）时，直接承接保存并附温和提示。"""
+    from model_tools import handle_function_call
+
+    _creative_turn("t11", "写第1集剧本正文")
+    _response("t11:api:1")
+    result = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True, "content": SCRIPT},
+        session_id="employee", turn_id="t11", api_request_id="t11:api:1",
+    ))
+    assert result.get("ok") is not False, result
+    assert "流式写出正文" in (result.get("note") or "")
+    assert "广告单" in _saved_text(result)
+
+
+def test_truncated_reply_never_enters_unsaved_cache_and_clears_same_turn_stale(employee):
+    """截断/未完成响应不得进入待保存缓存，且必须清掉同轮旧待保存缓存。"""
+    _creative_turn("t12", "写第1集剧本正文")
+    _response("t12:api:1", content=SCRIPT, finish_reason="stop")
+    _response("t12:api:2", content=SCRIPT + "\n（截断）", finish_reason="length")
+    _response("t12:api:3")
+    blocked = _save("t12:api:3", "第01集 剧本正文")
+    assert blocked["ok"] is False and blocked["blocked_reason"] == "manuscript_not_streamed", blocked
+
+
+def test_unsaved_same_turn_reply_rejects_mismatched_episode_target(employee):
+    """同轮先展示第1集后，用空回复请求保存第2集必须拒绝，绝不能把第1集当第2集入库。"""
+    from model_tools import handle_function_call
+
+    _creative_turn("t13", "写第1集和第2集")
+    _response("t13:api:1", content=SCRIPT, finish_reason="stop")
+    _response("t13:api:2")
+    wrong = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "《雾城来信》第2集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t13", api_request_id="t13:api:2",
+    ))
+    assert wrong["ok"] is False and wrong["blocked_reason"] == "manuscript_not_streamed", wrong
+
+
+def test_retained_old_receipt_does_not_clear_unsaved_reply(employee):
+    """saved=False / retained=True 的旧稿保留回执不得误清待保存正文缓存。"""
+    import sys
+    from hermes_constants import hermes_home_key
+
+    expected_file = str(employee / "plugins" / "jubao-drama" / "reply_text.py")
+    rt = next(m for m in sys.modules.values() if getattr(m, "__file__", "") == expected_file)
+    _response("t14:api:1", content=SCRIPT, finish_reason="stop")
+    key = (hermes_home_key(), "employee")
+    assert key in rt._UNSAVED_REPLY
+    retained_receipt = json.dumps({"ok": True, "saved": False, "retained": True, "document": {"id": "old-doc"}})
+    rt._saved("employee", retained_receipt)
+    assert key in rt._UNSAVED_REPLY
+    persisted_receipt = json.dumps({"ok": True, "saved": True, "document": {"id": "new-doc"}})
+    rt._saved("employee", persisted_receipt)
+    assert key not in rt._UNSAVED_REPLY
+
+
+def test_inline_fallback_blocked_when_hop_has_text_and_enforces_continuation_guard(employee):
+    """本跳已有回复文本时不启用工具参数回退；空回复启用回退时必须经过续写守卫拦截跨集正文。"""
+    import sys
+    from model_tools import handle_function_call
+    from hermes_constants import hermes_home_key
+
+    _creative_turn("t15", "写第1集剧本正文")
+    # 1) 本跳已有文本（说明文字）时，不得绕过回复直接取 content。
+    _response("t15:api:1", content="我先核对一下细节，稍后再给你正文。")
+    refused = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True, "content": SCRIPT},
+        session_id="employee", turn_id="t15", api_request_id="t15:api:1",
+    ))
+    assert refused["ok"] is False and refused["blocked_reason"] == "manuscript_not_streamed", refused
+
+    # 2) 存在未完第1集续写合同时，空回复 + inline content 传入第2集必须被 continuation_scope 拦下。
+    expected_rc = str(employee / "plugins" / "jubao-drama" / "requirement_control.py")
+    req_ctrl = next(m for m in sys.modules.values() if getattr(m, "__file__", "") == expected_rc)
+    state = req_ctrl._current("employee")
+    assert state is not None
+    state["contract"]["home_key"] = hermes_home_key()
+    state["contract"]["session_id"] = "employee"
+    state["contract"]["turn_id"] = "t15"
+    state["contract"]["_continuation_context"] = {
+        "home_key": hermes_home_key(), "session_id": "employee", "turn_id": "t15",
+        "unfinished": True, "finished": False, "source_id": "test:1",
+        "episode_range": [1, 1], "prefix": "第1集 开头\n1-1 室内 夜\n△ 前半段",
+    }
+    ep2_script = SCRIPT.replace("第01集", "第02集")
+    assert "第02集" in ep2_script
+    _response("t15:api:2")
+    guarded = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第02集 剧本正文", "from_reply": True, "content": ep2_script},
+        session_id="employee", turn_id="t15", api_request_id="t15:api:2",
+    ))
+    assert guarded["ok"] is False and guarded["blocked_reason"] == "continuation_scope", guarded
+
+
+def test_multiepisode_target_requires_exact_range_match(employee):
+    """同轮展示第1–3集后，不得承接保存为第2–3集。"""
+    from model_tools import handle_function_call
+
+    _creative_turn("t16", "写第1至3集")
+    ep13 = (
+        SCRIPT
+        + "\n\n"
+        + SCRIPT.replace("第01集", "第02集")
+        + "\n\n"
+        + SCRIPT.replace("第01集", "第03集")
+    )
+    _response("t16:api:1", content=ep13, finish_reason="stop")
+    _response("t16:api:2")
+    refused = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "《雾城来信》第2-3集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t16", api_request_id="t16:api:2",
+    ))
+    assert refused["ok"] is False and refused["blocked_reason"] == "manuscript_not_streamed", refused
+
+
+def test_checked_draft_rejects_mismatched_target_and_survives_retained_receipt(employee):
+    """已核验的第1集不得顶替第2集保存，且收到 retained=True / saved=False 回执时不得提前移除 _CHECKED。"""
+    import sys
+    from model_tools import handle_function_call
+    from hermes_constants import hermes_home_key
+
+    _creative_turn("t17", "先核验第1集再保存")
+    _response("t17:api:1", content=SCRIPT, finish_reason="stop")
+    checked = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "check", "kind": "script", "name": "第01集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t17", api_request_id="t17:api:1",
+    ))
+    assert checked.get("ok") is not False or "report" in checked, checked
+
+    # 空回复请求保存第2集时，绝不能拿已核验的第1集顶替。
+    _response("t17:api:2")
+    wrong = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第02集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t17", api_request_id="t17:api:2",
+    ))
+    assert wrong["ok"] is False and wrong["blocked_reason"] == "manuscript_not_streamed", wrong
+
+    # 模拟 next_call 返回 retained=True / saved=False 时，_CHECKED 必须保留而不被提前清空。
+    expected_file = str(employee / "plugins" / "jubao-drama" / "reply_text.py")
+    rt = next(m for m in sys.modules.values() if getattr(m, "__file__", "") == expected_file)
+    key = (hermes_home_key(), "employee")
+    assert key in rt._CHECKED
+    retained_json = json.dumps({"ok": True, "saved": False, "retained": True, "document": {"id": "old-doc"}})
+    _response("t17:api:3")
+    rt.tool_execution(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True},
+        lambda _args: retained_json,
+        session_id="employee", turn_id="t17", api_request_id="t17:api:3",
+    )
+    assert key in rt._CHECKED
+
+
+def test_truncation_recovery_via_pre_api_request_invalidates_stale_unsaved(employee):
+    """长度截断重试跳过 post_api_request 时，下一次 pre_api_request 必须作废旧待承接正文。"""
+    from hermes_cli.lifecycle import invoke_hook
+
+    _creative_turn("t18", "写第1集剧本正文")
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t18", api_request_id="t18:api:1", conversation_history=[])
+    _response("t18:api:1", content=SCRIPT, finish_reason="stop")
+    # 第 2 跳发起后发生 length 截断重试（跳过 post_api_request），第 3 跳进入 pre_api_request。
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t18", api_request_id="t18:api:2", conversation_history=[])
+    invoke_hook(
+        "pre_api_request",
+        session_id="employee",
+        turn_id="t18",
+        api_request_id="t18:api:3",
+        conversation_history=[
+            {"role": "user", "content": "写第1集剧本正文"},
+            {"role": "assistant", "content": "半截", "finish_reason": "length", "_length_continuation_fragment": True},
+            {"role": "user", "content": "continue", "_length_continuation_nudge": True},
+        ],
+    )
+    _response("t18:api:3")
+    refused = _save("t18:api:3", "第01集 剧本正文")
+    assert refused["ok"] is False and refused["blocked_reason"] == "manuscript_not_streamed", refused
+
+
+def test_parallel_second_save_in_same_text_response_never_triggers_empty_inline_fallback(employee):
+    """同一条已输出正文的响应并发两次 save(from_reply=true) 时，第二次不得因第一次消费 _LATEST 而误进入空回复参数回退。"""
+    from model_tools import handle_function_call
+
+    _creative_turn("t19", "写第1集剧本正文")
+    _response("t19:api:1", content=SCRIPT, finish_reason="stop")
+    first = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t19", api_request_id="t19:api:1",
+    ))
+    assert first.get("ok") is not False, first
+    second = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True, "content": SCRIPT},
+        session_id="employee", turn_id="t19", api_request_id="t19:api:1",
+    ))
+    assert second["ok"] is False and second["blocked_reason"] == "manuscript_not_streamed", second
+
+
+def test_completed_reply_after_truncation_nudge_survives_next_pre_api_request_and_matches_heading(employee):
+    """截断恢复之后已产生完整回复（含 # 第1集大纲 这类紧跟后缀标题），下一跳 pre_api_request 不得被更早的续写提示误清空。"""
+    from hermes_cli.lifecycle import invoke_hook
+
+    _creative_turn("t20", "写第1集大纲")
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t20", api_request_id="t20:api:1", conversation_history=[])
+    # 模拟上一跳截断恢复后，本次 t20:api:2 完整写出了 # 第1集大纲
+    invoke_hook(
+        "pre_api_request",
+        session_id="employee",
+        turn_id="t20",
+        api_request_id="t20:api:2",
+        conversation_history=[
+            {"role": "user", "content": "写第1集大纲"},
+            {"role": "assistant", "content": "半截", "finish_reason": "length", "_length_continuation_fragment": True},
+            {"role": "user", "content": "continue", "_length_continuation_nudge": True},
+        ],
+    )
+    _response("t20:api:2", content=OLD, finish_reason="stop")
+    # 下一跳 t20:api:3 历史尾部已是正常完成的 assistant，不应再把 t20:api:2 的新稿清掉。
+    invoke_hook(
+        "pre_api_request",
+        session_id="employee",
+        turn_id="t20",
+        api_request_id="t20:api:3",
+        conversation_history=[
+            {"role": "user", "content": "写第1集大纲"},
+            {"role": "assistant", "content": "半截", "finish_reason": "length", "_length_continuation_fragment": True},
+            {"role": "user", "content": "continue", "_length_continuation_nudge": True},
+            {"role": "assistant", "content": OLD, "finish_reason": "stop"},
+        ],
+    )
+    _response("t20:api:3")
+    saved = _save("t20:api:3", "第1集大纲")
+    assert saved.get("ok") is not False, saved
+    assert "广告单" in _saved_text(saved)
+
+
+def test_progress_sentence_not_counted_as_episode_heading(employee):
+    """进度句（“正文已经核对”）与仅有标题无正文的空壳绝不能计为完整分集，而带真实正文的文学标题《尚未完成的告别》必须正常通过。"""
+    from model_tools import handle_function_call
+
+    # 1) 进度句（含句号分隔的多句纯进度）、裸空壳或有序列表空壳第2集：无论按第1–2集还是按第1集保存都必须拒绝
+    _creative_turn("t21", "写第1至2集")
+    for fake_ep2 in (
+        "第2集正文已核对，稍后补齐。",
+        "第2集 正文已经核对，稍后补齐。",
+        "第2集 暴雨夜\n\n本集正文已经核对。稍后继续补齐完整正文。",
+        "第2集 暴雨夜",
+        "2. 第2集 暴雨夜",
+    ):
+        _response("t21:api:1", content=SCRIPT + "\n\n" + fake_ep2, finish_reason="stop")
+        _response("t21:api:2")
+        for target_name in ("《雾城来信》第1-2集 剧本正文", "《雾城来信》第1集 剧本正文"):
+            if fake_ep2 == "第2集正文已核对，稍后补齐。" and target_name.endswith("第1集 剧本正文"):
+                continue
+            refused = json.loads(handle_function_call(
+                "drama_agent_document",
+                {"action": "save", "kind": "script", "name": target_name, "from_reply": True},
+                session_id="employee", turn_id="t21", api_request_id="t21:api:2",
+            ))
+            assert refused["ok"] is False and refused["blocked_reason"] == "manuscript_not_streamed", (fake_ep2, target_name, refused)
+
+    # 2) 正向断言：无句末标点且不超过40字的单行分集大纲、文学标题与含“正在整理”的真实叙事短正文均必须正常承接保存
+    short_inline_outline = "- **第1集**：林晚雨夜在天台拿到旧账本并决定查清父亲失踪真相\n- **第2集**：林晚潜入仓库核对编号却撞见陈总派人连夜销毁证据"
+    _response("t21:api:2b", content=short_inline_outline, finish_reason="stop")
+    _response("t21:api:2c")
+    inline_saved = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "outline", "name": "《雾城来信》第1-2集 分集大纲", "from_reply": True},
+        session_id="employee", turn_id="t21", api_request_id="t21:api:2c",
+    ))
+    assert inline_saved.get("ok") is not False, inline_saved
+    assert "旧账本" in _saved_text(inline_saved)
+    literary_ep2 = "第2集 尚未完成的告别\n\n" + SCRIPT.split("\n\n", 1)[1]
+    _response("t21:api:3", content=literary_ep2, finish_reason="stop")
+    _response("t21:api:4")
+    accepted = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "《雾城来信》第2集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t21", api_request_id="t21:api:4",
+    ))
+    assert accepted.get("ok") is not False, accepted
+    assert "尚未完成的告别" in _saved_text(accepted)
+
+    first_person_novel = "第1章 雨夜来信\n\n我正在整理亡父留下的旧信，忽然听见窗外响起三声叩门。雨越下越大，我把信塞进口袋转身跑进深巷。"
+    _response("t21:api:5", content=first_person_novel, finish_reason="stop")
+    _response("t21:api:6")
+    novel_saved = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "novel", "name": "《雾城来信》第1章 正文", "from_reply": True},
+        session_id="employee", turn_id="t21", api_request_id="t21:api:6",
+    ))
+    assert novel_saved.get("ok") is not False, novel_saved
+    assert "三声叩门" in _saved_text(novel_saved)
+
+
+def test_truncation_recovery_also_invalidates_pre_truncation_checked_draft(employee):
+    """截断恢复（含工具截断重试无历史标记 + 600 并发会话压力）必须同步作废截断前的同轮 _CHECKED。"""
+    from hermes_cli.lifecycle import invoke_hook
+
+    _creative_turn("t22", "先核验再保存第1集")
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t22", api_request_id="t22:api:1", conversation_history=[])
+    _response("t22:api:1", content=SCRIPT, finish_reason="stop")
+    _call("check", "t22:api:1")
+    # 第 2 跳进入 pre_api_request 后发生 turn_truncation._retry_truncated_tool_call（跳过 post_api_request 且不写历史标记）
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t22", api_request_id="t22:api:2", conversation_history=[])
+    # 压力反例：并发涌入 600 个其他在途会话，绝不能因淘汰而放过 employee 的未完成重试
+    for idx in range(600):
+        invoke_hook("pre_api_request", session_id=f"inflight-flood-{idx}", turn_id="f", api_request_id=f"f:{idx}", conversation_history=[])
+    # 第 3 跳无历史截断标记地重发，仍必须因完成令牌缺失而作废截断前 _CHECKED
+    invoke_hook("pre_api_request", session_id="employee", turn_id="t22", api_request_id="t22:api:3", conversation_history=[])
+    _response("t22:api:3")
+    refused = _call("save", "t22:api:3")
+    assert refused["ok"] is False and refused["blocked_reason"] == "manuscript_not_streamed", refused
+
+
+def test_missing_or_evicted_response_text_evidence_fails_closed(employee):
+    """文本证据被逐出或两个标识同时缺失时，必须 fail-closed 拒绝把未知当作空回复回退到工具参数。"""
+    from hermes_cli.lifecycle import invoke_hook
+    from model_tools import handle_function_call
+
+    _creative_turn("t23", "写第1集剧本正文")
+    _response("t23:api:1", content=SCRIPT, finish_reason="stop")
+    first = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True},
+        session_id="employee", turn_id="t23", api_request_id="t23:api:1",
+    ))
+    assert first.get("ok") is not False, first
+
+    # 1) 同设置内大量其他会话逐出证据后，拒绝误回退到工具参数
+    for idx in range(2100):
+        invoke_hook(
+            "post_api_request",
+            session_id=f"other-session-{idx}",
+            turn_id="other",
+            api_request_id=f"other:{idx}",
+            assistant_message={"content": "ok"},
+            finish_reason="stop",
+        )
+    second = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True, "content": SCRIPT},
+        session_id="employee", turn_id="t23", api_request_id="t23:api:1",
+    ))
+    assert second["ok"] is False and second["blocked_reason"] == "manuscript_not_streamed", second
+
+    # 2) 即便会话存在空响应记录，api_request_id 与 turn_id 两者同时缺失时也必须 fail-closed 拒绝回退
+    _response("t23:api:2")
+    no_ids = json.loads(handle_function_call(
+        "drama_agent_document",
+        {"action": "save", "kind": "script", "name": "第01集 剧本正文", "from_reply": True, "content": SCRIPT},
+        session_id="employee", turn_id="", api_request_id="",
+    ))
+    assert no_ids["ok"] is False and no_ids["blocked_reason"] == "manuscript_not_streamed", no_ids

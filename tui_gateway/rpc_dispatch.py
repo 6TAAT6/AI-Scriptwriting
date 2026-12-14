@@ -59,7 +59,12 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
         normalized = _normalize_request(req)
         if isinstance(normalized, dict):
             return normalized
-        if normalized[1] not in _LONG_HANDLERS:
+        is_pooled = normalized[1] in _LONG_HANDLERS or (
+            normalized[1] == "config.set"
+            and isinstance(normalized[2], dict)
+            and normalized[2].get("key") == "model"
+        )
+        if not is_pooled:
             return handle_request(req)
         from hermes_cli.backend_retirement import retirement
 

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createStudioEdge } from '../index.mjs'
 
@@ -111,7 +112,11 @@ test('删除自己的普通或归档聊天会清除真实会话与侧栏归属�
   }
   assert.equal(f.deleted.length, 6)
   assert.deepEqual(f.closed.sort(), [f.admin.user.profile + '-idle', f.employee.user.profile + '-idle'].sort())
-  assert.ok(!JSON.stringify(await readFile(path.join(f.root, 'state/sidebar.json'), 'utf8')).includes('准备删除'))
+  const sidebarDb = new DatabaseSync(path.join(f.root, 'state/sidebar.sqlite'))
+  try {
+    const persisted = sidebarDb.prepare('SELECT data_json FROM sidebar_sessions').all()
+    assert.ok(!JSON.stringify(persisted).includes('准备删除'))
+  } finally { sidebarDb.close() }
 })
 
 test('归档项目可彻底删除其中聊天，活动任务和跨账号项目必须拒绝', async t => {

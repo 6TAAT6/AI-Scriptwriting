@@ -109,6 +109,20 @@ def _cjk_fts_config_enabled() -> bool:
     return value is None or str(value).strip().lower() not in ("0", "false", "off", "no")
 
 
+def _trigram_fts_config_enabled() -> bool:
+    """读取当前 profile 的 ``sessions.trigram_fts``（默认 True；不新增非敏感环境变量）。"""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = (load_config_readonly().get("sessions") or {}).get("trigram_fts")
+    except Exception:
+        return True
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("0", "false", "off", "no")
+
+
 def load_fts5_cjk_extension(conn: sqlite3.Connection) -> bool:
     """Best-effort load of the cjk_unicode61 tokenizer; False (never raises) when
     the .so is absent, ``sessions.cjk_fts`` is off, or loading is compiled out."""
@@ -320,6 +334,17 @@ class SessionFtsSetupMixin:
     @staticmethod
     def _drop_fts_triggers(cursor: sqlite3.Cursor) -> None:
         for trigger in _FTS_TRIGGERS:
+            try:
+                cursor.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            except sqlite3.OperationalError:
+                pass
+
+    @staticmethod
+    def _drop_trigram_fts_triggers(cursor: sqlite3.Cursor) -> None:
+        """仅移除 trigram 同步触发器，避免在 ``sessions.trigram_fts=false`` 且 CJK 索引可用时继续产生 trigram 写放大。"""
+        for trigger in _FTS_TRIGGERS:
+            if "_trigram_" not in trigger:
+                continue
             try:
                 cursor.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             except sqlite3.OperationalError:

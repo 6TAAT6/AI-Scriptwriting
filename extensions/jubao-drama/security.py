@@ -16,7 +16,7 @@ ALLOWED_TOOLS = frozenset({
     "drama_project_create", "drama_project_status", "drama_material_import", "drama_submit",
     "drama_confirm", "drama_review", "drama_export", "drama_rules_read", "todo_list", "clarify", "delegate_task", "image_generate",
     "skills_list", "skill_view", "drama_agent_document", "memory", "session_search",
-    "drama_story_bible", "drama_requirements",
+    "drama_story_bible", "drama_requirements", "drama_fanqie_reference",
 })
 _DENIED = "当前创作账号只允许处理本账号的剧本资料与创作流程。"
 _DRAMA_TOOLS = frozenset({
@@ -26,6 +26,23 @@ _DRAMA_TOOLS = frozenset({
 _DELEGATION_FIELDS = frozenset({"tasks", "goal", "context", "output_schema", "action", "subagent_id", "message"})
 _DELEGATION_TASK_FIELDS = frozenset({"goal", "context", "output_schema", "group"})
 _LOGGER = logging.getLogger(__name__)
+_DATA_ROOTS = ("attachments", "workspace")
+
+
+class OutsideAccountPath(PermissionError):
+    """资料路径不在当前账号的资料目录内。访问照样拒绝，但这是路径参数写错：模型按上传回执改正路径即可重试，
+    不应像越权调用那样让整轮停止（正式 11-26 有 33 次读稿因此整轮暂停）。"""
+
+
+def _account_relative(value: Path, home: Path) -> Path | None:
+    """模型偶尔把账号目录之前的前缀抄错：11-25 晚起 aigateway 的 gemini-3.8-flash 会把路径里的 hermes 写成 h3rm3s，
+    账号目录名本身是对的。资料根目录（attachments/workspace）的上一级正好是本账号目录名时，取资料根目录及其后的部分
+    放回本账号目录下重新解析。纯字面换算，不探测其他位置；账号目录名不同（别人的账号或抄错一位）一律不换算。"""
+    parts = value.parts
+    for index in range(len(parts) - 2, 0, -1):
+        if parts[index] in _DATA_ROOTS and parts[index - 1] == home.name:
+            return home.joinpath(*parts[index:])
+    return None
 
 
 def _blocked(error: str, reason: str, required_user_action: str, *, retryable: bool = True) -> str:
@@ -158,7 +175,7 @@ def tool_execution(tool_name, args, next_call, *, session_id="", **_kwargs):
         child = limited and is_delegated_child_context()
         if child:
             from .child_readonly import allowed, read_parent_basis
-            if not allowed(tool_name, args):
+            if not allowed(tool_name, args, session_id=session_id):
                 return _blocked("子代理只能读取创作依据并返回分析，不保存、核验、导出或修改状态。",
                                 "child_readonly", "把分析与修改建议返回主创作会话。")
             if tool_name in {"drama_agent_document", "drama_story_bible", "drama_requirements", "session_search"}:
@@ -194,6 +211,14 @@ def tool_execution(tool_name, args, next_call, *, session_id="", **_kwargs):
                 if selected != "oa6-1":
                     return _blocked("当前 Agent 使用独立 skill 与 drama_agent_document，不使用 OA6.1 的改编工作流。",
                                     "agent_workflow_mismatch", "改用当前 Agent 支持的独立 skill/工具，或由用户切换到 OA6.1。")
+            if selected and CAPABILITIES.get(selected, {}).get("own_protocol"):
+                from .tool_scope import OWN_PROTOCOL_HIDDEN
+                disallowed_own = OWN_PROTOCOL_HIDDEN - frozenset(CAPABILITIES[selected].get("host_tools") or ())
+                if tool_name in disallowed_own and not (
+                    tool_name == "drama_agent_document" and isinstance(args, dict) and args.get("action") in {"list", "read", "export"}
+                ):
+                    return _blocked("当前主 Agent 按自带协议运行，不使用该宿主工具。",
+                                    "agent_tool_not_enabled", "请仅使用当前主 Agent 已启用的创作与交付工具。")
             # 员工不选能力直接要稿件时，稿件照常保存与核验；创作规则（Agent/技能）仍须明确选择才能加载。
             if (tool_name == "drama_agent_document" and args.get("action") != "check"
                     and not selected and not active_skills(session_id) and not requested_creative(session_id)):
@@ -250,12 +275,28 @@ def data_path(value: Path, *, writing=False) -> tuple[Path, Path]:
     try:
         relative = candidate.relative_to(home)
     except ValueError:
-        raise PermissionError(_DENIED) from None
-    if len(relative.parts) < 2 or relative.parts[0] not in roots or any(
-        part in {".", ".."} or part.startswith(".") for part in relative.parts
-    ):
+        # 只纠正读取：写入目标写错时拒绝并让模型改正，不把文件悄悄落到别的位置。
+        repaired = None if writing else _account_relative(candidate, home)
+        if repaired is None:
+            raise OutsideAccountPath(_DENIED) from None
+        _LOGGER.info("资料路径不在本账号目录，已按资料根目录换算到本账号：%s -> %s", candidate, repaired)
+        candidate, relative = repaired, repaired.relative_to(home)
+    if any(part in {".", ".."} or part.startswith(".") for part in relative.parts):
         raise PermissionError(_DENIED)
+    if len(relative.parts) < 2 or relative.parts[0] not in roots:
+        raise OutsideAccountPath(_DENIED)
     return home, candidate
+
+
+def unrestricted_material_path(candidate: Path) -> Path:
+    """不受限账号（超级管理员）读取时同样纠正抄错的账号目录前缀：原路径不存在、本账号下换算出的文件存在才换。"""
+    if candidate.exists():
+        return candidate
+    repaired = _account_relative(candidate, get_hermes_home().absolute())
+    if repaired is not None and repaired.is_file():
+        _LOGGER.info("资料路径不存在，已按资料根目录换算到本账号：%s -> %s", candidate, repaired)
+        return repaired
+    return candidate
 
 
 @contextmanager
@@ -342,7 +383,7 @@ def llm_request(request, **_kwargs):
     from agent.delegation_context import is_delegated_child_context
     if is_delegated_child_context():
         from .child_readonly import project_tools
-        changed = project_tools(request)
+        changed = project_tools(request, session_id=str(_kwargs.get("session_id") or ""))
     else:
         changed = deepcopy(request)
     # 只变换请求中的系统身份段；用户稿件、历史回复和工具回执保持原字节内容。

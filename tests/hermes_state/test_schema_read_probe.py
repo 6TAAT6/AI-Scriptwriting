@@ -63,6 +63,9 @@ class TestSchemaReadProbeStatements:
             # Indexes that depend on the column must be removed before SQLite
             # can emulate a pre-column legacy store via DROP COLUMN.
             conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+            conn.execute("DROP TRIGGER IF EXISTS messages_session_list_raw_insert")
+            conn.execute("DROP TRIGGER IF EXISTS messages_session_list_ts_update")
+            conn.execute("DROP TRIGGER IF EXISTS sessions_list_activity_raw_update")
             conn.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
             # The failure must come from the sessions probe naming the exact
             # column — not incidentally from some other statement — so a

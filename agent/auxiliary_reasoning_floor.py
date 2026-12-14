@@ -30,10 +30,56 @@ _FLOORED_ROUTES: set[tuple[str, str]] = set()
 _DISABLED_EFFORTS = {"none", "off", "disabled", "false", "0"}
 
 
+def _normalize_provider_key(provider: Optional[str]) -> str:
+    """将接入标识归一化为具体路由名；auto/main 等动态占位符留空以按解析后的路由区分。"""
+    raw = str(provider or "").strip().lower()
+    if raw.startswith("custom:"):
+        raw = raw[len("custom:"):].strip()
+    return "" if raw in {"auto", "main"} else raw
+
+
+def _safe_host_summary(base_url: Optional[str]) -> str:
+    """仅提取安全主机与非默认端口（剥离 userinfo、路径与查询参数），避免日志残留合成凭据或令牌。"""
+    if not base_url:
+        return ""
+    try:
+        parsed = urlparse(str(base_url))
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if port is not None and (scheme, port) not in {("http", 80), ("https", 443)}:
+        return f"{host}:{port}"
+    return host
+
+
+def _display_route(provider: Optional[str], base_url: Optional[str]) -> str:
+    """供日志输出的脱敏路由摘要：仅输出接入名与安全主机端口摘要。"""
+    host_summary = _safe_host_summary(base_url)
+    prov_norm = _normalize_provider_key(provider)
+    if prov_norm and host_summary:
+        return f"{prov_norm}@{host_summary}"
+    return prov_norm or host_summary or "provider"
+
+
 def _route_key(provider: Optional[str], base_url: Optional[str]) -> str:
-    """Endpoint host:port when known (a base_url override turns a named provider into ``custom``), else
-    the provider name — the same key shape ``auxiliary_structured_output`` uses."""
-    return (urlparse(base_url or "").netloc or "").lower() or str(provider or "").strip().lower()
+    """按 (当前 profile 目录, 完整路由 URL, 接入标识) 生成隔离键（仅进程内集合使用，绝不输出到日志）。
+
+    Studio 多接入在同一进程本机回环端口下通过 ``/scope/<route_id>/v1`` 区分不同上游，且多个员工
+    profile 之间相互隔离，不能只取 ``netloc`` 作为全局记忆键。
+    """
+    from hermes_constants import hermes_home_key
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    url_norm = normalize_route_base_url(base_url) if base_url else ""
+    prov_norm = _normalize_provider_key(provider)
+    route_identity = f"{prov_norm}@{url_norm}" if (prov_norm and url_norm) else (url_norm or prov_norm)
+    return f"{hermes_home_key()}|{route_identity}"
 
 
 def _is_disabled(reasoning_config: Any) -> bool:
@@ -121,6 +167,6 @@ def known_reasoning_floor(
         return reasoning_config
     logger.info(
         "Auxiliary %s: %s (%s) cannot disable reasoning; sending effort=%s up front",
-        task or "call", _route_key(provider, base_url) or "provider", model or "model", REASONING_FLOOR_EFFORT,
+        task or "call", _display_route(provider, base_url) or "provider", model or "model", REASONING_FLOOR_EFFORT,
     )
     return floor_reasoning_config(reasoning_config)

@@ -8,12 +8,36 @@ export interface AvailableSuggestions { entryId: string; suggestions: NextStepSu
 
 const MARKER = 'studio-suggestions'
 
+const SUGGESTION_KIND_LABELS: Record<string, string> = {
+  outline: '大纲稿件',
+  novel: '章节正文',
+  document: '设定档案',
+  analysis: '审查报告',
+  script: '剧本稿件',
+  internal: '内部记录'
+}
+
+/** 将模型在建议卡中偶发带出的内部稿件类型参数收口为纯中文自然表述，不影响正常英文与版本标记。 */
+function normalizeSuggestionText(value: string): string {
+  return value
+    .replace(/[（(]\s*(?:kind\s*=\s*["']?(?:outline|novel|document|analysis|script|internal)["']?|from_reply\s*=\s*(?:true|false))\s*[）)]/gi, '')
+    .replace(/[，,；;、\s]*\bfrom_reply\s*=\s*(?:true|false)\b/gi, '')
+    .replace(/\s*\bkind\s*=\s*["']?(outline|novel|document|analysis|script|internal)["']?\s*(?:类)?\s*(?:稿件|正文|报告|档案)?/gi, (_m, kind: string) => SUGGESTION_KIND_LABELS[kind.toLowerCase()] ?? '稿件')
+    .replace(/(新的)?\s*\b(outline|novel|document|analysis|script)\b\s*(?:类)?\s*(?:稿件|正文|报告|档案)/gi, (_m, prefix: string | undefined, kind: string) => `${prefix ?? ''}${SUGGESTION_KIND_LABELS[kind.toLowerCase()]}`)
+    .replace(/\s*\b(outline|novel|document|analysis|script)\b\s*类/gi, (_m, kind: string) => {
+      const lower = kind.toLowerCase()
+      return lower === 'outline' ? '大纲类' : lower === 'novel' ? '小说正文类' : lower === 'document' ? '设定资料类' : lower === 'analysis' ? '分析报告类' : '剧本类'
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
 function uniqueSuggestions(values: unknown[]): NextStepSuggestion[] {
   const result: NextStepSuggestion[] = []
   for (const item of values) {
     if (!item || typeof item !== 'object' || !('label' in item) || !('prompt' in item)
       || typeof item.label !== 'string' || typeof item.prompt !== 'string') continue
-    const label = item.label.trim(), prompt = item.prompt.trim()
+    const label = normalizeSuggestionText(item.label), prompt = normalizeSuggestionText(item.prompt)
     if (!label || label.length > 40 || /[\r\n]/.test(label) || !prompt || prompt.length > 1200) continue
     if (result.some(row => row.prompt === prompt || row.label === label)) continue
     result.push({ label, prompt, ...('recommended' in item && item.recommended === true && !result.some(row => row.recommended) ? { recommended: true } : {}) })
@@ -181,7 +205,7 @@ export function splitSuggestions(text: string, streaming = false): SuggestionMes
     const preceding = splitSuggestions(inline.text, streaming)
     return { text: preceding.text, suggestions: uniqueSuggestions([...preceding.suggestions, ...inline.suggestions]) }
   }
-  const opening = /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*studio-suggestions[ \t]*(?:\r?\n|$)/gi
+  const opening = /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*studio-suggestions>?[ \t]*(?:\r?\n|$)/gi
   const fragments: string[] = []
   const choices: NextStepSuggestion[] = []
   let cursor = 0

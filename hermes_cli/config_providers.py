@@ -525,29 +525,101 @@ def get_custom_provider_session_affinity_header(
     return ""
 
 
+def _normalize_lookup_provider_key(provider: Any) -> str:
+    """将 ``custom:<id>`` 或裸 ``<id>`` 归一化为 ``providers.<id>`` 的键名；通用占位符返回空串。"""
+    raw = coerce_provider_id(provider)
+    if raw.lower().startswith("custom:"):
+        raw = raw[len("custom:"):].strip()
+    return "" if raw.lower() in {"", "custom", "auto", "main"} else raw
+
+
+def _entry_matches_provider_key(entry: Dict[str, Any], provider_key: str) -> bool:
+    if not provider_key or not isinstance(entry, dict):
+        return False
+    target = provider_key.lower()
+    for field in ("provider_key", "name"):
+        val = coerce_provider_id(entry.get(field)).lower()
+        if val and val == target:
+            return True
+    return False
+
+
+def _entries_for_provider_or_route(
+    base_url: str,
+    provider: str,
+    custom_providers: Optional[List[Dict[str, Any]]],
+    config: Optional[Dict[str, Any]],
+) -> Iterator[Dict[str, Any]]:
+    """当明确指定命名接入时严格限定在该命名接入内解析，不向同 URL 的其他命名接入扩散；未指定命名接入时按 URL 匹配。"""
+    from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
+
+    prov_key = _normalize_lookup_provider_key(provider)
+    target_url = normalize_route_base_url(base_url) if base_url else ""
+    if not prov_key and not target_url:
+        return
+    if custom_providers is None:
+        try:
+            custom_providers = get_compatible_custom_providers(
+                load_config_readonly() if config is None else config
+            )
+        except Exception:
+            raw = config.get("custom_providers") if isinstance(config, dict) else None
+            custom_providers = raw if isinstance(raw, list) else []
+    if not isinstance(custom_providers, list):
+        return
+    entries = [e for e in custom_providers if isinstance(e, dict)]
+    if prov_key:
+        named_entries = [entry for entry in entries if _entry_matches_provider_key(entry, prov_key)]
+        if named_entries:
+            if target_url:
+                url_matched_named = [
+                    entry for entry in named_entries
+                    if normalize_route_base_url(entry.get("base_url")) == target_url
+                ]
+                if url_matched_named:
+                    yield from url_matched_named
+                    return
+                # 调用方为该请求显式覆写了不同于命名接入默认地址的 base_url，按实际目标 URL 解析
+                for entry in entries:
+                    if normalize_route_base_url(entry.get("base_url")) == target_url:
+                        yield entry
+                return
+            yield from named_entries
+            return
+    if target_url:
+        for entry in entries:
+            if normalize_route_base_url(entry.get("base_url")) == target_url:
+                yield entry
+
+
+def _lookup_model_candidates(model: str) -> Tuple[str, ...]:
+    raw = str(model or "").strip()
+    if not raw:
+        return ()
+    candidates = [raw]
+    if ":" in raw and not raw.lower().startswith("http"):
+        pref, rest = raw.split(":", 1)
+        if pref.lower() == "custom" and rest.strip():
+            candidates.append(rest.strip())
+    bare = candidates[-1].rsplit("/", 1)[-1]
+    if bare and bare not in candidates:
+        candidates.append(bare)
+    return tuple(candidates)
+
+
 def get_custom_provider_context_length(
     model: str,
-    base_url: str,
+    base_url: str = "",
     custom_providers: Optional[List[Dict[str, Any]]] = None,
-    config: Optional[Dict[str, Any]] = None) -> Optional[int]:
-    """Per-model ``context_length`` override from a route-matching entry, or ``None``.
+    config: Optional[Dict[str, Any]] = None,
+    provider: str = "") -> Optional[int]:
+    """Per-model or entry-level ``context_length`` override from a provider- or route-matching entry, or ``None``.
 
     Before this helper existed, the lookup was duplicated in ``run_agent.py``'s startup path only; every
     other path (notably ``/model`` switch) fell back to the 128K default. See #15779.
     """
-    from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
-    if not model or not base_url:
+    if not model or (not base_url and not _normalize_lookup_provider_key(provider)):
         return None
-    if custom_providers is None:
-        try:
-            # Step 0c now runs for every route with a base_url; the read-only loader skips the
-            # per-call deepcopy load_config() pays (same pattern as get_custom_provider_model_capability).
-            custom_providers = get_compatible_custom_providers(load_config_readonly() if config is None else config)
-        except Exception:
-            if config is None:
-                return None
-            raw = config.get("custom_providers")
-            custom_providers = raw if isinstance(raw, list) else []
 
     def _positive_int(raw: Any) -> Optional[int]:
         try:
@@ -556,17 +628,50 @@ def get_custom_provider_context_length(
             return None
         return ctx if ctx > 0 else None
 
-    for model_cfg in _route_model_cfgs(model, base_url, custom_providers, config):
-        ctx = _positive_int(model_cfg.get("context_length"))
-        if ctx is not None:
-            return ctx
-    # Entry-level ``context_length`` (a documented key) backs every model the entry serves when no
-    # per-model override exists; without it the /model switch re-derivation fell to the hardcoded
-    # catalog while a cold start honoured the same setting via model.context_length (#98387).
-    for entry in _entries_for_route(base_url, custom_providers, config):
+    matched_entries = list(_entries_for_provider_or_route(base_url, provider, custom_providers, config))
+    model_candidates = _lookup_model_candidates(model)
+    for entry in matched_entries:
+        for candidate in model_candidates:
+            model_cfg = _route_model_cfg(entry, candidate)
+            if model_cfg is not None:
+                ctx = _positive_int(model_cfg.get("context_length"))
+                if ctx is not None:
+                    return ctx
+        # 同一接入条目内无模型级覆盖时，立即采用该接入自身的 entry-level context_length，不被其他同 URL 接入覆盖。
         ctx = _positive_int(entry.get("context_length"))
         if ctx is not None:
             return ctx
+    return None
+
+
+def get_custom_provider_supported_efforts(
+    model: str,
+    base_url: str = "",
+    provider: str = "",
+    custom_providers: Optional[List[Dict[str, Any]]] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[str, ...]]:
+    """读取 ``providers.<接入>.models.<model>.supported_efforts`` 显式声明的思考档位元组；未声明时返回 ``None``。"""
+    if not model or (not base_url and not _normalize_lookup_provider_key(provider)):
+        return None
+    from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS
+
+    matched_entries = list(_entries_for_provider_or_route(base_url, provider, custom_providers, config))
+    model_candidates = _lookup_model_candidates(model)
+    for entry in matched_entries:
+        for candidate in model_candidates:
+            model_cfg = _route_model_cfg(entry, candidate)
+            if model_cfg is None or "supported_efforts" not in model_cfg:
+                continue
+            raw_efforts = model_cfg.get("supported_efforts")
+            if not isinstance(raw_efforts, (list, tuple)):
+                continue
+            declared = {
+                str(item).strip().lower()
+                for item in raw_efforts
+                if isinstance(item, str) and str(item).strip()
+            }
+            return tuple(level for level in OPENAI_COMPAT_WIRE_EFFORTS if level in declared)
     return None
 
 

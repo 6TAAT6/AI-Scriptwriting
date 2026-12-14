@@ -5,6 +5,17 @@ interface ActivityRecord { storedId: string; running: boolean; revision: number 
 interface ActiveRow { id: string; session_key: string; status: string }
 interface SnapshotTicket { epoch: number; revision: number; request: number }
 const ACTIVE = new Set(['starting', 'waiting', 'working', 'streaming', 'resuming'])
+/** 内存运行态追踪条目上限，防止长周期多会话切换持续堆积。 */
+export const MAX_ACTIVITY_RECORDS = 200
+const MAX_UNREAD_SESSIONS = 1000
+
+function pruneRecords(records: Record<string, ActivityRecord>): Record<string, ActivityRecord> {
+  const entries = Object.entries(records)
+  if (entries.length <= MAX_ACTIVITY_RECORDS) return records
+  // 优先保留全部运行中会话，其余按最近更新水位降序截断。
+  entries.sort(([, a], [, b]) => Number(b.running) - Number(a.running) || b.revision - a.revision)
+  return Object.fromEntries(entries.slice(0, MAX_ACTIVITY_RECORDS))
+}
 
 /** 运行态按真实会话身份保存，切换聊天不清除；迟到快照不能覆盖更新的事件。 */
 export class SessionActivity {
@@ -16,17 +27,23 @@ export class SessionActivity {
   private epoch = 0
   private request = 0
 
+  /** 返回当前内存追踪条目数量（用于容量守卫验证）。 */
+  get recordCount(): number {
+    return Object.keys(this.records.get()).length
+  }
+
   scope(profile: string) {
     const key = profile ? `drama-studio:${profile}:unread-v1` : ''
     if (key === this.storageKey) return
     this.storageKey = key
     let ids: unknown = []
     try { ids = key ? JSON.parse(localStorage.getItem(key) || '[]') : [] } catch { /* 损坏的本地标记不影响会话读取。 */ }
-    this.unread.set(new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string').slice(-1000) : []))
+    this.unread.set(new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string').slice(-MAX_UNREAD_SESSIONS) : []))
   }
   private saveUnread(ids: Set<string>) {
-    this.unread.set(ids)
-    try { if (this.storageKey) localStorage.setItem(this.storageKey, JSON.stringify([...ids].slice(-1000))) } catch { /* 浏览器存储不可写时本页仍可记录已读。 */ }
+    const bounded = new Set([...ids].slice(-MAX_UNREAD_SESSIONS))
+    this.unread.set(bounded)
+    try { if (this.storageKey) localStorage.setItem(this.storageKey, JSON.stringify([...bounded])) } catch { /* 浏览器存储不可写时本页仍可记录已读。 */ }
   }
   markRead(storedId: string) {
     if (!this.unread.get().has(storedId)) return
@@ -39,7 +56,7 @@ export class SessionActivity {
   }
   bind(runtimeId: string, storedId: string, running: boolean) {
     if (!runtimeId || !storedId) return
-    this.records.set({ ...this.records.get(), [runtimeId]: { storedId, running, revision: ++this.revision } })
+    this.records.set(pruneRecords({ ...this.records.get(), [runtimeId]: { storedId, running, revision: ++this.revision } }))
   }
   observe(event: StudioEvent, selected?: { runtimeId: string; storedId: string }, viewed = true, asyncPending = 0) {
     if (!event.session_id) return
@@ -50,7 +67,7 @@ export class SessionActivity {
     if (running === undefined) return
     const old = this.records.get()[event.session_id]
     const storedId = old?.storedId || (selected?.runtimeId === event.session_id ? selected.storedId : '')
-    this.records.set({ ...this.records.get(), [event.session_id]: { storedId, running, revision: ++this.revision } })
+    this.records.set(pruneRecords({ ...this.records.get(), [event.session_id]: { storedId, running, revision: ++this.revision } }))
     if (event.type === 'message.complete' && event.payload.status === 'complete' && !event.replayed && storedId) {
       if (viewed && selected?.storedId === storedId) this.markRead(storedId)
       else this.saveUnread(new Set([...this.unread.get(), storedId]))
@@ -66,6 +83,6 @@ export class SessionActivity {
       const newer = current[row.id]?.revision > ticket.revision ? current[row.id] : undefined
       next[row.id] = newer ? { ...newer, storedId: row.session_key } : { storedId: row.session_key, running: ACTIVE.has(row.status), revision: ticket.revision }
     }
-    this.records.set(next)
+    this.records.set(pruneRecords(next))
   }
 }

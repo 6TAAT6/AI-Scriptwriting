@@ -17,9 +17,12 @@ from agent.session_activity import (
 from hermes_startup_watchdog import report_startup_progress
 from hermes_state_errors import SessionActiveWriteGuardError
 from hermes_state_common import (
+    EPOCH_MAX, EPOCH_MIN,
     _LISTABLE_CHILD_SQL, _RECOVERABLE_END_REASONS,
-    _RECOVERABLE_END_REASONS_SQL, _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _non_continuation_child_sql,
-    _shape_preview, _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY,
+    _RECOVERABLE_END_REASONS_SQL, _RESET_CHILD_SQL, _RESET_END_REASONS,
+    _TRIGGER_COMP_ROOT_SQL, _TRIGGER_IS_LISTABLE_SQL,
+    _legacy_reset_child_sql, _non_continuation_child_sql,
+    _preview_from_user_message, _shape_preview, _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY,
     _sql_in_window, _sql_json_extract, _sql_session_last_active, _sql_session_last_active_by_id,
     escape_like as _escape_like, _SQL_IN_CHUNK, _id_chunks, _placeholders as _session_ids_placeholders,
 )
@@ -112,7 +115,7 @@ def _session_filter_where(
     *, exclude_children: bool = False, source: str = None, sources: List[str] = None,
     session_key: str = None, exclude_sources: List[str] = None, cwd_prefix: str = None,
     min_message_count: int = 0, archived_only: bool = False, include_archived: bool = False,
-    include_subagents: bool = False,
+    include_subagents: bool = False, use_materialized_listable: bool = False,
 ) -> Tuple[List[str], List[Any]]:
     """Shared ``sessions s`` WHERE builder so counts line up with listed rows. ``exclude_children``
     hides sub-agent runs and compression continuations but keeps branch/reset children
@@ -123,7 +126,11 @@ def _session_filter_where(
     if exclude_children and include_subagents:
         where.append(f"({_LISTABLE_CHILD_SQL} OR {_delegate_from_json('s.model_config')} IS NOT NULL)")
     elif exclude_children:
-        where += [_LISTABLE_CHILD_SQL, f"{_delegate_from_json('s.model_config')} IS NULL"]
+        if use_materialized_listable:
+            # 物化列 is_listable 与 _LISTABLE_CHILD_SQL + 非委托子会话完全等价，直接命中复合索引 idx_sessions_list_order。
+            where.append("s.is_listable = 1")
+        else:
+            where += [_LISTABLE_CHILD_SQL, f"{_delegate_from_json('s.model_config')} IS NULL"]
     # Show roots and user-visible branch/reset sessions, while still hiding sub-agent runs and compression
     # continuations. All four carry parent_session_id, so the shared predicate classifies the edge from
     # stable markers plus legacy-compatible parent metadata. Branch sessions are identified two ways, OR'd
@@ -319,6 +326,161 @@ class SessionSessionsMixin:
         conn.execute(_INHERIT_PARENT_META_SQL, (session_id,))
         conn.execute(_INHERIT_PARENT_ROUTING_SQL, (session_id,))
 
+    def _is_sessions_list_materialized(self) -> bool:
+        """判断当前数据库是否已完成 sessions 物化列表列（v32）的迁移与回填。"""
+        if getattr(self, "_sessions_list_materialized_cached", False):
+            return True
+        try:
+            row = self._read_one(
+                "SELECT value FROM state_meta WHERE key = 'sessions_list_materialized' LIMIT 1"
+            )
+            if row is not None and row[0] == "1":
+                self._sessions_list_materialized_cached = True
+                return True
+        except sqlite3.Error:
+            return False
+        return False
+
+    @staticmethod
+    def _propagate_root_last_active_on_conn(conn, session_id: str, candidate_ts: Optional[float] = None) -> None:
+        """将压缩延续段的最新活跃时间同步到其压缩链根会话（普通非压缩会话 O(1) 跳过）。"""
+        row = conn.execute(
+            "SELECT compression_root_id, last_active_at FROM sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return
+        root_id = row[0]
+        if not root_id or root_id == session_id:
+            return
+        ts = candidate_ts if candidate_ts is not None else row[1]
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and EPOCH_MIN <= ts <= EPOCH_MAX:
+            conn.execute(
+                "UPDATE sessions SET last_active_at = ? "
+                "WHERE id = ? AND (last_active_at IS NULL OR last_active_at < ?)",
+                (float(ts), root_id, float(ts)),
+            )
+        else:
+            conn.execute(
+                """UPDATE sessions
+                   SET last_active_at = (
+                       SELECT MAX(c.last_active_at) FROM sessions c
+                       WHERE c.compression_root_id = sessions.id
+                         AND c.last_active_at IS NOT NULL
+                   )
+                   WHERE id = ?""",
+                (root_id,),
+            )
+
+    @staticmethod
+    def _sync_session_lineage_fields_on_conn(
+        conn, session_ids: Sequence[str], *, include_children: bool = False
+    ) -> None:
+        """在当前写事务内同步会话（及可选直接子会话）的 is_listable、compression_root_id 与根活跃时间。"""
+        targets = [sid for sid in dict.fromkeys(session_ids) if sid]
+        if not targets:
+            return
+        for chunk in _id_chunks(targets):
+            ph = _session_ids_placeholders(chunk)
+            where = f"id IN ({ph}) OR parent_session_id IN ({ph})" if include_children else f"id IN ({ph})"
+            params = chunk + chunk if include_children else chunk
+            conn.execute(
+                f"UPDATE sessions SET is_listable = {_TRIGGER_IS_LISTABLE_SQL}, "
+                f"compression_root_id = {_TRIGGER_COMP_ROOT_SQL} WHERE {where}",
+                params,
+            )
+            # 若存在子段挂到某个压缩链根上，确保根会话 last_active_at 反映整条链的最新活跃度。
+            conn.execute(
+                f"""UPDATE sessions
+                    SET last_active_at = (
+                        SELECT MAX(c.last_active_at) FROM sessions c
+                        WHERE c.compression_root_id = sessions.id
+                          AND c.last_active_at IS NOT NULL
+                    )
+                    WHERE id IN (
+                        SELECT DISTINCT compression_root_id FROM sessions
+                        WHERE ({where}) AND compression_root_id IS NOT NULL
+                    )
+                      AND EXISTS (
+                          SELECT 1 FROM sessions c
+                          WHERE c.compression_root_id = sessions.id
+                            AND c.id != sessions.id
+                            AND c.last_active_at IS NOT NULL
+                            AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+                      )""",
+                params,
+            )
+
+    @staticmethod
+    def _sync_session_materialized_on_message_write(
+        conn,
+        session_id: str,
+        *,
+        latest_ts: Optional[float] = None,
+        has_user_message: bool = False,
+        preview_candidate: Optional[str] = None,
+        recompute_all: bool = False,
+    ) -> None:
+        """在消息写入/改写事务内增量维护 sessions.last_active_at 与 preview_text。"""
+        if recompute_all:
+            row = conn.execute(
+                f"SELECT {_sql_session_last_active('s')}, {_sql_preview_raw('s.id')} "
+                "FROM sessions s WHERE s.id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "UPDATE sessions SET last_active_at = ?, preview_text = ? WHERE id = ?",
+                    (row[0], _shape_preview(row[1]), session_id),
+                )
+                # 若本行是压缩根，还需合并所有子段的最大 last_active_at；若本行是子段，则重算根行。
+                conn.execute(
+                    """UPDATE sessions
+                       SET last_active_at = (
+                           SELECT MAX(c.last_active_at) FROM sessions c
+                           WHERE c.compression_root_id = sessions.id
+                             AND c.last_active_at IS NOT NULL
+                       )
+                       WHERE id = ?
+                         AND EXISTS (
+                             SELECT 1 FROM sessions c
+                             WHERE c.compression_root_id = sessions.id
+                               AND c.id != sessions.id
+                               AND c.last_active_at IS NOT NULL
+                               AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+                         )""",
+                    (session_id,),
+                )
+                SessionSessionsMixin._propagate_root_last_active_on_conn(conn, session_id)
+            return
+
+        if has_user_message:
+            cur = conn.execute(
+                "SELECT preview_text FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if cur is not None:
+                existing_preview = cur[0]
+                if existing_preview == "":
+                    # 已知此前无有效用户消息：O(1) 直接用本次新写入的用户消息填充预览，零全会话扫描。
+                    if preview_candidate:
+                        conn.execute(
+                            "UPDATE sessions SET preview_text = ? WHERE id = ?",
+                            (preview_candidate, session_id),
+                        )
+                elif existing_preview is None:
+                    # 预览曾被原始 SQL 写路径置空失效时，必须按索引回查最早一条有效用户消息，
+                    # 严禁用本次最新追加消息直接覆盖，以保持与 _sql_preview_raw 的等价契约。
+                    raw = conn.execute(
+                        f"SELECT {_sql_preview_raw('?')} ", (session_id,)
+                    ).fetchone()
+                    shaped = _shape_preview(raw[0] if raw else "")
+                    conn.execute(
+                        "UPDATE sessions SET preview_text = ? WHERE id = ?",
+                        (shaped, session_id),
+                    )
+        if latest_ts is not None:
+            SessionSessionsMixin._propagate_root_last_active_on_conn(conn, session_id, latest_ts)
+
     def _insert_session_row(
         self, session_id: str, source: str, model: str = None, model_config: Dict[str, Any] = None,
         system_prompt: str = None, user_id: str = None, session_key: Optional[str] = None,
@@ -358,6 +520,8 @@ class SessionSessionsMixin:
         """
         if not (profile_name or "").strip():
             profile_name = self._own_profile_name()
+        now_ts = time.time()
+        initial_is_listable = 1 if (not parent_session_id and not (model_config or {}).get("_delegate_from")) else 0
         def _do(conn):
             system_prompt_hash = self._store_system_prompt(conn, system_prompt)
             conn.execute(
@@ -365,9 +529,10 @@ class SessionSessionsMixin:
                    id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
                    model, model_config, system_prompt, system_prompt_hash,
                    parent_session_id, cwd, profile_name, transport_profile, git_repo_root,
-                   origin_json, display_name, started_at
+                   origin_json, display_name, started_at,
+                   last_active_at, preview_text, is_listable, compression_root_id
                 )
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                        source = CASE
                            WHEN sessions.source = 'unknown'
@@ -404,18 +569,23 @@ class SessionSessionsMixin:
                            THEN NULL
                            ELSE sessions.system_prompt
                        END,
+                       last_active_at = COALESCE(sessions.last_active_at, excluded.last_active_at),
+                       preview_text = COALESCE(sessions.preview_text, excluded.preview_text),
 """ + _UPSERT_KEEP_EXISTING_SQL,
                 (
                     session_id, source, source, user_id, session_key, chat_id, chat_type, thread_id, model,
                     json.dumps(model_config) if model_config else None, system_prompt_hash,
                     parent_session_id, cwd, profile_name, transport_profile, git_repo_root, origin_json,
-                    display_name, time.time(),
+                    display_name, now_ts, now_ts, initial_is_listable, session_id,
                 ),
             )
             if system_prompt_hash is not None:
                 self._delete_unreferenced_system_prompts(conn)
             if parent_session_id:
                 self._inherit_parent_session_metadata(conn, session_id)
+                self._sync_session_lineage_fields_on_conn(conn, [session_id])
+            elif model_config and any(k in model_config for k in ("_delegate_from", "_branched_from", "_reset_from")):
+                self._sync_session_lineage_fields_on_conn(conn, [session_id])
         # Transcript-critical: a failed row creation aborts the turn.
         self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
@@ -494,13 +664,52 @@ class SessionSessionsMixin:
         changed = conn.execute(sql, params).rowcount
         if changed:
             self._bump_conversation_generation(conn, session_id, reason)
+            if reason in ("compression", "branched") or reason in _RESET_END_REASONS:
+                self._sync_session_lineage_fields_on_conn(conn, [session_id], include_children=True)
         return changed
 
     def reopen_session(self, session_id: str) -> None:
-        """Clear ended_at/end_reason so a session can be resumed; first freeze markerless legacy reset
-        children, skipping explicit fork/delegate provenance and children that predate the parent itself.
-        The guard compares against the parent's started_at, not its current ended_at: a parent that was
-        reopened and re-ended later still owns reset children from its earlier boundaries."""
+        """重新打开已结束会话并清理未消费的忙碌排队消息；若会话本身处于活跃且无待清理项则跳过写锁。"""
+        if not getattr(self, "read_only", False):
+            try:
+                state_row = self._read_one(
+                    "SELECT ended_at, end_reason, archived, parent_session_id FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
+                if (
+                    state_row is not None
+                    and state_row["ended_at"] is None
+                    and state_row["end_reason"] is None
+                    and not state_row["archived"]
+                    and state_row["parent_session_id"] is None
+                ):
+                    has_child = self._read_one(
+                        "SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1",
+                        (session_id,),
+                    )
+                    if has_child is None:
+                        recent_users = self._read_all(
+                            "SELECT display_metadata FROM messages "
+                            "WHERE session_id = ? AND role = 'user' AND active = 1 "
+                            "ORDER BY id DESC LIMIT 8",
+                            (session_id,),
+                        )
+                        if not any(
+                            r["display_metadata"] and QUEUED_PROMPT_METADATA_KEY in str(r["display_metadata"])
+                            for r in recent_users
+                        ):
+                            queued_any = self._read_one(
+                                "SELECT 1 FROM messages "
+                                "WHERE session_id = ? AND role = 'user' AND active = 1 "
+                                f"AND COALESCE({_sql_json_extract('display_metadata', '$.' + QUEUED_PROMPT_METADATA_KEY)}, 0) = 1 "
+                                "LIMIT 1",
+                                (session_id,),
+                            ) if len(recent_users) >= 8 else None
+                            if queued_any is None:
+                                return
+            except Exception:
+                pass
+
         def _do(conn):
             # Retire busy-queue accept rows that never drained (#125577): a restart discarded the
             # in-memory queue, so nothing re-placed/deactivated the row written at accept time and
@@ -528,6 +737,7 @@ class SessionSessionsMixin:
             conn.execute(
                 "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?", (session_id,),
             )
+            self._sync_session_lineage_fields_on_conn(conn, [session_id], include_children=True)
             # Resuming re-activates the chat: drop the idle sweep's archive (never a manual one).
             self._unarchive_auto_archived_lineage(conn, session_id)
         self._execute_write(_do)
@@ -632,16 +842,31 @@ class SessionSessionsMixin:
         if not session_id:
             return
         when = float(ts if ts is not None else time.time())
-        self._write_sql(
-            "UPDATE sessions SET last_activity_at = ?, "
-            "last_activity_description = ?, last_activity_provenance = ? "
-            "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
-            (
-                when, bound_activity_description(description),
-                normalize_activity_provenance(provenance).value, session_id, when,
-            ),
-            patience_s=self._ACTIVITY_WRITE_PATIENCE_S,
-        )
+        in_window = EPOCH_MIN <= when <= EPOCH_MAX
+        desc = bound_activity_description(description)
+        prov = normalize_activity_provenance(provenance).value
+        def _do(conn):
+            if in_window:
+                cur = conn.execute(
+                    "UPDATE sessions SET last_activity_at = ?, "
+                    "last_activity_description = ?, last_activity_provenance = ?, "
+                    "last_active_at = CASE "
+                    "WHEN message_count = 0 AND last_activity_at IS NULL THEN ? "
+                    "WHEN last_active_at IS NULL OR ? > last_active_at THEN ? "
+                    "ELSE last_active_at END "
+                    "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
+                    (when, desc, prov, when, when, when, session_id, when),
+                )
+                if cur.rowcount > 0:
+                    self._propagate_root_last_active_on_conn(conn, session_id, when)
+            else:
+                conn.execute(
+                    "UPDATE sessions SET last_activity_at = ?, "
+                    "last_activity_description = ?, last_activity_provenance = ? "
+                    "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
+                    (when, desc, prov, session_id, when),
+                )
+        self._execute_write(_do, patience_s=self._ACTIVITY_WRITE_PATIENCE_S)
 
     # Observation-only write: never let it ride the full routine write-patience budget (#76354 review S1).
     # Under contention a heartbeat that waits ~20s would delay the response-critical path it is merely
@@ -810,6 +1035,21 @@ class SessionSessionsMixin:
     def session_yolo_enabled(session_meta: Optional[Dict[str, Any]]) -> bool:
         """Persisted YOLO flag; False on any parse failure (resume must never enable the bypass)."""
         return bool(_parse_model_config((session_meta or {}).get("model_config")).get("yolo_mode"))
+
+    def session_exists(self, session_id: str) -> bool:
+        """使用主键索引判断会话是否存在，不触发计数器刷盘与系统提示词表连接。"""
+        if not session_id:
+            return False
+        return self._read_one("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)) is not None
+
+    def get_session_light(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """轻量读取会话元数据行（不刷写 token 计数、不连接 system_prompts 大字段表）。"""
+        if not session_id:
+            return None
+        if "get_session" in self.__dict__:
+            return self.get_session(session_id)
+        row = self._read_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+        return dict(row) if row is not None else None
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Get a session by ID (drains queued token deltas first so cost readers see exact totals)."""
@@ -1065,16 +1305,137 @@ class SessionSessionsMixin:
         combined = " AND ".join(clauses)
         return (f"{where_sql} AND {combined}" if where_sql else f"WHERE {combined}"), params
 
+    def get_compression_chains_batch(self, start_ids: Sequence[str]) -> Dict[str, List[str]]:
+        """批量解析多个起点的压缩延续链（单次递归 CTE 读出所有候选边，在内存中按与 _CHAIN_STEP_SQL 相同的规则裁决）。"""
+        from hermes_state_compression import _CHAIN_CAP
+
+        unique_starts = [sid for sid in dict.fromkeys(start_ids) if sid]
+        if not unique_starts:
+            return {}
+        materialized = self._is_sessions_list_materialized()
+        last_active_expr = (
+            f"CASE WHEN child.last_active_at IS NOT NULL THEN child.last_active_at "
+            f"ELSE {_sql_session_last_active('child')} END"
+            if materialized else _sql_session_last_active("child")
+        )
+        children_by_parent: Dict[str, List[Dict[str, Any]]] = {}
+        for chunk in _id_chunks(unique_starts):
+            ph = _session_ids_placeholders(chunk)
+            rows = self._read_all(
+                f"""WITH RECURSIVE walk(id, depth) AS (
+                        SELECT id, 0 FROM sessions WHERE id IN ({ph})
+                        UNION
+                        SELECT child.id, w.depth + 1
+                        FROM walk w
+                        JOIN sessions parent ON parent.id = w.id
+                        JOIN sessions child ON child.parent_session_id = parent.id
+                        WHERE w.depth < ?
+                          AND parent.end_reason = 'compression'
+                          AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
+                          AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                          AND NOT ({_RESET_CHILD_SQL.format(a='child')})
+                          AND COALESCE(child.source, '') != 'tool'
+                    )
+                    SELECT DISTINCT
+                           child.parent_session_id AS parent_id,
+                           child.id AS id,
+                           child.end_reason AS end_reason,
+                           child.ended_at AS ended_at,
+                           child.started_at AS started_at,
+                           {last_active_expr} AS last_active
+                    FROM walk w
+                    JOIN sessions parent ON parent.id = w.id
+                    JOIN sessions child ON child.parent_session_id = parent.id
+                    WHERE parent.end_reason = 'compression'
+                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
+                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
+                      AND COALESCE(child.source, '') != 'tool'""",
+                [*chunk, _CHAIN_CAP],
+            )
+            for row in rows:
+                children_by_parent.setdefault(row["parent_id"], []).append(dict(row))
+
+        # 每个父节点按与 _CHAIN_STEP_SQL 严格等价的优先级挑出最优延续子节点。
+        best_child: Dict[str, str] = {}
+        for parent_id, candidates in children_by_parent.items():
+            # Python Timsort 稳定排序：从最次要键向最主要键依次排序，完全等价于 SQL ORDER BY priority ASC, last_active DESC, started_at DESC, id DESC。
+            candidates.sort(key=lambda r: str(r.get("id") or ""), reverse=True)
+            candidates.sort(
+                key=lambda r: (
+                    1 if isinstance(r.get("started_at"), (int, float)) else 0,
+                    float(r["started_at"]) if isinstance(r.get("started_at"), (int, float)) else 0.0,
+                ),
+                reverse=True,
+            )
+            candidates.sort(
+                key=lambda r: (
+                    1 if isinstance(r.get("last_active"), (int, float)) else 0,
+                    float(r["last_active"]) if isinstance(r.get("last_active"), (int, float)) else 0.0,
+                ),
+                reverse=True,
+            )
+            candidates.sort(
+                key=lambda r: (
+                    0 if r.get("end_reason") == "compression"
+                    else (1 if r.get("ended_at") is None else 2)
+                )
+            )
+            best_child[parent_id] = candidates[0]["id"]
+
+        chains: Dict[str, List[str]] = {}
+        for sid in unique_starts:
+            chain = [sid]
+            seen = {sid}
+            cur = sid
+            for _ in range(_CHAIN_CAP):
+                nxt = best_child.get(cur)
+                if not nxt or nxt in seen:
+                    break
+                seen.add(nxt)
+                chain.append(nxt)
+                cur = nxt
+            chains[sid] = chain
+        return chains
+
+    def _batch_session_lineage_meta(self, session_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """单次递归 CTE 批量查询一批会话及其所有父链节点的轻量元数据，消除搜索去重阶段逐条 get_session 的 N+1 查询。"""
+        unique_ids = [sid for sid in dict.fromkeys(session_ids) if sid]
+        if not unique_ids:
+            return {}
+        meta: Dict[str, Dict[str, Any]] = {}
+        for chunk in _id_chunks(unique_ids):
+            ph = _session_ids_placeholders(chunk)
+            rows = self._read_all(
+                f"""WITH RECURSIVE anc(id, depth) AS (
+                        SELECT id, 0 FROM sessions WHERE id IN ({ph})
+                        UNION
+                        SELECT s.parent_session_id, a.depth + 1
+                        FROM anc a
+                        JOIN sessions s ON s.id = a.id
+                        WHERE s.parent_session_id IS NOT NULL AND a.depth < 1024
+                    )
+                    SELECT s.id, s.parent_session_id, s.ended_at, s.end_reason, s.started_at
+                    FROM sessions s
+                    WHERE s.id IN (SELECT id FROM anc)""",
+                chunk,
+            )
+            for row in rows:
+                meta[row["id"]] = dict(row)
+        return meta
+
     def _project_compression_tips(self, sessions: List[Dict[str, Any]], compact_rows: bool) -> List[Dict[str, Any]]:
         """Replace each compression root's surfaced fields with its live tip's (root ``started_at`` kept
         for stable ordering), one batched query. ``_lineage_ids`` carries every chain id (a tile may
         hold a MIDDLE segment's id)."""
+        compressed_roots = [s["id"] for s in sessions if s.get("end_reason") == "compression"]
         chain_by_root: Dict[str, List[str]] = {}  # only roots whose tip differs from themselves
-        for s in sessions:
-            if s.get("end_reason") == "compression":
-                chain = self.get_compression_chain(s["id"])
-                if chain and chain[-1] != s["id"]:
-                    chain_by_root[s["id"]] = chain
+        if compressed_roots:
+            chains = self.get_compression_chains_batch(compressed_roots)
+            for root_id in compressed_roots:
+                chain = chains.get(root_id)
+                if chain and chain[-1] != root_id:
+                    chain_by_root[root_id] = chain
         tip_rows = (
             self._get_session_rich_rows_batch(
                 {chain[-1] for chain in chain_by_root.values()}, compact_rows=compact_rows,
@@ -1289,7 +1650,9 @@ class SessionSessionsMixin:
     def _list_row(cls, row: sqlite3.Row) -> Dict[str, Any]:
         """Project a list_sessions_rich row: shape the preview, drop internal ordering columns."""
         s = cls._session_row_dict(row)
-        s["preview"] = _shape_preview(s.pop("_preview_raw", ""))
+        mat_preview = s.pop("_preview_materialized", None)
+        raw_preview = s.pop("_preview_raw", "")
+        s["preview"] = mat_preview if mat_preview is not None else _shape_preview(raw_preview)
         s.pop("_effective_last_active", None)
         return s
 
@@ -1303,15 +1666,19 @@ class SessionSessionsMixin:
         include_subagents: bool = False,
     ) -> List[Dict[str, Any]]:
         """List sessions with preview and ``last_active`` in one query. ``order_by_last_active`` sorts
-        by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
-        ``include_pinned`` back-fills pins the page missed, still obeying the other
-        filters except archived: a pin is an explicit keep, so a pinned row stamped
-        archived must still return."""
-        self.flush_token_counts()  # rows carry token/cost totals
+        by the chain TIP via materialized index ``idx_sessions_list_order`` (falling back to a recursive
+        CTE for legacy unmigrated DBs or ``id_query`` / ``search_query``); ``include_pinned`` back-fills
+        pins the page missed, still obeying the other filters except archived: a pin is an explicit keep,
+        so a pinned row stamped archived must still return."""
+        if not compact_rows:
+            self.flush_token_counts()  # 完整行需携带最新 token/cost 汇总；紧凑侧栏摘要不含计费列，避免争抢写锁
+        materialized = self._is_sessions_list_materialized()
+        use_mat_listable = materialized and not include_children and not include_subagents
         where_clauses, params = _session_filter_where(
             exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
             exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
             archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
+            use_materialized_listable=use_mat_listable,
         )
         # The archived-only view is the recovery surface for rows that dropped out of every
         # default list: a session that is archived AND hidden (Bot Mode marks its sessions
@@ -1320,24 +1687,47 @@ class SessionSessionsMixin:
         if not include_hidden and not archived_only:
             where_clauses.append("s.hidden = 0")
         where_sql = _where_sql(where_clauses)
-        # Shared projection head of the three list queries (whitespace is part of the SQL text).
+        # 物化列就绪时，CASE 短路跳过 messages 子查询，同时保留 idx_messages_session 兜底以兼容未回填行。
+        if materialized:
+            preview_sql = (
+                "s.preview_text AS _preview_materialized,\n                    "
+                "CASE WHEN s.preview_text IS NOT NULL THEN '' "
+                f"ELSE {_sql_preview_raw().removesuffix(' AS _preview_raw')} END AS _preview_raw"
+            )
+            last_active_sql = (
+                "CASE WHEN s.last_active_at IS NOT NULL THEN s.last_active_at "
+                f"ELSE {_sql_session_last_active('s')} END AS last_active"
+            )
+        else:
+            preview_sql = _sql_preview_raw()
+            last_active_sql = f"{_sql_session_last_active('s')} AS last_active"
         select_head = (
             f"SELECT {self._compact_session_cols() if compact_rows else 's.*'}"
             + ("" if compact_rows else ", COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved")
-            + f",\n                    {_sql_preview_raw()},\n                    "
+            + f",\n                    {preview_sql},\n                    "
         )
         prompt_join = (
             "" if compact_rows else "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash"
         )
         from_sessions = f"FROM sessions s\n                {prompt_join}"
-        if order_by_last_active:
+        id_needle = (id_query or "").strip().lower()
+        search_needle = (search_query or "").strip().lower()
+        if order_by_last_active and materialized and not id_needle and not search_needle and not include_children:
+            # 压缩链最大活跃时间已物化至根会话 last_active_at，直接走 idx_sessions_list_order Top-K 索引排序，零全表 CTE 与 messages 扫描。
+            query = f"""
+                {select_head}{last_active_sql}
+                {from_sessions}
+                {where_sql}
+                ORDER BY s.last_active_at DESC, s.started_at DESC, s.id DESC
+                LIMIT ? OFFSET ?
+            """
+            params.extend([limit, offset])
+        elif order_by_last_active:
             # The CTE walks compression-continuation edges forward from the admitted
             # rows; MAX over the chain gives effective_last_active in SQL. Do NOT
             # require child.started_at >= parent.ended_at: races insert the
             # continuation before ended_at is written.
-            outer_where, id_params = self._chain_search_where(
-                where_sql, (id_query or "").strip().lower(), (search_query or "").strip().lower(),
-            )
+            outer_where, id_params = self._chain_search_where(where_sql, id_needle, search_needle)
             query = f"""
                 WITH RECURSIVE chain(root_id, cur_id) AS (
                     SELECT s.id, s.id FROM sessions s {where_sql}
@@ -1359,7 +1749,7 @@ class SessionSessionsMixin:
                     FROM chain
                     GROUP BY root_id
                 )
-                {select_head}{_sql_session_last_active("s")} AS last_active,
+                {select_head}{last_active_sql},
                     COALESCE(cm.effective_last_active, {_sql_in_window("s.started_at")}) AS _effective_last_active
                 FROM sessions s
                 LEFT JOIN chain_max cm ON cm.root_id = s.id
@@ -1371,7 +1761,7 @@ class SessionSessionsMixin:
             params = params + params + id_params + [limit, offset]  # WHERE binds twice (seed + outer)
         else:
             query = f"""
-                {select_head}{_sql_session_last_active("s")} AS last_active
+                {select_head}{last_active_sql}
                 {from_sessions}
                 {where_sql}
                 ORDER BY s.started_at DESC
@@ -1389,14 +1779,14 @@ class SessionSessionsMixin:
                 exclude_children=not include_children, source=source, sources=sources,
                 session_key=session_key, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
                 min_message_count=min_message_count, archived_only=False, include_archived=True,
-                include_subagents=include_subagents,
+                include_subagents=include_subagents, use_materialized_listable=use_mat_listable,
             )
             if not include_hidden and not archived_only:
                 pinned_clauses.append("s.hidden = 0")
             pinned_clauses.append("s.pinned = 1")
             pinned_where = _where_sql(pinned_clauses)
             pinned_query = f"""
-                {select_head}{_sql_session_last_active("s")} AS last_active
+                {select_head}{last_active_sql}
                 {from_sessions}
                 {pinned_where}
                 ORDER BY s.started_at DESC
@@ -1515,10 +1905,14 @@ class SessionSessionsMixin:
         exclude_children: bool = False, exclude_sources: List[str] = None, include_subagents: bool = False,
     ) -> int:
         """Count sessions with list_sessions_rich's filters so a paired "load more" total matches."""
+        use_mat_listable = (
+            exclude_children and not include_subagents and self._is_sessions_list_materialized()
+        )
         where_clauses, params = _session_filter_where(
             exclude_children=exclude_children, source=source, sources=sources,
             exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
             archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
+            use_materialized_listable=use_mat_listable,
         )
         return self._read_one(f"SELECT COUNT(*) FROM sessions s{_where_sql(where_clauses, ' ')}", params)[0]
 

@@ -17,6 +17,10 @@ const errorCodes = new Map([
   ['provider_stream_incomplete', '模型连接结束时没有完整回执，已返回的内容会保留。'],
   ['provider_rate_limited', '模型服务返回限流，请稍后重试。'],
   ['provider_authentication_failed', '模型接入认证失败，请管理员检查接入配置。'],
+  ['provider_response_schema_rejected', '模型服务未接受本次结构化输出格式，请稍后重试。'],
+  ['provider_reasoning_required', '当前模型要求开启思考模式，请调整思考强度后重试。'],
+  ['provider_reasoning_rejected', '当前模型不支持所选思考参数，请调整思考设置后重试。'],
+  ['provider_content_filtered', '模型服务对本次内容触发了安全限制，请调整内容或切换模型后重试。'],
   ['provider_request_rejected', '模型服务未接受本次请求，请稍后重试。'],
   ['context_length_exceeded', '本次资料超过模型上下文限制，请精简资料或压缩对话后继续。'],
 ])

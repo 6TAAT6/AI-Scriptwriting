@@ -37,10 +37,11 @@ function episodeCounts(lines: string[]): Map<number, number> {
   return counts
 }
 
-export function emphasizeEpisodeHeadings(text: string, chat = false): string {
+export function emphasizeEpisodeHeadings(text: string, chat = false, streaming = false): string {
   let fenced = false
   const lines = (chat ? spaceScriptLines(text) : text).split('\n')
-  const counts = chat ? episodeCounts(lines) : new Map<number, number>()
+  // 流式生成期跳过整文集字数扫描与活跃集标题字数改写，避免每次 delta 击穿前序块缓存；完成后再一次性展示精确集字数。
+  const counts = chat && !streaming ? episodeCounts(lines) : new Map<number, number>()
   return lines.map((line, index) => {
     const trimmed = line.trim()
     if (/^(```|~~~)/.test(trimmed)) { fenced = !fenced; return line }

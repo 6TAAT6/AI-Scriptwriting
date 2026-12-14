@@ -1,6 +1,9 @@
-import { Children, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Streamdown } from 'streamdown'
+import { Children, Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useStore } from '@nanostores/react'
+import { marked, type Token, type Tokens } from 'marked'
+import { isAbortError } from '../accounts/api'
 import { gateway } from '../lib/gateway'
+import { imageCache, useImageScope, useLazyVisible } from '../lib/image-cache'
 import { workspace } from '../store/workspace'
 import { ImageIcon, LoaderCircle } from 'lucide-react'
 import { FileDownloadLink } from './FileDownloadLink'
@@ -20,21 +23,41 @@ function imagePath(href: string): string | null {
 }
 
 function InlineImage({ path, alt }: { path: string; alt: string }) {
-  const session = workspace.session.get()
-  const [url, setUrl] = useState('')
+  const storedSessionId = useStore(workspace.sessionStoredId)
+  const scope = useImageScope()
+  const rootRef = useRef<HTMLSpanElement>(null)
+  const visible = useLazyVisible(rootRef, `${storedSessionId}:${path}`)
+  const profile = gateway.profile || 'default'
+  const [url, setUrl] = useState(() => imageCache.get(profile, storedSessionId, path, scope?.employeeId) ?? '')
   const [error, setError] = useState(false)
+
   useEffect(() => {
-    let active = true, objectUrl = ''
+    const cached = imageCache.get(profile, storedSessionId, path, scope?.employeeId)
+    if (cached) {
+      setUrl(cached)
+      setError(false)
+      return
+    }
+    if (!visible) return
+    let active = true
+    const controller = new AbortController()
     setUrl(''); setError(false)
-    void gateway.file(path, session.storedId).then(response => response.blob()).then(blob => {
-      if (!active) return
+    void gateway.file(path, storedSessionId, false, controller.signal).then(response => response.blob()).then(blob => {
+      if (!active || controller.signal.aborted) return
       if (!/^image\/(png|jpeg|webp)$/.test(blob.type)) throw new Error('图片格式无法预览')
-      objectUrl = URL.createObjectURL(blob); setUrl(objectUrl)
-    }).catch(() => { if (active) setError(true) })
-    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl) }
-  }, [path, session.storedId])
-  if (error) return <span className="document-reference"><ImageIcon size={14} />{alt || '图片加载失败'}</span>
-  return url ? <figure className="markdown-image"><img src={url} alt={alt || '生成图片'} /></figure> : <span className="document-reference"><LoaderCircle size={14} className="spin" />正在载入图片…</span>
+      const cachedUrl = imageCache.set(profile, storedSessionId, path, blob, scope?.employeeId)
+      setUrl(cachedUrl)
+    }).catch(reason => {
+      if (!active || controller.signal.aborted || isAbortError(reason)) return
+      setError(true)
+    })
+    return () => { active = false; controller.abort() }
+  }, [path, storedSessionId, profile, scope?.employeeId, visible])
+
+  if (error) return <span ref={rootRef} className="document-reference"><ImageIcon size={14} />{alt || '图片加载失败'}</span>
+  return url
+    ? <figure className="markdown-image"><img src={url} alt={alt || '生成图片'} loading="lazy" onError={() => { imageCache.invalidate(profile, storedSessionId, path, scope?.employeeId); setError(true) }} /></figure>
+    : <span ref={rootRef} className="document-reference"><LoaderCircle size={14} className="spin" />正在载入图片…</span>
 }
 
 // 列表项保留 pre-wrap（正文里的换行要原样显示），但解析器会在项内文字与嵌套列表、段落之间插入只含换行的文本节点，
@@ -124,47 +147,388 @@ function PlainParagraph({ children }: { children?: ReactNode }) {
   return <p style={{ whiteSpace: 'pre-wrap' }}>{children}</p>
 }
 
-function ChatParagraph({ children }: { children?: ReactNode }) {
-  return <ScriptParagraph>{children}</ScriptParagraph>
+interface RenderContext {
+  chat: boolean
+  onReadFile?: (file: { path: string; name: string }) => void
+  /** 文档阅读模式按序为标题分配稳定 ID，并支持回调注册 DOM 引用供目录跳转与滚动高亮。 */
+  nextHeadingId?: () => string
+  onHeadingElement?: (id: string, element: HTMLHeadingElement | null) => void
 }
 
-function EpisodeHeadingRenderer({ children }: { children?: ReactNode }) {
-  return <EpisodeHeading>{children}</EpisodeHeading>
+export const MARKDOWN_LEXER_OPTIONS = { gfm: true, breaks: false } as const
+const LEXER_OPTIONS = MARKDOWN_LEXER_OPTIONS
+const RAW_OPEN_TAG = /^<\s*(script|style|iframe|object|embed)\b/i
+const RAW_CLOSE_TAG = /^<\s*\/\s*(script|style|iframe|object|embed)\s*>/i
+const REF_DEF_PATTERN = /^\s*\[[^\]]+\]:\s+\S/m
+const LIST_ITEM_START = /^\s*(?:[-*+]|\d+[.)])\s+/
+const QUOTE_LINE = /^\s*>/
+const INDENTED_CONTINUATION = /^(?: {2,}|\t)/
+
+/** 合并相邻字符串子节点，确保 ScriptParagraph 能拿到完整前缀文本。 */
+function coalesceInlineNodes(nodes: ReactNode[]): ReactNode[] {
+  const merged: ReactNode[] = []
+  for (const node of nodes) {
+    if (node === null || node === undefined || node === false) continue
+    if (typeof node === 'string' && typeof merged[merged.length - 1] === 'string') {
+      merged[merged.length - 1] = `${merged[merged.length - 1] as string}${node}`
+    } else {
+      merged.push(node)
+    }
+  }
+  return merged
 }
 
-function SceneHeadingRenderer({ children }: { children?: ReactNode }) {
-  return <SceneHeading>{children}</SceneHeading>
+/** 渲染行内 Token；所有原始 HTML 均直接跳过，严防 XSS 注入。 */
+function renderInlineTokens(tokens: Token[] | undefined, ctx: RenderContext, keyPrefix: string): ReactNode[] {
+  if (!tokens?.length) return []
+  const output: ReactNode[] = []
+  let skippingRawTag = false
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]
+    const key = `${keyPrefix}-${index}`
+    if (token.type === 'html') {
+      const raw = token.raw ?? ''
+      if (RAW_OPEN_TAG.test(raw) && !raw.includes('</')) skippingRawTag = true
+      else if (RAW_CLOSE_TAG.test(raw)) skippingRawTag = false
+      // 严禁输出任何原始 HTML 标签（等价于 skipHtml）。
+      continue
+    }
+    if (skippingRawTag) continue
+    switch (token.type) {
+      case 'text': {
+        const textToken = token as Tokens.Text
+        if (textToken.tokens?.length) output.push(...renderInlineTokens(textToken.tokens, ctx, key))
+        else output.push(textToken.text)
+        break
+      }
+      case 'escape':
+        output.push((token as Tokens.Escape).text)
+        break
+      case 'strong':
+        output.push(<strong key={key}>{renderInlineTokens((token as Tokens.Strong).tokens, ctx, key)}</strong>)
+        break
+      case 'em':
+        output.push(<em key={key}>{renderInlineTokens((token as Tokens.Em).tokens, ctx, key)}</em>)
+        break
+      case 'del':
+        output.push(<del key={key}>{renderInlineTokens((token as Tokens.Del).tokens, ctx, key)}</del>)
+        break
+      case 'codespan':
+        output.push(<code key={key}>{(token as Tokens.Codespan).text}</code>)
+        break
+      case 'br':
+        output.push(<br key={key} />)
+        break
+      case 'link': {
+        const link = token as Tokens.Link
+        const rawChildren = link.tokens?.length ? renderInlineTokens(link.tokens, ctx, key) : [link.text]
+        // 单段纯文本子节点解包为 string，保持 FileDownloadLink 对链接标题文本的识别与 aria-label 一致。
+        const children: ReactNode = rawChildren.length === 1 && typeof rawChildren[0] === 'string' ? rawChildren[0] : rawChildren
+        const path = link.href ? downloadPath(link.href) : null
+        if (path) {
+          output.push(<FileDownloadLink key={key} path={path} onRead={ctx.onReadFile}>{children}</FileDownloadLink>)
+        } else if (link.href && /^https?:\/\//i.test(link.href)) {
+          output.push(<a key={key} href={link.href} target="_blank" rel="noopener noreferrer">{children}</a>)
+        } else {
+          output.push(<span key={key} className="document-reference">{children}</span>)
+        }
+        break
+      }
+      case 'image': {
+        const image = token as Tokens.Image
+        const path = typeof image.href === 'string' ? imagePath(image.href) : null
+        output.push(path
+          ? <InlineImage key={key} path={path} alt={image.text || '参考图片'} />
+          : <span key={key} className="document-reference">{image.text || '参考图片'}</span>)
+        break
+      }
+      default:
+        if ('tokens' in token && Array.isArray(token.tokens)) {
+          output.push(...renderInlineTokens(token.tokens as Token[], ctx, key))
+        } else if ('text' in token && typeof token.text === 'string') {
+          output.push(token.text)
+        }
+    }
+  }
+  return coalesceInlineNodes(output)
 }
 
-function ListItemRenderer({ children }: { children?: ReactNode }) {
-  return <li style={{ whiteSpace: 'pre-wrap' }}>{listItemChildren(children)}</li>
+/** 渲染列表项内部节点，保持嵌套列表与松散列表紧凑无空白文本行。 */
+function renderListItemTokens(tokens: Token[] | undefined, ctx: RenderContext, keyPrefix: string): ReactNode[] {
+  if (!tokens?.length) return []
+  const rawChildren: ReactNode[] = []
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]
+    const key = `${keyPrefix}-${index}`
+    if (token.type === 'text') {
+      const textToken = token as Tokens.Text
+      rawChildren.push(...(textToken.tokens?.length ? renderInlineTokens(textToken.tokens, ctx, key) : [textToken.text]))
+    } else if (token.type === 'paragraph') {
+      rawChildren.push(<p key={key} style={{ whiteSpace: 'pre-wrap' }}>{renderInlineTokens((token as Tokens.Paragraph).tokens, ctx, key)}</p>)
+    } else {
+      const rendered = renderBlockToken(token, ctx, key)
+      if (rendered !== null) rawChildren.push(rendered)
+    }
+  }
+  return listItemChildren(rawChildren)
 }
+
+/** 渲染单个块级 Token；严格跳过原始 HTML 块。 */
+function renderBlockToken(token: Token, ctx: RenderContext, key: string): ReactNode {
+  switch (token.type) {
+    case 'space':
+    case 'def':
+    case 'html':
+      return null
+    case 'heading': {
+      const heading = token as Tokens.Heading
+      const children = renderInlineTokens(heading.tokens, ctx, key)
+      const headingId = ctx.nextHeadingId?.()
+      const headingProps = headingId
+        ? {
+            id: headingId,
+            tabIndex: -1,
+            ref: ctx.onHeadingElement
+              ? (element: HTMLHeadingElement | null) => ctx.onHeadingElement!(headingId, element)
+              : undefined
+          }
+        : undefined
+      switch (heading.depth) {
+        case 1: return <h1 key={key} {...headingProps}>{children}</h1>
+        case 2: return <h2 key={key} {...headingProps}>{children}</h2>
+        case 3: return ctx.chat ? <EpisodeHeading key={key}>{children}</EpisodeHeading> : <h3 key={key} {...headingProps}>{children}</h3>
+        case 4: return ctx.chat ? <SceneHeading key={key}>{children}</SceneHeading> : <h4 key={key} {...headingProps}>{children}</h4>
+        case 5: return <h5 key={key} {...headingProps}>{children}</h5>
+        default: return <h6 key={key} {...headingProps}>{children}</h6>
+      }
+    }
+    case 'paragraph': {
+      const paragraph = token as Tokens.Paragraph
+      // 独占一段的合法生成图片直接输出块级 <figure>，避免 <p> 内嵌套 <figure> 的非法 HTML 结构。
+      if (paragraph.tokens?.length === 1 && paragraph.tokens[0].type === 'image') {
+        const image = paragraph.tokens[0] as Tokens.Image
+        const path = typeof image.href === 'string' ? imagePath(image.href) : null
+        if (path) return <InlineImage key={key} path={path} alt={image.text || '参考图片'} />
+      }
+      const children = renderInlineTokens(paragraph.tokens, ctx, key)
+      if (!children.length) return null
+      return ctx.chat ? <ScriptParagraph key={key}>{children}</ScriptParagraph> : <PlainParagraph key={key}>{children}</PlainParagraph>
+    }
+    case 'text': {
+      const textToken = token as Tokens.Text
+      const children = textToken.tokens?.length ? renderInlineTokens(textToken.tokens, ctx, key) : [textToken.text]
+      if (!children.length) return null
+      return ctx.chat ? <ScriptParagraph key={key}>{children}</ScriptParagraph> : <PlainParagraph key={key}>{children}</PlainParagraph>
+    }
+    case 'code': {
+      const code = token as Tokens.Code
+      const lang = code.lang?.trim().split(/\s+/)[0]
+      return <pre key={key}><code className={lang ? `language-${lang}` : undefined}>{code.text}</code></pre>
+    }
+    case 'blockquote': {
+      const quote = token as Tokens.Blockquote
+      const children = renderBlockTokens(quote.tokens, ctx, key)
+      return children.length ? <blockquote key={key}>{children}</blockquote> : null
+    }
+    case 'list': {
+      const list = token as Tokens.List
+      const items = list.items.map((item, idx) => {
+        const itemKey = `${key}-li-${idx}`
+        const content = renderListItemTokens(item.tokens, ctx, itemKey)
+        return <li key={itemKey} style={{ whiteSpace: 'pre-wrap' }}>
+          {item.task && <input type="checkbox" disabled checked={Boolean(item.checked)} readOnly />}
+          {content}
+        </li>
+      })
+      if (list.ordered) {
+        const start = typeof list.start === 'number' && list.start !== 1 ? list.start : undefined
+        return <ol key={key} start={start}>{items}</ol>
+      }
+      return <ul key={key}>{items}</ul>
+    }
+    case 'table': {
+      const table = token as Tokens.Table
+      return <table key={key}>
+        <thead>
+          <tr>
+            {table.header.map((cell, idx) => (
+              <th key={`${key}-h-${idx}`} style={cell.align ? { textAlign: cell.align } : undefined}>
+                {renderInlineTokens(cell.tokens, ctx, `${key}-h-${idx}`)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {table.rows.map((row, rowIdx) => (
+            <tr key={`${key}-r-${rowIdx}`}>
+              {row.map((cell, cellIdx) => (
+                <td key={`${key}-r-${rowIdx}-c-${cellIdx}`} style={cell.align ? { textAlign: cell.align } : undefined}>
+                  {renderInlineTokens(cell.tokens, ctx, `${key}-r-${rowIdx}-c-${cellIdx}`)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    }
+    case 'hr':
+      return <hr key={key} />
+    default:
+      if ('tokens' in token && Array.isArray(token.tokens)) {
+        return <Fragment key={key}>{renderBlockTokens(token.tokens as Token[], ctx, key)}</Fragment>
+      }
+      return null
+  }
+}
+
+export function renderBlockTokens(tokens: Token[] | undefined, ctx: RenderContext, keyPrefix: string): ReactNode[] {
+  if (!tokens?.length) return []
+  const output: ReactNode[] = []
+  for (let index = 0; index < tokens.length; index++) {
+    const rendered = renderBlockToken(tokens[index], ctx, `${keyPrefix}-${index}`)
+    if (rendered !== null) output.push(rendered)
+  }
+  return output
+}
+
+/** 从行内 Token 提取纯文本（忽略原始 HTML），用于由 marked.lexer AST 直接生成文档章节目录。 */
+export function inlineTokensPlainText(tokens: Token[] | undefined): string {
+  if (!tokens?.length) return ''
+  let text = ''
+  let skippingRawTag = false
+  for (const token of tokens) {
+    if (token.type === 'html') {
+      const raw = token.raw ?? ''
+      if (RAW_OPEN_TAG.test(raw) && !raw.includes('</')) skippingRawTag = true
+      else if (RAW_CLOSE_TAG.test(raw)) skippingRawTag = false
+      continue
+    }
+    if (skippingRawTag) continue
+    if ('tokens' in token && Array.isArray(token.tokens) && token.tokens.length) {
+      text += inlineTokensPlainText(token.tokens as Token[])
+    } else if ('text' in token && typeof token.text === 'string') {
+      text += token.text
+    }
+  }
+  return text
+}
+
+/**
+ * 将长 Markdown 文本按顶层空行切分为可独立冻结的段落块。
+ * 围栏代码块内部、连续松散列表项、缩进续行与连续引用不强行拆开，保证编号与块语义完整。
+ */
+export function splitMarkdownBlocks(text: string): string[] {
+  if (!text) return []
+  if (REF_DEF_PATTERN.test(text)) return [text]
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const blocks: string[] = []
+  let current: string[] = []
+  let fenceMarker = ''
+  let pendingBlanks: string[] = []
+  let inList = false
+  let inQuote = false
+
+  const flush = () => {
+    if (!current.length) return
+    blocks.push(current.join('\n'))
+    current = []
+    inList = false
+    inQuote = false
+  }
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    const trimmed = line.trim()
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/)
+    if (fenceMatch) {
+      if (!fenceMarker) fenceMarker = fenceMatch[1][0].repeat(fenceMatch[1].length)
+      else if (trimmed.startsWith(fenceMarker[0].repeat(fenceMarker.length)) && trimmed.replace(new RegExp(`^${fenceMarker[0]}+`), '').trim() === '') fenceMarker = ''
+    }
+
+    if (fenceMarker) {
+      if (pendingBlanks.length) { current.push(...pendingBlanks); pendingBlanks = [] }
+      current.push(line)
+      continue
+    }
+
+    if (!trimmed) {
+      if (current.length) pendingBlanks.push(line)
+      continue
+    }
+
+    if (pendingBlanks.length) {
+      const continueList = inList && (LIST_ITEM_START.test(line) || INDENTED_CONTINUATION.test(line))
+      const continueQuote = inQuote && QUOTE_LINE.test(line)
+      if (continueList || continueQuote) {
+        current.push(...pendingBlanks, line)
+        pendingBlanks = []
+        continue
+      }
+      flush()
+      pendingBlanks = []
+    }
+
+    if (!current.length) {
+      inList = LIST_ITEM_START.test(line)
+      inQuote = QUOTE_LINE.test(line)
+    } else if (LIST_ITEM_START.test(line)) {
+      inList = true
+    } else if (QUOTE_LINE.test(line)) {
+      inQuote = true
+    }
+    current.push(line)
+  }
+
+  flush()
+  return blocks
+}
+
+interface MarkdownBlockProps {
+  source: string
+  chat: boolean
+  streaming: boolean
+  prepared: boolean
+  onReadFile?: (file: { path: string; name: string }) => void
+}
+
+/** 单个已闭合块级段落按原始文本与显示模式记忆化，流式增量仅重解析最后一个活跃段落。 */
+const MarkdownBlock = memo(function MarkdownBlock({ source, chat, streaming, prepared, onReadFile }: MarkdownBlockProps) {
+  const nodes = useMemo(() => {
+    const markdown = prepared ? source : cjkEmphasis(emphasizeEpisodeHeadings(source, chat, streaming))
+    const tokens = marked.lexer(markdown, LEXER_OPTIONS)
+    return renderBlockTokens(tokens, { chat, onReadFile }, 'b')
+  }, [source, chat, streaming, prepared, onReadFile])
+  return <>{nodes}</>
+})
 
 // 用户和模型文本都作为 Markdown 数据解析，不接收原始 HTML。
 const MarkdownBody = memo(function MarkdownBody({ text, streaming, onReadFile, chat = false }: { text: string; streaming: boolean; onReadFile?: (file: { path: string; name: string }) => void; chat?: boolean }) {
-  // Streamdown memoizes parsed blocks by component identity. Keep this map stable while
-  //正文增长；之前每次增量都新建箭头函数，导致已有文件按钮和图片节点整段重挂载。
+  // 保持阅读回调引用稳定，避免正文增长期间已冻结块中的文件按钮和图片节点重挂载。
   const onReadFileRef = useRef(onReadFile)
   onReadFileRef.current = onReadFile
   const handleReadFile = useCallback((file: { path: string; name: string }) => onReadFileRef.current?.(file), [])
-  const components = useMemo(() => ({
-    p: chat ? ChatParagraph : PlainParagraph,
-    h3: chat ? EpisodeHeadingRenderer : ({ children }: { children?: ReactNode }) => <h3>{children}</h3>,
-    h4: chat ? SceneHeadingRenderer : ({ children }: { children?: ReactNode }) => <h4>{children}</h4>,
-    li: ListItemRenderer,
-    a: ({ href, children }: { href?: string; children?: ReactNode }) => {
-      const path = href ? downloadPath(href) : null
-      if (path) return <FileDownloadLink path={path} onRead={onReadFile ? handleReadFile : undefined}>{children}</FileDownloadLink>
-      if (!href || !/^https?:\/\//i.test(href)) return <span className="document-reference">{children}</span>
-      return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
-    },
-    img: ({ alt, src }: { alt?: string; src?: string }) => {
-      const path = typeof src === 'string' ? imagePath(src) : null
-      return path ? <InlineImage path={path} alt={alt || '参考图片'} /> : <span className="document-reference">{alt || '参考图片'}</span>
-    }
-  }), [chat])
-  return <Streamdown mode={streaming ? 'streaming' : 'static'} isAnimating={streaming} skipHtml controls={false} className="markdown"
-    components={components}>{cjkEmphasis(emphasizeEpisodeHeadings(text, chat))}</Streamdown>
+  const readFileHandler = onReadFile ? handleReadFile : undefined
+
+  // 流式阶段先按原始块切分，仅最后一个活跃段落随 delta 变化并触发单块解析；
+  // 完成后（非流式）一次性补充完整集标题字数，再切分渲染。
+  const blocks = useMemo(() => {
+    if (streaming) return splitMarkdownBlocks(text)
+    return splitMarkdownBlocks(cjkEmphasis(emphasizeEpisodeHeadings(text, chat, false)))
+  }, [text, chat, streaming])
+
+  return <div className="markdown">
+    {blocks.map((block, index) => (
+      <MarkdownBlock
+        key={index}
+        source={block}
+        chat={chat}
+        streaming={streaming}
+        prepared={!streaming}
+        onReadFile={readFileHandler}
+      />
+    ))}
+  </div>
 })
 
 export default MarkdownBody

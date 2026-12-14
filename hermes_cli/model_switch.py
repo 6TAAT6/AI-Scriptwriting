@@ -1595,6 +1595,27 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
     return None
 
 
+def _provider_disables_model_discovery(provider: str, user_providers: Any, custom_providers: Any = None) -> bool:
+    """判断配置中的接入是否显式关闭了远程 /models 探测（复用 _discover_flag 的布尔与字符串语义）。"""
+    from hermes_cli.model_switch_providers import _discover_flag
+
+    raw = str(provider or "").strip()
+    bare = raw[7:] if raw.lower().startswith("custom:") else raw
+    if isinstance(user_providers, dict):
+        for key in (bare, raw):
+            entry = user_providers.get(key)
+            if isinstance(entry, dict) and not _discover_flag(entry):
+                return True
+    if isinstance(custom_providers, list):
+        for entry in custom_providers:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if name and name.lower() in {bare.lower(), raw.lower()} and not _discover_flag(entry):
+                return True
+    return False
+
+
 def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     """COMMON PATH part 2: normalize the model name for the target provider, validate it, and
     accept config-declared models the remote catalog lacks."""
@@ -1630,6 +1651,14 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         # validation branch (#120020; mirrors ``_lap_lmstudio_row``'s endpoint test).
         if pdef is not None and pdef.source == "user-config" and (pdef.base_url or ""):
             validate_as = f"custom:{validate_as}"
+    if (
+        _provider_disables_model_discovery(st.target_provider, st.user_providers, st.custom_providers)
+        and _config_declares_model(
+            st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers
+        )
+    ):
+        st.validation = {"accepted": True, "persist": True, "recognized": True, "message": ""}
+        return None
     try:
         validation = validate_requested_model(
             st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url,
@@ -1709,12 +1738,16 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     if opencode_provider_family(st.target_provider) is not None and isinstance(st.base_url, str):
         st.base_url = normalize_opencode_base_url(st.target_provider, st.api_mode, st.base_url)
 
-    capabilities = get_model_capabilities(st.target_provider, st.new_model, allow_network=True)
+    allow_catalog_network = not (
+        _provider_disables_model_discovery(st.target_provider, st.user_providers, st.custom_providers)
+        or os.environ.get("HERMES_SERVE_HEADLESS") == "1"
+    )
+    capabilities = get_model_capabilities(st.target_provider, st.new_model, allow_network=allow_catalog_network)
     from agent.native_compaction import resolve_native_compaction_capabilities
     runtime_capabilities = resolve_native_compaction_capabilities(
         model=st.new_model, base_url=st.base_url, provider=st.target_provider,
         is_codex_backend=st.target_provider.strip().lower() == "openai-codex")
-    model_info = get_model_info(st.target_provider, st.new_model, allow_network=True)
+    model_info = get_model_info(st.target_provider, st.new_model, allow_network=allow_catalog_network)
 
     warnings = [w for w in (st.validation.get("message"), _check_hermes_model_warning(st.new_model)) if w]
 

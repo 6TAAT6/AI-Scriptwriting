@@ -61,10 +61,33 @@ def configure_app(app, router, token):
     app.add_middleware(ServiceBoundary, token=token)
 
 
+def _start_background_prewarm():
+    """在服务进入监听时异步预热多语言词典与智能体主模块，缩短首次打开会话与首次发送消息耗时。"""
+    import threading
+
+    def _warm():
+        try:
+            from agent.i18n import _load_catalog
+            _load_catalog("en")
+            _load_catalog("zh")
+            import importlib
+            importlib.import_module("run_agent")
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, name="studio-runtime-prewarm", daemon=True).start()
+
+
 def main():
     token = os.environ.get("HERMES_DASHBOARD_SESSION_TOKEN", "")
     if len(token) < 32:
         raise SystemExit("工作区服务缺少专用访问凭证，已停止启动。")
+    # 自动桥接只读运行环境中的原生中文分词库，加速主服务与员工隔离容器内的历史全文检索。
+    if not os.environ.get("HERMES_FTS5_CJK_SO"):
+        from pathlib import Path
+        cjk_so = Path(sys.prefix) / "lib" / "libfts5_cjk.so"
+        if cjk_so.is_file():
+            os.environ["HERMES_FTS5_CJK_SO"] = str(cjk_so)
     # 标题与主任务会并发首次访问 SDK；先在启动线程完成资源模块导入，避免循环导入锁冲突。
     import importlib
     for module in ("openai.resources.chat.completions", "openai.resources.responses.responses"):
@@ -85,6 +108,7 @@ def main():
     app.include_router(session_documents_router)
     app.include_router(creative_memory_router)
     app.router.routes[:] = app.router.routes[original_routes:] + app.router.routes[:original_routes]
+    _start_background_prewarm()
     sys.argv = [sys.argv[0], "serve", *sys.argv[1:]]
     run()
 
@@ -132,6 +156,7 @@ def worker(token):
     app.include_router(creative_memory_router)
     app.router.routes[:] = app.router.routes[original_routes:] + app.router.routes[:original_routes]
     install_exit_flush_signal_handlers()
+    _start_background_prewarm()
     config = uvicorn.Config(app, host="127.0.0.1", port=options.port, fd=options.worker_fd,
                            log_level="warning", access_log=False, proxy_headers=False,
                            ws_ping_interval=None, ws_max_size=32_000_000, timeout_graceful_shutdown=3)

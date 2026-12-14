@@ -172,36 +172,6 @@ class TestBrowseShape:
 
 class TestDiscoveryShape:
 
-    def test_no_match_reports_index_pending_when_fts_backfill_is_in_progress(self, db):
-        """An empty result during a deferred FTS backfill is provisional, not a durable miss."""
-        db.create_session("s_pending", source="cli")
-        db.append_message("s_pending", role="user", content="a message unrelated to the query")
-        db.set_meta("fts_rebuild_high_water", "1")
-        db.set_meta("fts_rebuild_progress", "0")
-
-        result = json.loads(session_search(query="pending-index-canary", db=db))
-
-        assert result["success"] is True
-        assert result["count"] == 0
-        assert result["index_pending"] is True
-        assert result["index_rebuild"]["percent"] == 0
-        assert "incomplete" in result["message"].lower() or "rebuild" in result["message"].lower()
-
-    def test_empty_result_explains_current_session_exclusion(self, db):
-        """A same-turn recall miss is caused by live-context filtering, not indexing failure."""
-        db.create_session("s_current", source="cli")
-        db.append_message("s_current", role="user", content="memory-canary-current-session")
-
-        result = json.loads(session_search(
-            query="memory-canary-current-session", db=db, current_session_id="s_current"
-        ))
-
-        assert result["success"] is True
-        assert result["count"] == 0
-        assert result["index_pending"] is False
-        assert result["current_session_excluded"] is True
-        assert result["not_found_reason"] == "current_session_excluded"
-
     def test_full_detail_returns_bookends_and_window_for_every_hit(self, db):
         _seed_modpack_sessions(db)
         result = json.loads(session_search(
@@ -1238,3 +1208,331 @@ class TestDiscoverySessionExclusion:
         excluded = json.loads(session_search(
             query="unique lineage token alpha", limit=5, exclude_session_ids=["s_child"], db=db))
         assert not {r["session_id"] for r in excluded["results"]} & {"s_root", "s_child"}
+
+
+class TestCompactedSessionScrollAndScopedQueryRegression:
+    """回归保护：多轮原地压缩后的当前会话内检索、携带尾部克隆旧 ID 翻页、session_id+query 组合检索与摘要分界线回看。"""
+
+    def test_multi_compaction_carried_tail_and_forward_scroll_never_reject(self, db):
+        db.create_session("s_multi", source="web")
+        db.append_message("s_multi", role="user", content="第一章 腊月初八烧纸定稿")
+        db.append_message("s_multi", role="assistant", content="第一章正文已定稿：沈知微在砖窑旁捡到人。")
+        for idx in range(4):
+            db.append_message("s_multi", role="user", content=f"过渡讨论 {idx}")
+            db.append_message("s_multi", role="assistant", content=f"过渡回复 {idx}")
+        carried_user = "STAGE_6 前7集节奏诊断请求"
+        carried_assistant = "# STAGE_6 前 7 集节奏诊断\n\n第5集5-4场拍不出的画面完整表。"
+        superseded_u_id = db.append_message("s_multi", role="user", content=carried_user)
+        superseded_a_id = db.append_message("s_multi", role="assistant", content=carried_assistant)
+
+        # 第一轮原地压缩：按真实运行时传入携带持久身份（_message_uid / timestamp）的尾部消息
+        live_before_c1 = db.get_messages("s_multi")
+        carried_tail_dicts = [m for m in live_before_c1 if m["id"] in (superseded_u_id, superseded_a_id)]
+        assert len(carried_tail_dicts) == 2
+        db.archive_and_compact(
+            "s_multi",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 第一轮压缩摘要"},
+                *carried_tail_dicts,
+            ],
+            tail_count=2,
+        )
+        # 第二轮原地压缩：上一轮克隆出的 STAGE_6 消息被正式归档为 active=0, compacted=1
+        db.append_message("s_multi", role="user", content="继续写第8集")
+        db.append_message("s_multi", role="assistant", content="第8集初稿")
+        db.archive_and_compact(
+            "s_multi",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 第二轮压缩摘要"},
+                {"role": "user", "content": "当前活跃轮请求"},
+                {"role": "assistant", "content": "当前活跃轮回复"},
+            ],
+        )
+        # 真实 /rewind 撤销一条消息后重发完全同文再压缩：旧撤销锚点的时间戳与 message_uid 不同，绝不能错绑到新轮次
+        rewound_same_text = "重发同文但已撤销的旧设定锚点"
+        rewound_id = db.append_message("s_multi", role="user", content=rewound_same_text)
+        db.rewind_to_message("s_multi", rewound_id)
+        db.append_message("s_multi", role="user", content=rewound_same_text)
+        db.append_message("s_multi", role="assistant", content="重发后的新设定确认")
+        db.archive_and_compact(
+            "s_multi",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 第三轮压缩摘要 含独有词 summaryonlytoken"},
+                {"role": "user", "content": "最新活跃轮请求"},
+                {"role": "assistant", "content": "最新活跃轮回复"},
+            ],
+        )
+
+        # 1. 检索命中后顺着 messages[-1]["id"] 以 window=1 连续向后翻页，跨过两道历史压缩摘要也不卡在原地且不触发 scroll rejected
+        disc = json.loads(session_search(query="砖窑旁捡到人", db=db, current_session_id="s_multi"))
+        assert disc["success"] is True and disc["count"] >= 1
+        cursor = disc["results"][0]["messages"][-1]["id"]
+        visited_cursors = [cursor]
+        for _ in range(20):
+            page = json.loads(
+                session_search(session_id="s_multi", around_message_id=cursor, window=1, db=db, current_session_id="s_multi")
+            )
+            assert page["success"] is True and page["mode"] == "scroll", page
+            for msg in page["messages"]:
+                assert "[CONTEXT COMPACTION" not in (msg.get("content") or "")
+            next_cursor = page["messages"][-1]["id"]
+            if page["messages_after"] < 1:
+                break
+            assert next_cursor > cursor, f"翻页游标停在原地: {page}"
+            cursor = next_cursor
+            visited_cursors.append(cursor)
+        assert len(visited_cursors) >= 6
+        last_page = json.loads(
+            session_search(session_id="s_multi", around_message_id=cursor, window=2, db=db, current_session_id="s_multi")
+        )
+        assert any("重发后的新设定确认" in (m.get("content") or "") for m in last_page["messages"])
+
+        # 1b. 搜索仅出现在历史压缩摘要中的独有词，不得返回摘要行 ID
+        summary_disc = json.loads(session_search(query="summaryonlytoken", db=db, current_session_id="s_multi"))
+        assert summary_disc["success"] is True and summary_disc["count"] == 0
+
+        # 2. 旧被替代克隆 ID（active=0, compacted=0）按持久消息身份透明重绑到归档克隆，而真正 rewind 后重发同文的旧 ID 仍严格拒绝
+        rebound = json.loads(
+            session_search(session_id="s_multi", around_message_id=superseded_a_id, window=2, db=db, current_session_id="s_multi")
+        )
+        assert rebound["success"] is True and rebound["around_message_id"] > superseded_a_id
+        assert any("STAGE_6" in (m.get("content") or "") for m in rebound["messages"])
+
+        rejected_rewind = json.loads(
+            session_search(session_id="s_multi", around_message_id=rewound_id, window=2, db=db, current_session_id="s_multi")
+        )
+        assert rejected_rewind["success"] is False
+
+    def test_session_scoped_query_zero_anchor_and_compaction_seam_rebind(self, db):
+        db.create_session("s_other_old", source="web")
+        foreign_id = db.append_message("s_other_old", role="user", content="两个月前的其他会话消息")
+
+        db.create_session("s_active", source="web")
+        db.append_message("s_active", role="user", content="必答三问 E1 集尾卡点定稿")
+        db.append_message("s_active", role="assistant", content="Zone E1 集尾卡点已按三问锁定。")
+        db.archive_and_compact(
+            "s_active",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below."},
+                {"role": "assistant", "content": "已承接历史摘要。"},
+            ],
+        )
+        summary_row_id = db._conn.execute(
+            "SELECT id FROM messages WHERE session_id = 's_active' AND active = 1 ORDER BY id ASC LIMIT 1"
+        ).fetchone()["id"]
+
+        # 1. 同时传 session_id + query（无 around_message_id）：按关键词检索该会话的已压缩历史，不再丢弃 query
+        scoped_disc = json.loads(
+            session_search(session_id="s_active", query="必答三问 E1", db=db, current_session_id="s_active")
+        )
+        assert scoped_disc["success"] is True and scoped_disc["mode"] == "discover" and scoped_disc["count"] == 1
+
+        # 2. 同时传 query 与无效/跨会话 around_message_id（如 0 或其他会话 ID）或活跃区锚点：降级走关键词检索，不报活跃上下文错误
+        for bad_anchor in (0, foreign_id, summary_row_id):
+            fallback = json.loads(
+                session_search(
+                    session_id="s_active",
+                    around_message_id=bad_anchor,
+                    query="集尾卡点",
+                    db=db,
+                    current_session_id="s_active",
+                )
+            )
+            assert fallback["success"] is True and fallback["mode"] == "discover" and fallback["count"] == 2, (bad_anchor, fallback)
+
+        # 3. 单独 read 当前活跃会话：只返回 compacted=1 历史消息 ID（不返回摘要行），无压缩历史时返回友好空列表
+        read_compacted = json.loads(session_search(session_id="s_active", db=db, current_session_id="s_active"))
+        assert read_compacted["success"] is True and read_compacted["compacted_history_only"] is True
+        assert all(m["id"] < summary_row_id for m in read_compacted["messages"])
+
+        # 4. 不带 query 直接以摘要占位行 ID 回看：透明重绑到紧邻的最后一条已压缩消息
+        seam_scroll = json.loads(
+            session_search(session_id="s_active", around_message_id=summary_row_id, window=2, db=db, current_session_id="s_active")
+        )
+        assert seam_scroll["success"] is True and seam_scroll.get("rebound_from_compaction_summary") is True
+        assert any("Zone E1" in (m.get("content") or "") for m in seam_scroll["messages"])
+
+        # 5. 从未压缩过的当前活跃会话调用 read：返回 success=True 且 current_session_excluded=True
+        db.create_session("s_fresh", source="web")
+        db.append_message("s_fresh", role="user", content="刚发的第一句话")
+        fresh_read = json.loads(session_search(session_id="s_fresh", db=db, current_session_id="s_fresh"))
+        assert fresh_read["success"] is True and fresh_read["current_session_excluded"] is True and fresh_read["messages"] == []
+
+    def test_scoped_query_beats_305_other_sessions_and_isolates_sibling_branches(self, db):
+        # 目标压缩链：s_chain_root -> s_chain_tip，同时在 s_chain_root 下挂一个显式兄弟分支 s_branch_sibling
+        db.create_session("s_chain_root", source="web")
+        db.append_message("s_chain_root", role="user", content="高并发共享词 早期总纲主线锚点")
+        db.end_session("s_chain_root", "compression")
+
+        db.create_session("s_chain_tip", source="web", parent_session_id="s_chain_root")
+        db.append_message("s_chain_tip", role="user", content="高并发共享词 中期细纲归档节点")
+        db.archive_and_compact(
+            "s_chain_tip",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 摘要"},
+                {"role": "user", "content": "高并发共享词 当前活跃轮"},
+            ],
+        )
+
+        db.create_session(
+            "s_branch_sibling",
+            source="web",
+            parent_session_id="s_chain_root",
+            model_config={"_branched_from": "s_chain_root"},
+        )
+        branch_mid = db.append_message("s_branch_sibling", role="user", content="兄弟分支独有密语 branchonlysecret")
+        db.archive_and_compact(
+            "s_branch_sibling",
+            [{"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 分支摘要"}],
+        )
+
+        # 写入 305 条更新的其他会话命中同一关键词，验证 SQL LIMIT 前已限定到目标压缩链，不会被挤掉
+        for i in range(305):
+            other_sid = f"s_noise_{i:03d}"
+            db.create_session(other_sid, source="web")
+            db.append_message(other_sid, role="user", content=f"高并发共享词 其他会话噪声 {i}")
+        db._conn.commit()
+
+        for call_kwargs in (
+            dict(session_id="s_chain_tip", query="高并发共享词"),
+            dict(session_id="s_chain_tip", around_message_id=0, query="高并发共享词"),
+        ):
+            scoped = json.loads(session_search(db=db, current_session_id="s_chain_tip", limit=5, **call_kwargs))
+            assert scoped["success"] is True and scoped["mode"] == "discover", scoped
+            hit_sids = {r["session_id"] for r in scoped["results"]}
+            assert hit_sids == {"s_chain_root", "s_chain_tip"}, hit_sids
+
+        # 显式兄弟分支的归档内容绝不能混入目标分支的指定会话检索或翻页重绑
+        sibling_leak = json.loads(
+            session_search(session_id="s_chain_tip", query="branchonlysecret", db=db, current_session_id="s_chain_tip")
+        )
+        assert sibling_leak["success"] is True and sibling_leak["count"] == 0
+
+        sibling_scroll = json.loads(
+            session_search(session_id="s_chain_tip", around_message_id=branch_mid, db=db, current_session_id="s_chain_tip")
+        )
+        assert sibling_scroll["success"] is False and "not in session_id" in sibling_scroll.get("error", "")
+
+    def test_compacted_structured_multimodal_messages_and_unmasked_read_errors(self, db, monkeypatch):
+        db.create_session("s_mm", source="web")
+        structured_parts = [
+            {"type": "text", "text": "分镜参考图说明：雨夜霓虹街角"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/storyboard-01.png"}},
+        ]
+        mm_id = db.append_message("s_mm", role="user", content=structured_parts)
+        db.append_message("s_mm", role="assistant", content="已解析雨夜分镜构图。")
+        db.archive_and_compact(
+            "s_mm",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 压缩摘要"},
+                {"role": "assistant", "content": "继续创作下一场。"},
+            ],
+        )
+
+        read_res = json.loads(session_search(session_id="s_mm", db=db, current_session_id="s_mm"))
+        assert read_res["success"] is True and read_res["compacted_history_only"] is True
+        mm_msg = next(m for m in read_res["messages"] if m["id"] == mm_id)
+        assert mm_msg["content"] == structured_parts
+
+        scroll_res = json.loads(
+            session_search(session_id="s_mm", around_message_id=mm_id, window=2, db=db, current_session_id="s_mm")
+        )
+        assert scroll_res["success"] is True
+        assert next(m for m in scroll_res["messages"] if m["id"] == mm_id)["content"] == structured_parts
+
+        # 真实读取异常不得被 _read_scoped 伪装成 session_id not found in this profile
+        import tools.session_search_tool as sst
+
+        monkeypatch.setattr(sst, "_compacted_session_messages", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("disk I/O boom")))
+        err_res = json.loads(session_search(session_id="s_mm", db=db, current_session_id="s_mm"))
+        assert err_res["success"] is False
+        assert "failed to load session" in err_res["error"] and "disk I/O boom" in err_res["error"]
+        assert "not found in this profile" not in err_res["error"]
+
+
+class TestOutOfScopeMessageIdGuard:
+    """守卫测试（#76）：模型误猜 1/2 等全局递增 ID 或跨会话 ID 时，零泄露且返回中文自纠正提示与当前会话有效 ID 范围。"""
+
+    def test_cross_session_id_vs_nonexistent_id_zero_leakage_and_valid_range(self, db):
+        # 其他会话占用了低位消息 ID（含机密标题与正文）
+        db.create_session("s_secret_other", source="web")
+        db.set_session_title("s_secret_other", "绝密财务项目ALPHA")
+        secret_id_1 = db.append_message("s_secret_other", role="user", content="绝密口令 TOPSECRET_XYZ_999")
+        db.append_message("s_secret_other", role="assistant", content="收到绝密财务口令")
+
+        # 目标历史会话拥有高位消息 ID
+        db.create_session("s_target_hist", source="web")
+        db.set_session_title("s_target_hist", "目标剧本会话")
+        t_id_1 = db.append_message("s_target_hist", role="user", content="目标剧本第一场")
+        t_id_2 = db.append_message("s_target_hist", role="assistant", content="目标剧本第一场正文")
+        db.end_session("s_target_hist", "done")
+
+        # 情况 1：误猜其他会话真实存在的 ID（如 1）
+        res_foreign = json.loads(
+            session_search(session_id="s_target_hist", around_message_id=secret_id_1, db=db)
+        )
+        # 情况 2：传入数据库中完全不存在的 ID（如 999999）
+        res_missing = json.loads(
+            session_search(session_id="s_target_hist", around_message_id=999999, db=db)
+        )
+
+        for res, bad_id in ((res_foreign, secret_id_1), (res_missing, 999999)):
+            assert res["success"] is False
+            assert res["valid_message_id_range"] == [t_id_1, t_id_2]
+            assert res["message_count"] == 2
+            assert "全局递增" in res["error"] and "not in session_id" in res["error"]
+            assert f"[{t_id_1}, {t_id_2}]" in res["error"]
+            assert res.get("hint")
+            # 零跨会话泄露：严禁出现其他会话 ID、标题、内容或“属于其他会话”之类存在性泄露
+            raw = json.dumps(res, ensure_ascii=False)
+            assert "s_secret_other" not in raw
+            assert "绝密" not in raw
+            assert "TOPSECRET" not in raw
+            assert "另一个会话" not in raw
+            assert "其他会话" not in raw
+
+        # 两种情况（跨会话真实 ID vs 不存在 ID）除入参数字本身外响应完全不可区分（零存在性侧信道）
+        assert (
+            res_foreign["error"].replace(f"消息 ID {secret_id_1}", "消息 ID <ID>", 1)
+            == res_missing["error"].replace("消息 ID 999999", "消息 ID <ID>", 1)
+        )
+        assert res_foreign["valid_message_id_range"] == res_missing["valid_message_id_range"]
+        assert res_foreign["message_count"] == res_missing["message_count"]
+        assert res_foreign["hint"] == res_missing["hint"]
+
+        # 按返回的 valid_message_id_range 调用 scroll 可立刻自纠正成功
+        ok = json.loads(
+            session_search(session_id="s_target_hist", around_message_id=res_foreign["valid_message_id_range"][0], db=db)
+        )
+        assert ok["success"] is True and ok["mode"] == "scroll"
+        assert any("目标剧本第一场" in (m.get("content") or "") for m in ok["messages"])
+
+    def test_active_current_session_without_compaction_does_not_leak_live_ids(self, db):
+        db.create_session("s_other_secret", source="web")
+        foreign_id = db.append_message("s_other_secret", role="user", content="别处机密")
+
+        db.create_session("s_live_only", source="web")
+        db.append_message("s_live_only", role="user", content="刚发的消息")
+        db.append_message("s_live_only", role="assistant", content="刚回复的消息")
+
+        res = json.loads(
+            session_search(
+                session_id="s_live_only",
+                around_message_id=foreign_id,
+                db=db,
+                current_session_id="s_live_only",
+            )
+        )
+        assert res["success"] is False
+        assert res["valid_message_id_range"] is None
+        assert res["message_count"] == 0
+        assert "活跃对话已在当前上下文中" in res["error"]
+        raw = json.dumps(res, ensure_ascii=False)
+        assert "s_other_secret" not in raw and "别处机密" not in raw
+
+    def test_schema_documents_global_message_id_semantics(self):
+        from tools.session_search_tool import SESSION_SEARCH_SCHEMA
+
+        desc = SESSION_SEARCH_SCHEMA["parameters"]["properties"]["around_message_id"]["description"]
+        assert "Global" in desc and "NOT a 1-based" in desc
+

@@ -1,12 +1,16 @@
 """确定性请求投影。
 
-只改发给模型的 API 副本，不改会话数据库。历史行的结果只由该行和稳定来源决定，
-追加新消息不会重新解释旧行，因此不会让缓存前缀随轮次来回变化。
+只改发给模型的 API 副本，不改会话数据库。已发出的历史用户消息一经定型不再回溯改写，
+保证跨轮前缀字节完全稳定（`prefix(Turn N+1) == wire(Turn N)`）；工具结果投影按
+`(profile, tool_call_id, name, args_hash, raw_len, raw_hash)` 做只读缓存，避免同一回合
+多次工具迭代反复解析和序列化历史大 JSON。
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
+import hashlib
 import json
 import re
 from threading import RLock
@@ -23,6 +27,14 @@ _LEDGER_MARKER = "<!-- hermes-persistent-user-requirements:v1 -->"
 _LEDGER_SECTION = re.compile(r"(?ms)^## Persistent User Requirements\s*\n.*?(?=^## |\Z)")
 _DUPLICATE_SKILL = "[相同规则已在本会话更早的完整 skill_view 结果中提供，此次无变化。]"
 _SKILL_DUPLICATE = _DUPLICATE_SKILL
+_PROJECT_SLIM_TOOLS = frozenset({
+    "drama_project_create", "drama_project_status", "drama_submit", "drama_confirm",
+    "drama_review", "drama_export", "drama_rules_read",
+})
+_DOCUMENT_SLIM_ACTIONS = frozenset({"save", "check", "export"})
+_UNCHANGED = object()
+_TOOL_PROJECTION_CACHE_MAX = 512
+_TOOL_PROJECTION_CACHE: OrderedDict[tuple, tuple[object, tuple | None]] = OrderedDict()
 _ORIGINS: dict[tuple[str, str], dict] = {}
 _LOCK = RLock()
 
@@ -133,19 +145,21 @@ def _session_origin(session_id, platform):
     try:
         from hermes_state import SessionDB
         with closing(SessionDB(state, read_only=True)) as database:
+            getter = database.get_session_light if hasattr(database, "get_session_light") else database.get_session
             pending, seen, sessions = [session_id], set(), []
             while pending:
                 current = pending.pop()
                 if current in seen:
                     continue
                 seen.add(current)
-                saved = database.get_session(current) or {}
+                saved = getter(current) or {}
                 sessions.append(saved)
                 parent = saved.get("parent_session_id")
                 if parent:
                     pending.append(parent)
             sources = {row.get("source") for row in sessions if row.get("source")}
-            source = (database.get_session(session_id) or {}).get("source") or platform
+            first_saved = sessions[0] if sessions else {}
+            source = first_saved.get("source") or platform
             return {"source": source, "all_web": bool(sessions) and sources == {"web"}}
     except Exception:
         return {"source": platform, "all_web": False}
@@ -244,6 +258,76 @@ def _result_field(row):
     return None, None
 
 
+def _text_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _args_digest(raw) -> str:
+    if isinstance(raw, str):
+        return f"s:{len(raw)}:{_text_digest(raw)}"
+    if isinstance(raw, dict):
+        if not raw:
+            return "d:empty"
+        serialized = json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str)
+        return f"d:{len(serialized)}:{_text_digest(serialized)}"
+    return ""
+
+
+def _hashable_skill_key(args: dict) -> tuple:
+    skill_name = args.get("name")
+    file_path = args.get("file_path")
+    if not isinstance(skill_name, (str, type(None))):
+        skill_name = json.dumps(skill_name, ensure_ascii=False, sort_keys=True, default=str)
+    if not isinstance(file_path, (str, type(None))):
+        file_path = json.dumps(file_path, ensure_ascii=False, sort_keys=True, default=str)
+    return (skill_name, file_path)
+
+
+def _compute_tool_projection(name: str, raw_args, text: str) -> tuple[object, tuple | None]:
+    """计算单条工具结果的纯只读投影；未变化时返回 `_UNCHANGED` 哨兵避免在缓存中滞留大原文。"""
+    projected = text
+    skill_key = None
+    if name in _PROJECT_SLIM_TOOLS:
+        projected = _slim_project(text)
+    elif name == "drama_agent_document":
+        args = _args(raw_args)
+        if args.get("action") in _DOCUMENT_SLIM_ACTIONS:
+            projected = _slim_document(text)
+    elif name == "skill_view" and len(text) > 2000:
+        try:
+            result = json.loads(text)
+        except (TypeError, ValueError):
+            result = None
+        if isinstance(result, dict) and result.get("success") is True:
+            args = _args(raw_args)
+            skill_key = _hashable_skill_key(args)
+    return (_UNCHANGED if projected == text else projected), skill_key
+
+
+def _cached_tool_projection(call_id, name: str, raw_args, text: str) -> tuple[object, tuple | None]:
+    """按 `(profile, tool_call_id, name, args_digest, raw_len, raw_hash)` 缓存工具投影结果。"""
+    cache_key = (
+        hermes_home_key(),
+        call_id if isinstance(call_id, str) else "",
+        name,
+        _args_digest(raw_args),
+        len(text),
+        _text_digest(text),
+    )
+    with _LOCK:
+        hit = _TOOL_PROJECTION_CACHE.get(cache_key)
+        if hit is not None:
+            _TOOL_PROJECTION_CACHE.move_to_end(cache_key)
+            return hit
+    computed = _compute_tool_projection(name, raw_args, text)
+    with _LOCK:
+        _TOOL_PROJECTION_CACHE[cache_key] = computed
+        _TOOL_PROJECTION_CACHE.move_to_end(cache_key)
+        while len(_TOOL_PROJECTION_CACHE) > _TOOL_PROJECTION_CACHE_MAX:
+            _TOOL_PROJECTION_CACHE.popitem(last=False)
+    return computed
+
+
 def _project_tools(rows):
     calls = _calls(rows)
     seen_skills = set()
@@ -254,26 +338,19 @@ def _project_tools(rows):
         if field is None or not isinstance(row.get(field), str):
             continue
         name, raw_args = calls.get(call_id, (None, {}))
-        args = _args(raw_args)
+        if name not in _PROJECT_SLIM_TOOLS and name != "drama_agent_document" and name != "skill_view":
+            continue
         text = row[field]
-        if name in {"drama_project_create", "drama_project_status", "drama_submit", "drama_confirm",
-                    "drama_review", "drama_export", "drama_rules_read"}:
-            row[field] = _slim_project(text)
-        if name == "drama_agent_document" and args.get("action") in {"save", "check", "export"}:
-            row[field] = _slim_document(row[field])
-        if name != "skill_view" or len(text) <= 2000:
+        if name == "skill_view" and len(text) <= 2000:
             continue
-        try:
-            result = json.loads(text)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(result, dict) or result.get("success") is not True:
-            continue
-        key = (args.get("name"), args.get("file_path"))
-        if key in seen_skills:
-            row[field] = _DUPLICATE_SKILL
-        else:
-            seen_skills.add(key)
+        projected, skill_key = _cached_tool_projection(call_id, name, raw_args, text)
+        if projected is not _UNCHANGED:
+            row[field] = projected
+        if skill_key is not None:
+            if skill_key in seen_skills:
+                row[field] = _DUPLICATE_SKILL
+            else:
+                seen_skills.add(skill_key)
 
 
 def _remove_requirement_ledger(row):
@@ -291,12 +368,11 @@ def _remove_requirement_ledger(row):
 def transform_api_messages(*, messages, source_messages, session_id="", platform="", current_turn_index=None, **_kwargs):
     if not isinstance(messages, list) or not isinstance(source_messages, list):
         return {"messages": messages}
-    origin = _origin_for(session_id, platform)
-    current = current_turn_index if isinstance(current_turn_index, int) else len(source_messages)
-    for index, (source, wire) in enumerate(zip(source_messages, messages)):
+    # 严守 Prompt Caching 前缀字节稳定不变量：严禁在后续轮次（index < current）回溯改写
+    # 已发出的历史用户消息线上字节；仅清理上下文压缩摘要行中的旧要求清单段（压缩本身已开启新前缀）。
+    for source, wire in zip(source_messages, messages):
         if not isinstance(wire, dict) or not isinstance(source, dict):
             continue
-        _project_user(source, wire, historical=index < current, web=_web_row(source, origin))
         if source.get("_compressed_summary"):
             _remove_requirement_ledger(wire)
     _project_tools(messages)

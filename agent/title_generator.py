@@ -75,15 +75,23 @@ _PROMPT_GOOD_EXAMPLES = (
     "Friendly greeting",
 )
 _PROMPT_VAGUE_EXAMPLE = "Code changes"
+_ZH_PROMPT_GOOD_EXAMPLES = (
+    "修好移动端登录按钮",
+    "青城古宅悬疑短剧大纲",
+    "友好问候",
+)
+_ZH_PROMPT_VAGUE_EXAMPLE = "需求讨论"
 
 # "Friendly greeting" is deliberately NOT in the reject set: the prompt
 # instructs the model to produce it for bare greetings, so it is a legitimate
 # output, not an echo failure. The too-vague example is rejected too — a model
 # repeating the counter-example says nothing about the session, and the
 # derived title the guard falls back to is strictly more informative.
-_EXAMPLE_ECHO_REJECT = frozenset(
-    t.lower() for t in _PROMPT_GOOD_EXAMPLES if t != "Friendly greeting"
-) | {_PROMPT_VAGUE_EXAMPLE.lower()}
+_EXAMPLE_ECHO_REJECT = (
+    frozenset(t.lower() for t in _PROMPT_GOOD_EXAMPLES if t != "Friendly greeting")
+    | frozenset(t.lower() for t in _ZH_PROMPT_GOOD_EXAMPLES if t != "友好问候")
+    | {_PROMPT_VAGUE_EXAMPLE.lower(), _ZH_PROMPT_VAGUE_EXAMPLE.lower()}
+)
 
 # "Friendly greeting" is what the prompt asks for when the opener has no topic yet, so
 # it is the one model title that must NOT settle the session: it is persisted at
@@ -91,6 +99,10 @@ _EXAMPLE_ECHO_REJECT = frozenset(
 # turn upgrades it. Kept as a prompt example on purpose — a predictable placeholder is
 # detectable, an improvised one ("Casual check-in chat") would lock the title as ``llm``.
 _PROVISIONAL_GREETING_TITLE = "friendly greeting"
+# 中文场景下纯打招呼（如“你好”）的占位标题同样保持 derived 权威，等用户发出首条实质提示词后再升级。
+_PROVISIONAL_ZH_GREETING_TITLES = frozenset({
+    "友好问候", "礼貌问候", "简单问候", "日常问候", "打招呼", "开场问候", "问候",
+})
 
 
 _TITLE_PROMPT_TEMPLATE = (
@@ -114,6 +126,24 @@ _TITLE_PROMPT_TEMPLATE = (
 
 _LANGUAGE_RULE_MATCH_USER = "- Write the title in the same language as the user's message."
 _LANGUAGE_RULE_PINNED = "- Write the title in {language}."
+# 中文专用标题提示词：避免与英文 3-7 words / sentence case 规则冲突，沿用已配置的具体中文语言，并固定纯问候占位词为“友好问候”。
+_TITLE_PROMPT_TEMPLATE_ZH = (
+    "你负责为对话列表生成简短好认的中文标题。根据用户首次输入的真实需求，提炼一个方便在窄侧边栏一眼找到这段对话的名称。\n\n"
+    "规则：\n"
+    "- 使用__ZH_LANGUAGE__，长度控制在 4 到 14 个汉字，简明直奔核心题材、作品名或具体任务。\n"
+    "- 保留书名、集数、专有名词、文件名或错误码，去掉“使用某某Agent”“小说Agent”“语言偏好”“规则设置”“请帮我”等套话。\n"
+    "- 不要加句末标点、引号、工具名或“标题：”前缀。\n"
+    "- 只给对话起名，不要回答用户问题。\n"
+    "- 如果用户只是纯打招呼（如“你好”“在吗”），固定输出 {\"title\": \"友好问候\"}。\n"
+    + "".join(f'好例子：{{"title": "{t}"}}\n' for t in _ZH_PROMPT_GOOD_EXAMPLES)
+    + f'太宽泛：{{"title": "{_ZH_PROMPT_VAGUE_EXAMPLE}"}}\n'
+    + '太长：{"title": "帮我分析一下移动端登录按钮点击无响应的问题并给出修复方案"}\n\n'
+    + '只输出 JSON：{"title": "..."}'
+)
+
+_STUDIO_PROMPT_HEADER = "【本轮语言偏好】\n"
+_STUDIO_USER_BOUNDARY = "\n\n【用户本轮消息】\n"
+_STUDIO_USER_EMPTY_TAIL = "\n\n【用户本轮消息】"
 
 # Constrains the response to a single title field ("model answered instead of titling" failure class).
 _TITLE_RESPONSE_FORMAT = {
@@ -193,10 +223,14 @@ def title_upgrade_must_wait_for_turn(main_runtime: Optional[dict]) -> bool:
     provider = str((main_runtime or {}).get("provider") or "").strip().lower()
     if not _is_self_hosted_provider(provider):
         return False
+    main_base_url = str((main_runtime or {}).get("base_url") or "").strip().rstrip("/")
+    # Studio 受控托管代理（/scope/<token>/v1）支持多路并发且后端为云端接口，不是单槽本地推理机，无需等到长回合结束后才起标题。
+    from agent.model_metadata import _is_scoped_managed_proxy_endpoint
+    if main_base_url and _is_scoped_managed_proxy_endpoint(main_base_url):
+        return False
     try:
         cfg = _title_config()
         pinned_provider = str(cfg.get("provider") or "").strip().lower()
-        main_base_url = str((main_runtime or {}).get("base_url") or "").strip().rstrip("/")
         if pinned_provider not in ("", "auto") and not _title_pin_may_share_endpoint(
                 pinned_provider, provider, main_base_url):
             return False
@@ -291,17 +325,35 @@ def _attachment_only_opener(message: str) -> bool:
     return not residual.strip()
 
 
+def _unwrap_studio_prompt(text: str) -> str:
+    """仅在完整的 Studio 行级包装（行首【本轮语言偏好】\\n 且包含\\n\\n【用户本轮消息】边界）下
+    剥离系统前缀；不裁剪任何用户正文内容（包括用户引用的【创作胶囊】文本或单个标记行）。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    stripped = text.lstrip()
+    if stripped.startswith(_STUDIO_PROMPT_HEADER):
+        idx = stripped.find(_STUDIO_USER_BOUNDARY)
+        if idx != -1:
+            return stripped[idx + len(_STUDIO_USER_BOUNDARY):].strip()
+        if stripped.rstrip().endswith(_STUDIO_USER_EMPTY_TAIL):
+            return ""
+    return text.strip()
+
+
 def _summarize_user_message(user_message: str) -> str:
-    """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
+    """Text worth titling: unwrap Studio scaffolding, describe ``/skill`` invocations, then strip wrappers."""
     if not user_message:
+        return ""
+    unwrapped = _unwrap_studio_prompt(user_message)
+    if not unwrapped:
         return ""
     described = None
     try:
         from agent.skill_commands import describe_skill_invocation
-        described = describe_skill_invocation(user_message)
+        described = describe_skill_invocation(unwrapped)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
-    return strip_control_wrappers(user_message if described is None else described)
+    return strip_control_wrappers(unwrapped if described is None else described)
 
 
 def build_title_input(user_message: str, title_preview: str | None = None) -> str:
@@ -332,19 +384,23 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
 
 def is_titleable_user_message(user_message: str) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
-            and bool(_summarize_user_message(user_message).strip())
+    if not isinstance(user_message, str) or not user_message.strip() or user_message.lstrip().startswith(_MACHINE_PREFIXES):
+        return False
+    summarized = _summarize_user_message(user_message).strip()
+    return (bool(summarized)
+            and not summarized.lstrip().startswith(_MACHINE_PREFIXES)
             # An attachment-only opener (manual attach, no paste preview) is a
             # file drop, not a request: deriving its "title" from the message
             # names the session after the truncated file path (#92068).
-            and not _attachment_only_opener(user_message))
+            and not _attachment_only_opener(summarized))
 
 
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
-    if not title_preview and _attachment_only_opener(user_message):
+    summarized = _summarize_user_message(user_message)
+    if not title_preview and (not summarized.strip() or _attachment_only_opener(summarized)):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
@@ -451,9 +507,9 @@ def _notify_title(title_callback: Optional[TitleCallback], title: str, source: s
 
 
 def _is_provisional_greeting_title(title: str) -> bool:
-    """The prompt's greeting placeholder (also "Friendly greeting in chat" and quoted/bracketed variants)."""
+    """The prompt's greeting placeholder (also "Friendly greeting in chat" and Chinese bare-greeting placeholders)."""
     normalized = re.sub(r"^[\W_]+|[\W_]+$", "", title.strip(), flags=re.UNICODE).lower()
-    return normalized in (_PROVISIONAL_GREETING_TITLE, _PROVISIONAL_GREETING_TITLE + " in chat")
+    return normalized in (_PROVISIONAL_GREETING_TITLE, _PROVISIONAL_GREETING_TITLE + " in chat") or normalized in _PROVISIONAL_ZH_GREETING_TITLES
 
 
 def _is_prompt_example_echo(title: str) -> bool:
@@ -501,10 +557,14 @@ def generate_title(
     ):
         return None
     language = _title_language()
-    # str.replace, not str.format: the prompt embeds literal JSON braces.
-    prompt = _TITLE_PROMPT_TEMPLATE.replace(
-        "__LANGUAGE_RULE__", _LANGUAGE_RULE_PINNED.format(language=language) if language else _LANGUAGE_RULE_MATCH_USER,
-    )
+    # 中文配置使用独立的简洁中文提示词，保留已配置的具体中文变体（如简体中文/繁體中文），避免与英文规则冲突。
+    if language and any(tok in language.lower() for tok in ("中文", "zh", "chinese")):
+        prompt = _TITLE_PROMPT_TEMPLATE_ZH.replace("__ZH_LANGUAGE__", language)
+    else:
+        # str.replace, not str.format: the prompt embeds literal JSON braces.
+        prompt = _TITLE_PROMPT_TEMPLATE.replace(
+            "__LANGUAGE_RULE__", _LANGUAGE_RULE_PINNED.format(language=language) if language else _LANGUAGE_RULE_MATCH_USER,
+        )
     try:
         # Use the provider's default temperature instead of forcing 0.3.
         # Some models (e.g. GPT-5.6) only accept their server-side default

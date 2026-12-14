@@ -23,7 +23,12 @@ test('生图选择属于当前会话，保存期间拒绝并发改选，选择�
   backend.runtimeOwners.set('live', user.id)
   backend.runtimeStates.set('live', { running: false })
   backend.catalogs.set(user.id, { providers: [{ slug: 'gemini', image_models: ['gemini-image'] }] })
-  const request = (model = '', provider = '', target = user) => authorizeRpc({ jsonrpc: '2.0', id: 1, method: 'prompt.submit', params: { session_id: 'live', text: '画一张海报', image_model: model, image_provider: provider } }, target, backend)
+  // 与网页连接相同的两步：authorizeRpc 核对授权并剥离选择字段，原生忙闲核对之后再保存选择。
+  const request = async (model = '', provider = '', target = user) => {
+    const call = await authorizeRpc({ jsonrpc: '2.0', id: 1, method: 'prompt.submit', params: { session_id: 'live', text: '画一张海报', image_model: model, image_provider: provider } }, target, backend)
+    await backend.applyImageSelection(call, target)
+    return call
+  }
   await assert.rejects(request('unapproved', 'gemini'), error => error.status === 403)
   await assert.rejects(request('gemini-image', 'gemini', { ...user, id: 'other' }), error => error.status === 403)
   const first = request('gemini-image', 'gemini')

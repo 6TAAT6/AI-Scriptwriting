@@ -47,6 +47,37 @@ def _clean_answer(raw, multi: bool):
     return [strip_recommended(item) for item in raw if str(item).strip()]
 
 
+_CHOICE_LABEL_KEYS = ("label", "text", "title", "option", "value", "name", "content")
+_CHOICE_DESC_KEYS = ("description", "detail", "explanation", "summary", "subtext", "prompt")
+
+
+def _coerce_choice_entry(entry) -> Optional[str]:
+    """将模型传入的字符串或 {label, description} 选项对象归一化为单一选项文本；非法类型返回 None。"""
+    if isinstance(entry, str):
+        return entry
+    if not isinstance(entry, dict):
+        return None
+    raw_labels = [entry[k] for k in _CHOICE_LABEL_KEYS if k in entry and isinstance(entry[k], str)]
+    if not raw_labels:
+        return None
+    head = next((v.strip() for v in raw_labels if v.strip()), "")
+    if not head:
+        return ""
+    desc = next(
+        (entry[k].strip() for k in _CHOICE_DESC_KEYS if isinstance(entry.get(k), str) and entry[k].strip()),
+        "",
+    )
+    if not desc or desc == head or desc in head:
+        return head
+    if head.endswith("："):
+        return f"{head}{desc}"
+    if head.endswith((":", "—", "-")):
+        return f"{head} {desc}"
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in (head + desc))
+    sep = "：" if has_cjk else " — "
+    return f"{head}{sep}{desc}"
+
+
 def _normalize_questions(questions) -> tuple:
     """Validate ``questions`` -> ``(normalized, error)``. Entries carry ``qid`` (stable wire id
     ``q<index>`` surfaces key answers by), ``question``, decorated ``choices``, bare
@@ -59,13 +90,28 @@ def _normalize_questions(questions) -> tuple:
     for index, item in enumerate(questions):
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
-        text = str(item.get("question") or "").strip()
+        raw_question = item.get("question") if "question" in item else item.get("prompt")
+        text = str(raw_question or "").strip()
         if not text:
             return None, f"questions[{index}].question must be non-empty text."
-        choices = item.get("choices")
+        choices = item.get("choices") if "choices" in item else item.get("options")
+        if isinstance(choices, str) and choices.strip().startswith("["):
+            try:
+                parsed_choices = json.loads(choices)
+                if isinstance(parsed_choices, list):
+                    choices = parsed_choices
+            except json.JSONDecodeError:
+                pass
         if choices is not None:
-            if not isinstance(choices, list) or not all(isinstance(c, str) for c in choices):
+            if not isinstance(choices, list):
                 return None, f"questions[{index}].choices must be a list of strings."
+            coerced_choices: List[str] = []
+            for raw_choice in choices:
+                coerced = _coerce_choice_entry(raw_choice)
+                if coerced is None:
+                    return None, f"questions[{index}].choices must be a list of strings."
+                coerced_choices.append(coerced)
+            choices = coerced_choices
             for pos, choice in enumerate(choices):
                 if len(choice.strip()) > MAX_CHOICE_CHARS:
                     return None, (f"questions[{index}].choices[{pos}] is {len(choice.strip())} characters; the limit is "
@@ -76,11 +122,16 @@ def _normalize_questions(questions) -> tuple:
                 return None, (f"questions[{index}].choices has {len(choices)} entries but all are blank. "
                               "Send real labels, or omit choices to ask open-ended.")
             choices = cleaned or None
+        raw_multi = (
+            item.get("multi_select")
+            if "multi_select" in item
+            else (item.get("multiSelect") if "multiSelect" in item else item.get("is_multi_select"))
+        )
         normalized.append({
             "qid": f"q{index}", "question": text,
             "choices": mark_recommended(list(choices)) if choices else None,
             "choices_offered": list(choices) if choices else None,
-            "multi_select": bool(item.get("multi_select")) and bool(choices)})
+            "multi_select": bool(raw_multi) and bool(choices)})
     return normalized, None
 
 

@@ -40,8 +40,6 @@ export interface Artifact {
   /** episodes 来自后端同一份回执，按集正文（不含集标题）统计，与模型核验字数同源。 */
   textStatistics?: { hanCharacters: number; nonWhitespaceCharacters: number; episodes?: EpisodeStatistics[] }
   contentVerified?: boolean
-  layoutVerified?: boolean
-  wpsVerified?: boolean
   /** 用户要求核验结论：checked 已通过，revision_required 未通过（仍可下载草稿）。 */
   reviewStatus?: 'checked' | 'revision_required'
   /** 同一回复中同名稿件的版本数（仅展示用）。 */
@@ -121,8 +119,6 @@ export function projectFromResult(value: unknown): ProjectSummary | null {
           episodes: episodeStatistics(statistics.episodes) }
       }
       source.contentVerified = item?.content_verified === true
-      source.layoutVerified = item?.layout_verified === true
-      source.wpsVerified = record(item?.verification)?.wps === 'passed'
       source.documentKind ??= typeof item?.source_kind === 'string' ? item.source_kind : undefined
     }
     artifacts.push({ id: `export-${path}`, name, path, kind: 'document' })
@@ -164,14 +160,22 @@ export function historySources(messages: TranscriptMessage[]): Artifact[] {
       const path = match[1] || match[2] || match[3]
       if (!isSupportedFile(path)) continue
       const name = path.split(/[\\/]/).pop() || '原稿'
-      files.set(name, { id: path, name, path, kind: 'source' })
+      // 以授权路径归并：同一份原稿重复引用只列一次，不同目录下的同名原稿各自保留。
+      files.set(path, { id: path, name, path, kind: 'source' })
     }
   }
   return [...files.values()]
 }
 
 export interface ToolReceipt { id: string; content: unknown }
-export interface SessionMaterials { project: ProjectSummary | null; sources: Artifact[]; receipts?: ToolReceipt[] }
+export interface SessionMaterials {
+  project: ProjectSummary | null
+  sources: Artifact[]
+  receipts?: ToolReceipt[]
+  messages?: TranscriptMessage[]
+  hasMoreHistory?: boolean
+  nextHistoryOffset?: number | null
+}
 
 export function spilloverPath(content: unknown): string | null {
   if (typeof content !== 'string' || !content.startsWith('<persisted-output>')) return null

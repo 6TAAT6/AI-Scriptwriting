@@ -88,8 +88,8 @@ test('Vee 在第三位按名称选择，只按自身协议执行，不叠加宿�
 
 test('小说 Agent 排在 Vee 之后，按自身协议执行：保留建议卡与提问卡，不叠加剧本排版与收尾规则', () => {
   const display = '小说 Agent V1.0'
-  expect(SELECTABLE_CAPABILITIES.filter(row => row.kind === 'agent').slice(0, 4).map(row => row.id))
-    .toEqual(['gm3-1', 'coauthor-2-2', 'vee-2-1', 'novel-1-0'])
+  expect(SELECTABLE_CAPABILITIES.filter(row => row.kind === 'agent').slice(0, 6).map(row => row.id))
+    .toEqual(['gm3-1', 'coauthor-2-2', 'vee-2-1', 'novel-1-0', 'novel-1-1', 'novel-1-2'])
   const commands = capabilityCommands(`调用${display}\n帮我写一本都市悬疑长篇。`)
   const selected = selectionAfter({ skills: [] }, '', commands)
   expect(selected).toEqual({ agent: 'novel-1-0', skills: [] })
@@ -101,6 +101,15 @@ test('小说 Agent 排在 Vee 之后，按自身协议执行：保留建议卡�
   expect(novel).not.toContain('不输出 studio-suggestions 代码块')
   expect(novel).not.toContain(commonFormat)
   expect(novel.endsWith('帮我写一本都市悬疑长篇。')).toBe(true)
+  const novelV11 = buildLanguageAwarePrompt('开一本玄幻新书。', '仅中文', '中国', { agent: 'novel-1-1', skills: [] }, [{ id: 'novel-1-1', action: 'enable' }])
+  expect(novelV11).toContain('jubao-drama:jubao-agent-novel-1-1')
+  expect(novelV11).toContain('from_reply=true')
+  expect(novelV11).toContain('studio-suggestions')
+  expect(novelV11).toContain('一律使用纯中文自然表述')
+  expect(novelV11).not.toContain(commonFormat)
+  const novelV12 = buildLanguageAwarePrompt('准备拆书改编。', '仅中文', '中国', { agent: 'novel-1-2', skills: [] }, [{ id: 'novel-1-2', action: 'enable' }])
+  expect(novelV12).toContain('一律使用纯中文自然表述')
+  expect(novel).toContain('一律使用纯中文自然表述')
   const vee = buildLanguageAwarePrompt('原剧大纲如下。', '仅中文', '中国', { agent: 'vee-2-1', skills: [] }, [{ id: 'vee-2-1', action: 'enable' }])
   expect(vee).toContain('不输出 studio-suggestions 代码块')
   expect(vee).not.toContain('小说 Agent V1.0')

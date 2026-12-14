@@ -155,6 +155,34 @@ def _shape_preview(raw: Any) -> str:
     return text[:_PREVIEW_MAX_CHARS] + "..." if len(text) > _PREVIEW_MAX_CHARS else text
 
 
+def _preview_from_user_message(content: Any, display_kind: Any = None) -> str:
+    """在 Python 侧以 O(1) 计算单条用户消息的展示预览（与 SQL `_PREVIEW_ELIGIBLE_SQL`/`_PREVIEW_RAW_SELECT` 完全等价）。"""
+    if (display_kind or "") == "hidden" or not isinstance(content, str):
+        return ""
+    ltrimmed = content.lstrip(" \t\r\n")
+    if not ltrimmed:
+        return ""
+    is_standalone = any(ltrimmed.startswith(p) for p in _PREVIEW_SUMMARY_PREFIXES)
+    delim_pos = content.find(_MERGED_SUMMARY_DELIMITER)
+    is_merged = False
+    if delim_pos >= 0:
+        after_delim = content[delim_pos + len(_MERGED_SUMMARY_DELIMITER):].lstrip(" \t\r\n")
+        is_merged = any(after_delim.startswith(p) for p in _PREVIEW_SUMMARY_PREFIXES)
+    if is_standalone:
+        marker_pos = content.find(_SUMMARY_END_MARKER)
+        if marker_pos < 0:
+            return ""
+        remainder = content[marker_pos + len(_SUMMARY_END_MARKER):].strip(" \t\r\n")
+        return _shape_preview(remainder) if remainder else ""
+    if is_merged:
+        prior = content[:delim_pos].strip(" \t\r\n")
+        prior_l = prior.lstrip(" \t\r\n")
+        if prior_l.startswith(_MERGED_PRIOR_CONTEXT_HEADER):
+            prior = prior_l[len(_MERGED_PRIOR_CONTEXT_HEADER):].lstrip(" \t\r\n")
+        return _shape_preview(prior) if prior.strip(" \t\r\n") else ""
+    return _shape_preview(content)
+
+
 def _sql_preview_raw(session_id_expr: str = "s.id") -> str:
     """Correlated ``_preview_raw`` column: the first eligible user message of *session_id_expr*.
     ``INDEXED BY`` walks the session in timestamp order and stops at the first eligible row; with planner
@@ -279,7 +307,7 @@ def _sql_session_last_active_by_id(session_id_expr: str) -> str:
         f"(SELECT started_at FROM sessions _act_s WHERE _act_s.id = {session_id_expr})")
 
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 # Auto-maintenance VACUUMs only above this freelist fraction; below it a rewrite costs more I/O than it returns.
 # Auto-maintenance only VACUUMs when at least this fraction of the database file is reclaimable (``PRAGMA
@@ -441,6 +469,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     hidden INTEGER NOT NULL DEFAULT 0,
     last_read_at REAL,
     tool_names TEXT,
+    last_active_at REAL,
+    preview_text TEXT,
+    is_listable INTEGER,
+    compression_root_id TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
@@ -472,6 +504,7 @@ CREATE TABLE IF NOT EXISTS messages (
     display_metadata TEXT,
     display_identity BLOB,
     display_order INTEGER,
+    is_model_only INTEGER NOT NULL DEFAULT 0,
     message_uid TEXT,
     absorbed_message_uids TEXT,
     tool_call_uids TEXT,
@@ -630,12 +663,44 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
 """
 
+_TRIGGER_MSG_MAX_TS_SQL = (
+    f"(SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = sessions.id AND m.timestamp {_SQL_IN_WINDOW})"
+)
+_TRIGGER_OWN_LAST_ACTIVE_SQL = (
+    f"COALESCE("
+    f"CASE "
+    f"WHEN (sessions.last_activity_at {_SQL_IN_WINDOW}) AND {_TRIGGER_MSG_MAX_TS_SQL} IS NOT NULL "
+    f"THEN MAX(sessions.last_activity_at, {_TRIGGER_MSG_MAX_TS_SQL}) "
+    f"WHEN sessions.last_activity_at {_SQL_IN_WINDOW} THEN sessions.last_activity_at "
+    f"ELSE {_TRIGGER_MSG_MAX_TS_SQL} END, "
+    f"CASE WHEN sessions.started_at {_SQL_IN_WINDOW} THEN sessions.started_at ELSE NULL END)"
+)
+_TRIGGER_IS_LISTABLE_SQL = (
+    f"CASE WHEN ("
+    f"({_LISTABLE_CHILD_SQL.replace('s.', 'sessions.')}) "
+    f"AND {_sql_json_extract('sessions.model_config', '$._delegate_from')} IS NULL"
+    f") THEN 1 ELSE 0 END"
+)
+_TRIGGER_COMP_ROOT_SQL = (
+    f"CASE WHEN sessions.parent_session_id IS NOT NULL "
+    f"AND EXISTS ("
+    f"SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id AND p.end_reason = 'compression'"
+    f") "
+    f"AND {_sql_json_extract('sessions.model_config', '$._branched_from')} IS NULL "
+    f"AND {_sql_json_extract('sessions.model_config', '$._delegate_from')} IS NULL "
+    f"AND NOT ({_RESET_CHILD_SQL.format(a='sessions')}) "
+    f"AND COALESCE(sessions.source, '') != 'tool' "
+    f"THEN COALESCE((SELECT COALESCE(p.compression_root_id, p.id) FROM sessions p "
+    f"WHERE p.id = sessions.parent_session_id), sessions.id) "
+    f"ELSE sessions.id END"
+)
+
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
-DEFERRED_INDEX_SQL = """
+DEFERRED_INDEX_SQL = f"""
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_display_page
-    ON messages(session_id, display_order, active DESC, id DESC)
+    ON messages(session_id, is_model_only, display_order, active DESC, id DESC)
     WHERE active = 1 OR compacted = 1;
 CREATE INDEX IF NOT EXISTS idx_messages_display_backfill
     ON messages(session_id) WHERE (display_order IS NULL OR display_identity IS NULL)
@@ -643,6 +708,30 @@ CREATE INDEX IF NOT EXISTS idx_messages_display_backfill
 CREATE INDEX IF NOT EXISTS idx_messages_display_identity
     ON messages(session_id, display_identity, display_order)
     WHERE display_identity IS NOT NULL AND (active = 1 OR compacted = 1);
+DROP TRIGGER IF EXISTS messages_is_model_only_update;
+CREATE TRIGGER IF NOT EXISTS messages_is_model_only_update
+AFTER UPDATE OF display_metadata ON messages
+WHEN new.display_metadata IS NOT old.display_metadata
+  AND (
+      CASE
+          WHEN COALESCE(json_extract(
+              CASE WHEN json_valid(new.display_metadata) THEN new.display_metadata ELSE '{{}}' END,
+              '$._model_only'
+          ), 0) <> 0 THEN 1
+          ELSE 0
+      END
+  ) <> new.is_model_only
+BEGIN
+    UPDATE messages
+    SET is_model_only = CASE
+        WHEN COALESCE(json_extract(
+            CASE WHEN json_valid(new.display_metadata) THEN new.display_metadata ELSE '{{}}' END,
+            '$._model_only'
+        ), 0) <> 0 THEN 1
+        ELSE 0
+    END
+    WHERE id = new.id;
+END;
 DROP TRIGGER IF EXISTS messages_message_uid_insert;
 CREATE TRIGGER IF NOT EXISTS messages_message_uid_insert
 AFTER INSERT ON messages WHEN new.message_uid IS NULL
@@ -718,6 +807,129 @@ BEGIN
     ) WHERE session_id = old.session_id AND (active = 1 OR compacted = 1)
       AND display_identity = old.display_identity;
 END;
+DROP TRIGGER IF EXISTS messages_session_list_raw_insert;
+CREATE TRIGGER IF NOT EXISTS messages_session_list_raw_insert
+AFTER INSERT ON messages WHEN new.message_uid IS NULL
+BEGIN
+    UPDATE sessions
+    SET preview_text = CASE WHEN new.role = 'user' THEN NULL ELSE preview_text END,
+        last_active_at = {_TRIGGER_OWN_LAST_ACTIVE_SQL}
+    WHERE id = new.session_id;
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id = (SELECT compression_root_id FROM sessions WHERE id = new.session_id)
+      AND id != new.session_id;
+END;
+DROP TRIGGER IF EXISTS messages_session_list_ts_update;
+CREATE TRIGGER IF NOT EXISTS messages_session_list_ts_update
+AFTER UPDATE OF timestamp ON messages WHEN new.timestamp IS NOT old.timestamp
+BEGIN
+    UPDATE sessions
+    SET last_active_at = {_TRIGGER_OWN_LAST_ACTIVE_SQL}
+    WHERE id = new.session_id;
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id = new.session_id
+      AND EXISTS (
+          SELECT 1 FROM sessions c
+          WHERE c.compression_root_id = sessions.id AND c.id != sessions.id
+            AND c.last_active_at IS NOT NULL
+            AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+      );
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id = (SELECT compression_root_id FROM sessions WHERE id = new.session_id)
+      AND id != new.session_id;
+END;
+DROP TRIGGER IF EXISTS messages_session_list_content_update;
+CREATE TRIGGER IF NOT EXISTS messages_session_list_content_update
+AFTER UPDATE OF content, display_kind, role ON messages
+WHEN new.content IS NOT old.content
+  OR new.display_kind IS NOT old.display_kind
+  OR new.role IS NOT old.role
+BEGIN
+    UPDATE sessions SET preview_text = NULL WHERE id = new.session_id;
+END;
+DROP TRIGGER IF EXISTS sessions_list_raw_insert;
+CREATE TRIGGER IF NOT EXISTS sessions_list_raw_insert
+AFTER INSERT ON sessions WHEN new.is_listable IS NULL OR new.compression_root_id IS NULL
+BEGIN
+    UPDATE sessions
+    SET is_listable = COALESCE(new.is_listable, {_TRIGGER_IS_LISTABLE_SQL}),
+        compression_root_id = COALESCE(new.compression_root_id, {_TRIGGER_COMP_ROOT_SQL}),
+        last_active_at = COALESCE(
+            new.last_active_at,
+            CASE WHEN new.started_at {_SQL_IN_WINDOW} THEN new.started_at ELSE NULL END
+        )
+    WHERE id = new.id;
+END;
+DROP TRIGGER IF EXISTS sessions_list_activity_raw_update;
+CREATE TRIGGER IF NOT EXISTS sessions_list_activity_raw_update
+AFTER UPDATE OF started_at, last_activity_at ON sessions
+WHEN (new.started_at IS NOT old.started_at OR new.last_activity_at IS NOT old.last_activity_at)
+  AND new.last_active_at IS old.last_active_at
+BEGIN
+    UPDATE sessions
+    SET last_active_at = {_TRIGGER_OWN_LAST_ACTIVE_SQL}
+    WHERE id = new.id;
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id = new.id
+      AND EXISTS (
+          SELECT 1 FROM sessions c
+          WHERE c.compression_root_id = sessions.id AND c.id != sessions.id
+            AND c.last_active_at IS NOT NULL
+            AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+      );
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id = (SELECT compression_root_id FROM sessions WHERE id = new.id)
+      AND id != new.id;
+END;
+DROP TRIGGER IF EXISTS sessions_list_lineage_raw_update;
+CREATE TRIGGER IF NOT EXISTS sessions_list_lineage_raw_update
+AFTER UPDATE OF end_reason, parent_session_id, model_config ON sessions
+WHEN (new.end_reason IS NOT old.end_reason
+      OR new.parent_session_id IS NOT old.parent_session_id
+      OR new.model_config IS NOT old.model_config)
+  AND new.is_listable IS old.is_listable
+  AND new.compression_root_id IS old.compression_root_id
+BEGIN
+    UPDATE sessions
+    SET is_listable = {_TRIGGER_IS_LISTABLE_SQL},
+        compression_root_id = {_TRIGGER_COMP_ROOT_SQL}
+    WHERE id = new.id OR parent_session_id = new.id;
+    UPDATE sessions
+    SET last_active_at = (
+        SELECT MAX(c.last_active_at) FROM sessions c
+        WHERE c.compression_root_id = sessions.id AND c.last_active_at IS NOT NULL
+    )
+    WHERE id IN (
+        new.id,
+        COALESCE(new.compression_root_id, new.id)
+    )
+      AND EXISTS (
+          SELECT 1 FROM sessions c
+          WHERE c.compression_root_id = sessions.id AND c.id != sessions.id
+            AND c.last_active_at IS NOT NULL
+            AND (sessions.last_active_at IS NULL OR c.last_active_at > sessions.last_active_at)
+      );
+END;
 CREATE INDEX IF NOT EXISTS idx_messages_active_null
     ON messages(active) WHERE active IS NULL;
 -- Logical-identity recovery (agent.transcript_repair._active_logical_message_row) runs inside the write lock.
@@ -738,6 +950,17 @@ CREATE INDEX IF NOT EXISTS idx_sessions_tool_names
 -- a small candidate set before compression-chain and preview hydration.
 CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
     ON sessions(COALESCE(last_activity_at, started_at) DESC, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_list_order
+    ON sessions(archived, hidden, is_listable, last_active_at DESC, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_pinned_list
+    ON sessions(pinned, hidden, is_listable, started_at DESC)
+    WHERE pinned = 1;
+CREATE INDEX IF NOT EXISTS idx_sessions_active_open
+    ON sessions(archived, hidden, last_active_at)
+    WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_compression_root
+    ON sessions(compression_root_id)
+    WHERE compression_root_id IS NOT NULL;
 """
 
 

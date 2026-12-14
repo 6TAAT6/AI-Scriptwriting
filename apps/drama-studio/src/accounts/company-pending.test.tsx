@@ -19,7 +19,10 @@ test('同步建号后刷新人员列表，管理员为待分配员工选公司�
     if (url === '/studio/admin/users') return json({ users })
     if (url === '/studio/admin/company-employees' && init?.method === 'POST') {
       posted = JSON.parse(String(init.body))
-      return json({ user: { ...removed, id: 'new', username: '18223922979', display_name: '混合部门新人', enabled: true, organization: 'chongqing', company_removed_at: undefined, company_sync_disabled: undefined } }, 201)
+      // 与真实服务端一致：建号成功后人员列表中就有这个账号（页面随后会静默重读名单）。
+      const created = { ...removed, id: 'new', username: '18223922979', display_name: '混合部门新人', enabled: true, organization: 'chongqing' as const, company_removed_at: undefined, company_sync_disabled: undefined }
+      users = [...users, created]
+      return json({ user: created }, 201)
     }
     if (url === '/studio/admin/company-employees') {
       users = [...users, { ...removed, id: 'auto', username: 'auto', display_name: '自动建号', enabled: true, company_removed_at: undefined, company_sync_disabled: undefined }]
@@ -52,5 +55,6 @@ test('公司目录读取失败只在区块内提示，人员列表照常显示',
   })
   render(<UsersPanel actor={root} />)
   expect((await screen.findByRole('alert')).textContent).toBe('暂时无法读取公司员工目录，请检查公司后台应用授权。')
-  expect(await screen.findByText('root')).toBeTruthy()
+  // root 的角色名也显示为“root”，这里只认用户名列。
+  expect(await screen.findByText('root', { selector: 'strong' })).toBeTruthy()
 })

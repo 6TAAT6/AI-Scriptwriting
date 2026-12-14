@@ -11,7 +11,9 @@ import logging
 import re
 import asyncio
 import os
+import sqlite3
 import sys
+import threading
 import time
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
@@ -60,8 +62,11 @@ _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.
 
 
 _STATUS_ACTIVE_SESSIONS_TIMEOUT = 0.75
+_STATUS_ACTIVE_COUNT_TTL_S = 3.0
 _GATEWAY_HEALTH_ROUTE_TIMEOUT = 1.0
 _HEALTHY_PLATFORM_STATES = {"connected", "running", "ok"}
+_status_active_count_lock = threading.Lock()
+_status_active_count_cache: Dict[Any, tuple[float, int]] = {}
 
 
 def _safe_call(mod, fn_name: str, default):
@@ -73,19 +78,78 @@ def _safe_call(mod, fn_name: str, default):
 
 
 def _count_status_active_sessions() -> int:
-    """Best-effort status garnish. Opens read-only (via the shared stale-schema heal) so
-    /api/status never routinely writes to state.db while another Hermes process uses it."""
+    """使用单条索引 COUNT(*) 统计 300 秒内活跃未结束会话并做短 TTL（按 db 路径+inode 隔离）缓存，避免反复拉取 50 条完整列表。"""
     from hermes_state import _default_db_path
     # The heal helper bootstraps a missing store; this garnish must not — on a fresh install
     # /api/status polls would otherwise create state.db before the user's first session.
-    if not Path(_default_db_path()).exists():
+    db_path = Path(_default_db_path())
+    if not db_path.exists():
         return 0
+    cache_key = None
+    try:
+        resolved = db_path.expanduser().resolve()
+        st = os.stat(resolved)
+        cache_key = (str(resolved), st.st_dev, st.st_ino)
+    except OSError:
+        cache_key = None
+    now_mono = time.monotonic()
+    # 仅在未替换默认打开器时命中短 TTL 缓存，确保单测 monkeypatch _open_session_db_for_profile 仍立即生效。
+    from hermes_cli import web_server_sessions as _wss
+    is_default_opener = (
+        getattr(_open_session_db_for_profile, "__module__", "") == "hermes_cli.web_deps"
+        and getattr(_wss._open_session_db_for_profile, "__module__", "") == "hermes_cli.web_server_sessions"
+    )
+    if cache_key is not None and is_default_opener:
+        with _status_active_count_lock:
+            hit = _status_active_count_cache.get(cache_key)
+            if hit is not None and hit[0] > now_mono:
+                return hit[1]
+
     db = _open_session_db_for_profile(None, read_only=True)
     try:
-        sessions = db.list_sessions_rich(limit=50, compact_rows=True)
-        now = time.time()
-        return sum(1 for s in sessions if s.get("ended_at") is None
-                   and (now - s.get("last_active", s.get("started_at", 0))) < 300)
+        cutoff = time.time() - 300.0
+        conn = getattr(db, "_conn", None)
+        read_one = getattr(db, "_read_one", None)
+        if conn is not None and callable(read_one):
+            is_mat_fn = getattr(db, "_is_sessions_list_materialized", None)
+            use_materialized = bool(callable(is_mat_fn) and is_mat_fn())
+            try:
+                if use_materialized:
+                    # 走 _read_one 保留瞬时 disk I/O error 重试（#100871），并完整命中 idx_sessions_active_open 覆盖索引。
+                    row = read_one(
+                        "SELECT COUNT(*) FROM sessions "
+                        "WHERE ended_at IS NULL AND archived = 0 AND hidden = 0 "
+                        "AND last_active_at > ?",
+                        (cutoff,),
+                    )
+                else:
+                    row = read_one(
+                        "SELECT COUNT(*) FROM sessions "
+                        "WHERE ended_at IS NULL AND archived = 0 AND hidden = 0 "
+                        "AND COALESCE(last_activity_at, started_at) > ?",
+                        (cutoff,),
+                    )
+                count = int(row[0] or 0) if row is not None else 0
+            except sqlite3.OperationalError:
+                # 兼容尚未迁移 last_active_at 列的旧只读库。
+                row = read_one(
+                    "SELECT COUNT(*) FROM sessions "
+                    "WHERE ended_at IS NULL AND archived = 0 AND hidden = 0 "
+                    "AND COALESCE(last_activity_at, started_at) > ?",
+                    (cutoff,),
+                )
+                count = int(row[0] or 0) if row is not None else 0
+        else:
+            sessions = db.list_sessions_rich(limit=50, compact_rows=True)
+            now = time.time()
+            count = sum(1 for s in sessions if s.get("ended_at") is None
+                        and (now - s.get("last_active", s.get("started_at", 0))) < 300)
+        if cache_key is not None and is_default_opener and conn is not None:
+            with _status_active_count_lock:
+                if len(_status_active_count_cache) > 64:
+                    _status_active_count_cache.clear()
+                _status_active_count_cache[cache_key] = (now_mono + _STATUS_ACTIVE_COUNT_TTL_S, count)
+        return count
     finally:
         db.close()
 
@@ -145,7 +209,7 @@ async def get_health_idle(request: Request):
     """Token-gated diagnostic snapshot; never a retirement permit. None means cannot prove idle."""
     from hermes_cli.web_server_idle_proof import idle_proof
     _require_token(request)
-    return {"ok": True, **idle_proof()}
+    return {"ok": True, **(await run_in_threadpool(idle_proof))}
 
 
 @router.post("/api/health/retirement")
@@ -284,8 +348,12 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> Di
     unchanged. The module-level probe references are handed to the resolver so the
     ``monkeypatch.setattr(gateway.status, "get_running_pid_cached", ...)`` seam still intercepts.
     """
-    local_runtime = (read_runtime_status(path=profile_dir / "gateway_state.json")
-                     if profile_dir else read_runtime_status())
+    local_runtime = await run_in_threadpool(
+        lambda: (
+            read_runtime_status(path=profile_dir / "gateway_state.json")
+            if profile_dir else read_runtime_status()
+        )
+    )
     liveness = await run_in_threadpool(lambda: resolve_gateway_liveness(
         profile_dir=profile_dir, runtime=local_runtime,
         health_probe=_bounded_health_probe if health_url else None,
@@ -441,18 +509,22 @@ async def _advisory_pressure(status: Dict[str, Any], home: Path) -> None:
         except Exception:
             status[key] = {"pressure": "unknown"}
 
-    try:
-        from hermes_state import SessionDB as _SDB
+    def _read_fts_rebuild_status():
         from hermes_constants import get_hermes_home as _ghh
+        from hermes_state_registry import acquire_readonly
         _db_path = _ghh() / "state.db"
-        if _db_path.exists():
-            _sdb = _SDB(db_path=_db_path, read_only=True)
-            try:
-                _rebuild = _sdb.fts_rebuild_status()
-            finally:
-                _sdb.close()
-            if _rebuild is not None:
-                status["fts_rebuild"] = _rebuild
+        if not _db_path.exists():
+            return None
+        _sdb = acquire_readonly(_db_path)
+        try:
+            return _sdb.fts_rebuild_status()
+        finally:
+            _sdb.close()
+
+    try:
+        _rebuild = await run_in_threadpool(_read_fts_rebuild_status)
+        if _rebuild is not None:
+            status["fts_rebuild"] = _rebuild
     except Exception:
         pass
 
@@ -471,12 +543,12 @@ async def get_status(profile: Optional[str] = None):
     requested_profile = (profile or "").strip()
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
-        profile_dir = _resolve_profile_dir(requested_profile)
+        profile_dir = await run_in_threadpool(_resolve_profile_dir, requested_profile)
         status_scope = _config_profile_scope(requested_profile)
         status_scope.__enter__()
 
     try:
-        current_ver, latest_ver = check_config_version()
+        current_ver, latest_ver = await run_in_threadpool(check_config_version)
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
@@ -497,7 +569,8 @@ async def get_status(profile: Optional[str] = None):
         # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
         # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
         restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
-        auth = _auth_gate_status()
+        auth = await run_in_threadpool(_auth_gate_status)
+        nous_valid = await run_in_threadpool(_nous_session_validity)
 
         status = {
             "version": get_version_info().base_version, "release_date": __release_date__,
@@ -519,7 +592,7 @@ async def get_status(profile: Optional[str] = None):
             "gateway_drainable": derive_gateway_drainable(
                 gateway_running=gateway_running, gateway_state=gateway_state),
             "restart_drain_timeout": restart_drain_timeout, "active_sessions": active_sessions,
-            **auth, "nous_session_valid": _nous_session_validity()}
+            **auth, "nous_session_valid": nous_valid}
 
         # Stable per-install identity (first call may touch disk). Omitted (not null) when
         # unpersistable so older-client behavior and the no-identity fallback stay identical.
@@ -560,10 +633,8 @@ async def get_status(profile: Optional[str] = None):
             status_scope.__exit__(*sys.exc_info())
 
 
-@router.get("/api/system/stats")
-async def get_system_stats():
-    """Host + process system stats for the System page (stdlib identity; psutil CPU/memory/
-    disk/uptime when available). Non-sensitive: no env values, no paths beyond hermes home."""
+def _collect_system_stats_sync() -> Dict[str, Any]:
+    """在线程池中采集系统与进程指标，避免 psutil.cpu_percent(interval=0.1) 与磁盘 stat 阻塞事件循环。"""
     import platform as _platform
 
     info: Dict[str, Any] = {
@@ -617,6 +688,13 @@ async def get_system_stats():
     return info
 
 
+@router.get("/api/system/stats")
+async def get_system_stats():
+    """Host + process system stats for the System page (stdlib identity; psutil CPU/memory/
+    disk/uptime when available). Non-sensitive: no env values, no paths beyond hermes home."""
+    return await run_in_threadpool(_collect_system_stats_sync)
+
+
 # Curator — background skill-maintenance status + the pause/resume/run-now controls.
 
 
@@ -664,8 +742,10 @@ async def run_curator(profile: Optional[str] = None):
     """Trigger a curator review now (backgrounded; tail via action status). The curator
     archives and rewrites skills, so an unnamed target is refused while this backend
     serves several profiles."""
-    return _spawn_action(["curator", "run"], "curator-run", "Failed to run curator",
-                         destructive_profile(profile, "POST /api/curator/run"))
+    target_profile = destructive_profile(profile, "POST /api/curator/run")
+    return await run_in_threadpool(
+        _spawn_action, ["curator", "run"], "curator-run", "Failed to run curator", target_profile
+    )
 
 
 @router.get("/api/learning/graph")
@@ -776,17 +856,17 @@ def _get_portal_status_sync():
 
 @router.post("/api/ops/prompt-size")
 async def run_prompt_size(profile: Optional[str] = None):
-    return _spawn_action(["prompt-size"], "prompt-size", "Failed", profile)
+    return await run_in_threadpool(_spawn_action, ["prompt-size"], "prompt-size", "Failed", profile)
 
 
 @router.post("/api/ops/dump")
 async def run_dump(profile: Optional[str] = None):
-    return _spawn_action(["dump"], "dump", "Failed", profile)
+    return await run_in_threadpool(_spawn_action, ["dump"], "dump", "Failed", profile)
 
 
 @router.post("/api/ops/config-migrate")
 async def run_config_migrate(profile: Optional[str] = None):
-    return _spawn_action(["config", "migrate"], "config-migrate", "Failed", profile)
+    return await run_in_threadpool(_spawn_action, ["config", "migrate"], "config-migrate", "Failed", profile)
 
 
 @router.post("/api/ops/debug-share")

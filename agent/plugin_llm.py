@@ -330,7 +330,10 @@ def _parse_structured_text(*, text: str, json_mode: bool, json_schema: Optional[
         except ImportError:
             logger.debug("jsonschema unavailable; skipping schema validation")
         except jsonschema.ValidationError as exc:  # type: ignore[attr-defined]
-            raise ValueError(f"Plugin LLM structured output did not match schema: {exc.message}") from exc
+            path = ".".join(str(part) for part in exc.absolute_path) or "$"
+            raise ValueError(
+                f"Plugin LLM structured output did not match schema (validator={exc.validator!r} at {path})"
+            ) from None
     return parsed, "json"
 
 

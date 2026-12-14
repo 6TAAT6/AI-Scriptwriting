@@ -440,11 +440,22 @@ def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]],
 def _profile_declared_efforts(provider: Any, model: Optional[str], base_url: Any = None) -> Optional[tuple]:
     """Provider-profile-declared reasoning-effort vocabulary, or None (fail-open).
 
-    Resolves by endpoint host first, then by provider name: a ``custom:<name>`` entry pointed
-    at a host with a registered profile must follow that host's vocabulary, not the generic
-    custom declaration. Lazy import: provider plugins import this transport during registry
-    discovery.
+    Resolves explicit ``providers.<id>.models.<model>.supported_efforts`` first, then by endpoint host,
+    then by provider name: a ``custom:<name>`` entry pointed at a host with a registered profile follows
+    that host's vocabulary unless the operator declared per-model ``supported_efforts`` in config.yaml.
+    Lazy import: provider plugins import this transport during registry discovery.
     """
+    try:
+        if model and (base_url or provider):
+            from hermes_cli.config import get_custom_provider_supported_efforts
+
+            configured_efforts = get_custom_provider_supported_efforts(
+                str(model), base_url=str(base_url or ""), provider=str(provider or ""),
+            )
+            if configured_efforts is not None:
+                return tuple(configured_efforts)
+    except Exception as exc:
+        logger.debug("custom-provider declared efforts lookup failed: %s", exc)
     try:
         from providers import get_provider_profile
 

@@ -8,6 +8,23 @@ import os
 import sys
 
 
+from urllib.parse import urlsplit
+
+
+def _classify_site_id(endpoint: str) -> str:
+    """将上游地址归一化为不泄露密钥与具体路径的可信站点标识，供跨站备用压缩严格区分不同站点。"""
+    host = (urlsplit(str(endpoint or "")).hostname or "").strip().lower()
+    if not host:
+        return ""
+    if host == "codex2api.xlbby.com" or host.startswith("codex2api."):
+        return "codex2api"
+    if host.endswith(".maas.aliyuncs.com") or host.endswith(".aliyuncs.com"):
+        return "bailian"
+    if host.endswith(".volces.com"):
+        return "volcengine"
+    return "site-" + hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+
+
 def _connection(provider, credentials, model=None, images=None):
     from hermes_cli.providers import TRANSPORT_TO_API_MODE
 
@@ -66,7 +83,13 @@ def _profile_connections(credentials):
         raise ValueError("模型连接协议不支持")
     if not all(isinstance(resolved.get(field), str) and resolved[field] for field in ("api_key", "base_url")):
         raise ValueError("模型连接未配置完整")
-    main.update(apiKey=resolved["api_key"], baseUrl=resolved["base_url"], apiMode=mode)
+    main.update(
+        apiKey=resolved["api_key"],
+        baseUrl=resolved["base_url"],
+        apiMode=mode,
+        **({"operatorId": current} if current else {}),
+        **({"siteId": _classify_site_id(resolved["base_url"])} if _classify_site_id(resolved["base_url"]) else {}),
+    )
     providers = []
     for identifier, entry in entries.items():
         if identifier == current or not isinstance(entry, dict) or entry.get("enabled") is False:
@@ -75,8 +98,14 @@ def _profile_connections(credentials):
             connection = _connection(entry, credentials, images=images.get(identifier))
         except ValueError:
             continue
-        providers.append({"id": "provider-" + hashlib.sha256(str(identifier).encode()).hexdigest()[:24],
-                          "name": f"创作模型服务 {len(providers) + 2}", **connection})
+        site_id = _classify_site_id(connection["baseUrl"])
+        providers.append({
+            "id": "provider-" + hashlib.sha256(str(identifier).encode()).hexdigest()[:24],
+            "name": f"创作模型服务 {len(providers) + 2}",
+            "operatorId": str(identifier),
+            **({"siteId": site_id} if site_id else {}),
+            **connection,
+        })
     timeouts = (config.get("studio_inference") or {}).get("timeouts_ms")
     return {**main, "providers": providers, **({"timeouts": timeouts} if timeouts is not None else {})}
 

@@ -18,12 +18,40 @@ export function validateEmployeePrompt(text) {
   }
 }
 
-/** 浏览器只持有账号绑定的资料句柄，磁盘路径始终留在边缘服务。 */
+const DEFAULT_MAX_HANDLES = 10_000
+
+/** 浏览器只持有账号绑定的资料句柄，磁盘路径始终留在边缘服务；采用有界 LRU 防止长期运行内存泄漏。 */
 export class FileHandles {
-  constructor(backend) { this.backend = backend; this.handles = new Map(); this.paths = new Map() }
+  constructor(backend, { maxEntries = DEFAULT_MAX_HANDLES } = {}) {
+    this.backend = backend
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries >= 1 ? maxEntries : DEFAULT_MAX_HANDLES
+    this.handles = new Map()
+    this.paths = new Map()
+  }
+  touchHandle(handle, entry) {
+    this.handles.delete(handle)
+    this.handles.set(handle, entry)
+    if (entry.key && this.paths.get(entry.key) === handle) {
+      this.paths.delete(entry.key)
+      this.paths.set(entry.key, handle)
+    }
+  }
+  evictIfNeeded() {
+    while (this.handles.size >= this.maxEntries) {
+      const oldestHandle = this.handles.keys().next().value
+      const oldestEntry = this.handles.get(oldestHandle)
+      this.handles.delete(oldestHandle)
+      if (oldestEntry?.key && this.paths.get(oldestEntry.key) === oldestHandle) {
+        this.paths.delete(oldestEntry.key)
+      }
+    }
+  }
   revokeViewer(viewerId, sourceUserId) {
     for (const [handle, entry] of this.handles) {
-      if (entry.owner === viewerId && (!sourceUserId || entry.sourceUser?.id === sourceUserId)) this.handles.delete(handle)
+      if (entry.owner === viewerId && (!sourceUserId || entry.sourceUser?.id === sourceUserId)) {
+        this.handles.delete(handle)
+        if (entry.key && this.paths.get(entry.key) === handle) this.paths.delete(entry.key)
+      }
     }
     for (const [key, handle] of this.paths) {
       if (!this.handles.has(handle)) this.paths.delete(key)
@@ -35,16 +63,36 @@ export class FileHandles {
   async registerAs(viewer, sourceUser, rawPath, kind = 'source') {
     if (typeof rawPath !== 'string' || !supported(rawPath)) return null
     const candidate = await this.backend.file(sourceUser, rawPath)
-    const home = await realpath(this.backend.homeFor(sourceUser))
+    const home = typeof this.backend.realHomeFor === 'function'
+      ? await this.backend.realHomeFor(sourceUser)
+      : await realpath(this.backend.homeFor(sourceUser))
     const relative = path.relative(home, candidate).split(path.sep).join('/')
     const image = kind === 'image' && /^cache\/generated\/images\/[^/]+\.(png|jpe?g|webp)$/i.test(relative)
     const allowed = image || (kind === 'source' ? /^(?:attachments\/|workspace\/\.hermes\/attachments\/)/.test(relative) : /^workspace\//.test(relative))
     if (!allowed || !image && /(?:^|\/)(?:\.env(?:\.|$)|config\.ya?ml|state\.db|cache|spillover)(?:\/|$)/i.test(relative)) return null
     const key = viewer.id + ':' + sourceUser.id + ':' + candidate
-    if (this.paths.has(key)) return this.paths.get(key)
+    const existingHandle = this.paths.get(key)
+    if (existingHandle) {
+      const existingEntry = this.handles.get(existingHandle)
+      if (existingEntry) {
+        this.touchHandle(existingHandle, existingEntry)
+        return existingHandle
+      }
+      this.paths.delete(key)
+    }
+    this.evictIfNeeded()
     const filename = path.basename(candidate).replace(/[\x00-\x1f\x7f`"'<>]/g, '_')
     const handle = `/assets-data/${randomBytes(24).toString('base64url')}/${filename}`
-    this.paths.set(key, handle); this.handles.set(handle, { owner: viewer.id, profile: viewer.profile, path: candidate, source: rawPath, sourceUser: { id: sourceUser.id, role: sourceUser.role, profile: sourceUser.profile } })
+    const entry = {
+      key,
+      owner: viewer.id,
+      profile: viewer.profile,
+      path: candidate,
+      source: rawPath,
+      sourceUser: { id: sourceUser.id, role: sourceUser.role, profile: sourceUser.profile }
+    }
+    this.paths.set(key, handle)
+    this.handles.set(handle, entry)
     return handle
   }
   async resolve(user, handle) {
@@ -55,6 +103,7 @@ export class FileHandles {
   async resolveEntry(user, handle) {
     const entry = typeof handle === 'string' && this.handles.get(handle)
     if (!entry || entry.owner !== user.id || entry.profile !== user.profile) fail(403, '无法访问这个文件。')
+    this.touchHandle(handle, entry)
     const sourceUser = entry.sourceUser?.id === user.id ? user : entry.sourceUser
     const current = await this.backend.file(sourceUser, entry.source)
     if (current !== entry.path) fail(403, '资料位置已经变化，请重新上传。')

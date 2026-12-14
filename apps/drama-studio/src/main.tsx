@@ -1,9 +1,11 @@
 import { Component, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
-import { disconnectWorkspace } from './store/workspace'
+import { disconnectWorkspace, workspace } from './store/workspace'
 import { startWorkspaceSync, stopWorkspaceSync } from './store/workspace-sync'
 import { AuthGate } from './accounts/AuthGate'
+import { clearPreloadedBootstrap } from './accounts/api'
+import { purgeAccountCaches } from './lib/cache-lifecycle'
 import { gateway } from './lib/gateway'
 import { applySkin, introduceYaoye } from './lib/skins'
 import markGradient from './assets/jubao-mark-dark.png?inline'
@@ -27,7 +29,8 @@ document.documentElement.dataset.theme = localStorage.getItem('drama-studio:them
 applySkin('yaoye')
 // 曜夜暗色标识（渐变线框）以内联数据提供给样式使用：测试版静态边界不放行单独的图片文件。
 document.documentElement.style.setProperty('--yy-mark-dark', `url("${markGradient}")`)
-function disconnected() { stopWorkspaceSync(); disconnectWorkspace() }
-function authenticated() { disconnected(); startWorkspaceSync() }
+function disconnected() { clearPreloadedBootstrap(); void purgeAccountCaches(); stopWorkspaceSync(); disconnectWorkspace() }
+function authenticated() { stopWorkspaceSync(); disconnectWorkspace(); startWorkspaceSync() }
+window.addEventListener('pagehide', () => workspace.abortInflightRequests())
 root.render(<WorkspaceBoundary><MaintenanceGate><AuthGate onAuthenticated={authenticated} onLogout={disconnected}><App /></AuthGate></MaintenanceGate></WorkspaceBoundary>)
-if (import.meta.hot) import.meta.hot.dispose(() => { stopWorkspaceSync(); root.unmount(); gateway.stop() })
+if (import.meta.hot) import.meta.hot.dispose(() => { clearPreloadedBootstrap(); stopWorkspaceSync(); root.unmount(); gateway.stop() })

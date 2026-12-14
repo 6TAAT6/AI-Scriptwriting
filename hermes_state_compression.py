@@ -218,6 +218,8 @@ class SessionCompressionMixin:
         _insert_session_row's compression-fork backfill: the child stays on the parent's profile and keeps
         gateway routing/origin columns; no owner on either side -> this store's profile."""
         system_prompt_hash = self._store_system_prompt(conn, system_prompt)
+        now_ts = time.time()
+        root_id = parent["compression_root_id"] if "compression_root_id" in parent.keys() and parent["compression_root_id"] else parent_session_id
         # The child continues the parent's tools[] pin (the compaction refresh re-pinned it just
         # before publish), or its first hop to another surface re-derives the array.
         conn.execute(
@@ -227,18 +229,20 @@ class SessionCompressionMixin:
                    parent_session_id, cwd, git_branch, git_repo_root,
                    profile_name, user_id, session_key, chat_id, chat_type,
                    thread_id, display_name, origin_json, started_at,
-                   archived, auto_archived
-                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   archived, auto_archived,
+                   last_active_at, preview_text, is_listable, compression_root_id
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)""",
             (
                 child_session_id, source, model, json.dumps(model_config) if model_config else None,
                 system_prompt_hash, parent["tool_names"], parent_session_id, cwd or parent["cwd"], parent["git_branch"],
                 parent["git_repo_root"],
                 profile_name or parent["profile_name"] or self._own_profile_name(),
                 parent["user_id"], parent["session_key"], parent["chat_id"], parent["chat_type"],
-                parent["thread_id"], parent["display_name"], parent["origin_json"], time.time(),
+                parent["thread_id"], parent["display_name"], parent["origin_json"], now_ts,
                 # Inherit the lineage's archive state so a manually archived chat stays uniformly
                 # archived (a mixed lineage let the sweep re-stamp its fresh tip as auto-archived).
-                parent["archived"] or 0, parent["auto_archived"] or 0),
+                parent["archived"] or 0, parent["auto_archived"] or 0,
+                now_ts, root_id),
         )
 
     def publish_compression_child(
@@ -279,7 +283,7 @@ class SessionCompressionMixin:
                 """SELECT ended_at, end_reason, cwd, git_branch, git_repo_root,
                           user_id, session_key, chat_id, chat_type,
                           thread_id, display_name, origin_json, profile_name, tool_names,
-                          archived, auto_archived
+                          archived, auto_archived, compression_root_id
                    FROM sessions WHERE id = ?""",
                 (parent_session_id,),
             ).fetchone()
@@ -327,6 +331,9 @@ class SessionCompressionMixin:
                 "WHERE id = ? AND ended_at IS NULL", (time.time(), parent_session_id))
             if updated.rowcount != 1:
                 raise RuntimeError(f"Compression parent changed during publication: {parent_session_id}")
+            self._sync_session_materialized_on_message_write(
+                conn, child_session_id, recompute_all=True,
+            )
             if parent["archived"]:
                 # A live continuation under an idle-sweep archive re-activates the chat; after the
                 # closure above the child is linked into the lineage walk (#117713).
@@ -750,21 +757,23 @@ class SessionCompressionMixin:
 
     def _is_compression_child_row(self, child: Dict[str, Any]) -> bool:
         parent_id = child.get("parent_session_id")
-        # A reset fork of a compression-ended parent is its own conversation, not the continuation (#114271).
+        # 压缩后显式重置的新分支属于独立对话，不能归入延续链（#114271）。
         if not parent_id or self._is_explicit_fork_child_row(child, include_reset=True):
             return False
-        parent = self.get_session(parent_id)
+        getter = self.get_session_light if hasattr(self, "get_session_light") and "get_session" not in self.__dict__ else self.get_session
+        parent = getter(parent_id)
         return bool(parent and parent.get("end_reason") == "compression")
 
     def get_compression_lineage(self, session_id: str) -> List[str]:
-        """Return compression ancestors through tip in chronological order."""
-        session = self.get_session(session_id)
+        """按时间正序返回从根会话到末端会话的完整压缩链。"""
+        getter = self.get_session_light if hasattr(self, "get_session_light") and "get_session" not in self.__dict__ else self.get_session
+        session = getter(session_id)
         if not session or self._is_explicit_fork_child_row(session):
             return [session_id] if session else []
         root = session
         ancestors = {root["id"]}
         while self._is_compression_child_row(root):
-            parent = self.get_session(root["parent_session_id"])
+            parent = getter(root["parent_session_id"])
             if not parent or parent["id"] in ancestors:
                 break
             root = parent

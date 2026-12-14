@@ -103,3 +103,38 @@ test('任一维护阶段先保存草稿再主动退出，断开WS也退到登录
   expect(rpc).not.toHaveBeenCalled()
   expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === 'GET')).toBe(true)
 })
+
+test('标签页处于后台隐藏态时暂停 /studio/maintenance 轮询，切回可见态立即恢复校准', async () => {
+  vi.useFakeTimers()
+  const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  let visibility: DocumentVisibilityState = 'visible'
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+  const calls: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    calls.push(String(url))
+    return new Response(JSON.stringify({ id: '', phase: 'inactive', version: '', message: '', deadline: null }), {
+      headers: { 'Content-Type': 'application/json' }
+    })
+  })
+  try {
+    render(<MaintenanceGate><Screen /></MaintenanceGate>)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(calls).toEqual(['/studio/maintenance'])
+
+    // 切入后台隐藏态：连续推进 30 秒不得发出任何维护轮询请求。
+    visibility = 'hidden'
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(calls).toHaveLength(1)
+
+    // 切回前台可见态：visibilitychange 立即校准一次。
+    visibility = 'visible'
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(calls).toHaveLength(2)
+  } finally {
+    if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility)
+    else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
+  }
+})

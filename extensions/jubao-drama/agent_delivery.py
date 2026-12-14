@@ -4,8 +4,9 @@ from contextlib import closing
 import hashlib
 import json
 import re
+import threading
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, hermes_home_key
 from plugins.plugin_storage import plugin_db
 
 from .agent_documents import _documents, _receipt_is_valid, _tables, _reading_scope, document_action
@@ -52,6 +53,144 @@ def _source_tables(conn):
     conn.commit()
 
 
+_RECONCILE_WATERMARKS: dict[tuple[str, str, str], tuple] = {}
+_RECONCILE_LOCK = threading.Lock()
+
+
+def _verified_lineage_ids(session_id: str) -> list[str]:
+    """仅读取会话元数据获取已验证压缩谱系，避免只读快照扫描整条会话消息正文。"""
+    state = get_hermes_home() / "state.db"
+    if not state.is_file():
+        return [session_id]
+    from hermes_state import SessionDB
+    with closing(SessionDB(state, read_only=True)) as database:
+        chain = database._resume_lineage_ids(session_id) or [session_id]
+    return list(dict.fromkeys([*chain, session_id]))
+
+
+def _lineage_state_signature(lineage_ids: list[str]) -> tuple | None:
+    """计算谱系内交付相关消息字段的内容摘要（含消息身份、展示元数据与顺序，跳过无关大体积工具输出）。"""
+    state = get_hermes_home() / "state.db"
+    if not state.is_file() or not lineage_ids:
+        return None
+    try:
+        st = state.stat()
+        from hermes_state import SessionDB
+        placeholders = ",".join("?" for _ in lineage_ids)
+        digest = hashlib.blake2b(digest_size=16)
+        with closing(SessionDB(state, read_only=True)) as database:
+            rows = database._read_all(
+                f"SELECT id, session_id, role, active, compacted, finish_reason, display_kind, "
+                f"display_metadata, display_order, message_uid, observed, effect_disposition, "
+                f"_compressed_summary, tool_call_id, tool_name, tool_calls, timestamp, "
+                f"CASE WHEN role = 'tool' AND COALESCE(tool_name, '') NOT IN ('drama_agent_document', 'clarify') "
+                f"THEN '' ELSE COALESCE(content, '') END "
+                f"FROM messages WHERE session_id IN ({placeholders}) AND (active = 1 OR compacted = 1) ORDER BY id ASC",
+                tuple(lineage_ids),
+            )
+        for row in rows:
+            digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+        return (st.st_dev, st.st_ino, len(rows), digest.hexdigest())
+    except Exception:
+        return None
+
+
+def _plugin_reconcile_state(
+    allowed_lineage: list[str], root_id: str, owner: str
+) -> tuple[str, str, dict[tuple[str, str], tuple[str, str]], bool]:
+    """读取插件侧授权签名、文档状态签名、来源映射表及是否存在待重试导出项。"""
+    if not allowed_lineage:
+        return ("", "", {}, False)
+    placeholders = ",".join("?" for _ in allowed_lineage)
+    auth_digest = hashlib.blake2b(digest_size=16)
+    docs_digest = hashlib.blake2b(digest_size=16)
+    sources_map: dict[tuple[str, str], tuple[str, str]] = {}
+    with closing(plugin_db("jubao-drama")) as conn:
+        _source_tables(conn)
+        for row in conn.execute(
+            f"SELECT session_id, source_id, response_sha256, document_ids FROM agent_document_sources "
+            f"WHERE session_id IN ({placeholders}) AND agent_id=? ORDER BY session_id, source_id",
+            (*allowed_lineage, owner),
+        ):
+            tup = tuple(row)
+            docs_digest.update(repr(tup).encode("utf-8", "surrogatepass"))
+            sources_map[(str(row[0]), str(row[1]))] = (str(row[2]), str(row[3]))
+            if str(row[1]).startswith("managed-turn:"):
+                auth_digest.update(repr(tup).encode("utf-8", "surrogatepass"))
+        for row in conn.execute(
+            f"SELECT d.id, d.session_id, d.name, LENGTH(COALESCE(d.content, '')), "
+            f"COALESCE(e.kind, 'document'), COALESCE(e.receipt, ''), COALESCE(e.export_error, '') "
+            f"FROM agent_documents d LEFT JOIN agent_document_delivery e ON e.document_id=d.id "
+            f"WHERE d.session_id IN ({placeholders}) AND d.agent_id=? ORDER BY d.rowid",
+            (*allowed_lineage, owner),
+        ):
+            docs_digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+        for table_name, cols in (
+            ("drama_agent_sessions", "session_id, agent_id, updated_at"),
+            ("drama_skill_sessions", "session_id, skills, activated_at"),
+        ):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)).fetchone():
+                for row in conn.execute(
+                    f"SELECT {cols} FROM {table_name} WHERE session_id IN ({placeholders}) ORDER BY session_id",
+                    tuple(allowed_lineage),
+                ):
+                    auth_digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+        cycle_roots = sorted({*(allowed_lineage or ()), *([root_id] if root_id else [])})
+        if cycle_roots and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirement_revision_cycles'").fetchone():
+            for cid in cycle_roots:
+                for row in conn.execute(
+                    "SELECT source_key, payload FROM requirement_revision_cycles WHERE source_key >= ? AND source_key < ? ORDER BY source_key",
+                    (cid + "|", cid + "}"),
+                ):
+                    auth_digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+        pending_count = conn.execute(
+            f"SELECT COUNT(*) FROM agent_documents d JOIN agent_document_delivery e ON e.document_id=d.id "
+            f"WHERE d.session_id IN ({placeholders}) AND d.agent_id=? AND e.receipt IS NULL AND e.kind!='internal'",
+            (*allowed_lineage, owner),
+        ).fetchone()[0]
+    return (auth_digest.hexdigest(), docs_digest.hexdigest(), sources_map, int(pending_count or 0) > 0)
+
+
+def _find_lineage_user_row(session_id: str, uid: str | None, row_id: int | None):
+    """按主键或 message_uid 定向查询谱系内对应的真实人类用户行，避免全量拉取会话历史。"""
+    state = get_hermes_home() / "state.db"
+    if not state.is_file():
+        return None, None
+    from hermes_state import SessionDB
+    with closing(SessionDB(state, read_only=True)) as database:
+        chain = database._resume_lineage_ids(session_id) or [session_id]
+        allowed_chain = list(dict.fromkeys([*chain, session_id]))
+        placeholders = ",".join("?" for _ in allowed_chain)
+        select_cols = (
+            "SELECT id, session_id, role, content, display_kind, _compressed_summary, message_uid, timestamp "
+            "FROM messages "
+        )
+        raw = None
+        if isinstance(uid, str) and uid.strip():
+            raw = database._read_one(
+                f"{select_cols}WHERE session_id IN ({placeholders}) AND message_uid = ? "
+                "AND (active = 1 OR compacted = 1) ORDER BY id DESC LIMIT 1",
+                (*allowed_chain, uid.strip()),
+            )
+        elif type(row_id) is int and row_id > 0:
+            raw = database._read_one(
+                f"{select_cols}WHERE id = ? AND session_id IN ({placeholders}) "
+                "AND (active = 1 OR compacted = 1) LIMIT 1",
+                (row_id, *allowed_chain),
+            )
+        if raw is None:
+            return None, None
+        row = dict(raw)
+        if row.get("_compressed_summary"):
+            row["_compressed_summary"] = True
+        else:
+            row.pop("_compressed_summary", None)
+        origin = row.get("session_id") or session_id
+        getter = database.get_session_light if hasattr(database, "get_session_light") else database.get_session
+        session_source = (getter(origin) or {}).get("source")
+        return row, session_source
+
+
 def _history(session_id):
     state = get_hermes_home() / "state.db"
     if not state.is_file():
@@ -86,11 +225,20 @@ def _activation_time(session_id, agent_id):
 def _verify_exports(documents, exports, budget=32):
     from pathlib import Path
 
+    if not exports:
+        return []
     document_by_id = {item["id"]: item for item in documents}
     valid, checks, invalid = [], [], []
+    identifiers = sorted({receipt["artifact_id"] for receipt in exports})
+    cached = {}
     with closing(plugin_db("jubao-drama")) as conn:
         _source_tables(conn)
-        cached = {row[0]: row[1:] for row in conn.execute("SELECT document_id,receipt_sha256,file_signature FROM agent_document_checks")}
+        # 只读当前快照里这些稿件的校验缓存，不随账号累计的全部回执线性变慢。
+        for start in range(0, len(identifiers), 500):
+            chunk = identifiers[start:start + 500]
+            cached.update((row[0], row[1:]) for row in conn.execute(
+                "SELECT document_id,receipt_sha256,file_signature FROM agent_document_checks WHERE document_id IN ("
+                + ",".join("?" for _ in chunk) + ")", chunk))
     for receipt in reversed(exports):
         identifier = receipt["artifact_id"]
         document = document_by_id[identifier]
@@ -124,12 +272,16 @@ def _verify_exports(documents, exports, budget=32):
     return list(reversed(valid))
 
 
-def _snapshot(session_id, agent_id, messages=None):
+def _snapshot(session_id, agent_id, messages=None, *, lineage_ids=None):
     if not agent_id:
         return {"ok": True, "documents": [], "project": None}
-    rows = _history(session_id) if messages is None else messages
-    # 祖先范围只采用原生展示读取已验证过的压缩链，不沿任意 parent 跨分支。
-    sessions = list(dict.fromkeys([str(row["session_id"]) for row in rows if row.get("session_id")] + [session_id]))
+    if lineage_ids is not None:
+        sessions = list(dict.fromkeys([*(str(sid) for sid in lineage_ids if sid), session_id]))
+    elif messages is not None:
+        # 祖先范围只采用原生展示读取已验证过的压缩链，不沿任意 parent 跨分支。
+        sessions = list(dict.fromkeys([str(row["session_id"]) for row in messages if row.get("session_id")] + [session_id]))
+    else:
+        sessions = _verified_lineage_ids(session_id)
     sessions = [item for item in sessions if _owner(item) == agent_id]
     readonly = is_readonly_child(session_id)
     granted = [] if readonly else delegated_document_ids(agent_id, _reading_scope(session_id, agent_id))
@@ -285,6 +437,49 @@ def _clean(text):
             continue
         lines.append(line.rstrip())
     return "\n".join(lines).strip()
+
+
+NOVEL_CHAPTER_REQUIRED = "请先从带章名的独立标题开始写出完整小说正文，例如‘第一章 雨夜来信’。"
+_NAMED_CHAPTER = re.compile(r"^第[ \t]*([零〇一二三四五六七八九十百千两\d]+)[ \t]*([章回])"
+                            r"[ \t　:：·—-]+([^\s:：·—-].*)$")
+_CHAPTER_HANDOFF = re.compile(r"^(?:本章|(?:测试)?样章|正文|修订稿).{0,60}[，。；]"
+                              r"(?:下面|下文|以下)(?:是|为|交付|提交).{0,18}(?:正文|全文)[。！：:]?$")
+_NOVEL_TAIL = re.compile(r"^(?:(?:正文|写作|格式|章节|本章)?自查(?:结果|说明)?|章后说明)$")
+
+
+def _novel_chapter_title(line):
+    if line.startswith("　"):
+        return ""
+    title = _NAMED_CHAPTER.fullmatch(_plain_line(line))
+    if not title or _CHAPTER_HANDOFF.search(title[3]):
+        return ""
+    return f"第{title[1]}{title[2]} {title[3]}"
+
+
+def novel_chapter_body(text):
+    """以带章名的标题定位小说正文，沿用宿主清理规则并规范存稿段落。"""
+    from .documents import _markdown_inline
+
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if _novel_chapter_title(line)), None)
+    if start is None:
+        return ""
+    parts = []
+    for line in _clean("\n".join(lines[start:])).splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith("　") and _NOVEL_TAIL.fullmatch(_plain_line(line).rstrip("：: ")):
+            break
+        title = _novel_chapter_title(line)
+        if title:
+            if parts and not parts[-1].startswith("　　"):
+                return ""
+            parts.append(title)
+        else:
+            paragraph = _markdown_inline(line.strip())
+            if paragraph:
+                parts.append("　　" + paragraph)
+    return "\n\n".join(parts) if parts and parts[-1].startswith("　　") else ""
 
 
 def _normalise_for_dedupe(content, kind):
@@ -626,23 +821,25 @@ def mark_managed_input(session_id, captured):
     if not isinstance(captured, dict) or is_readonly_child(session_id):
         return False
     live = captured.get("row") or {}
-    source_id = _managed_turn_source_id({"message_uid": live.get("message_uid"), "message_row_id": live.get("_row_id")})
+    uid = live.get("message_uid")
+    row_id = live.get("_row_id")
+    source_id = _managed_turn_source_id({"message_uid": uid, "message_row_id": row_id})
     owner = _owner(session_id)
     if not source_id or not owner:
         return False
-    for row in reversed(_history(session_id)):
-        if row.get("role") != "user" or row.get("display_kind") or row.get("_compressed_summary"):
-            continue
-        identity = {"message_uid": row.get("message_uid"), "message_row_id": row.get("id")}
-        if _managed_turn_source_id(identity) != source_id:
-            continue
-        origin = row.get("session_id", session_id)
-        digest = hashlib.sha256(row["content"].encode()).hexdigest()
-        if _owner(origin) != owner or digest not in captured.get("input_hashes", set()):
-            return False
-        _store_source(origin, owner, source_id, digest, [])
-        return True
-    return False
+    row, _session_source = _find_lineage_user_row(session_id, uid, row_id)
+    if (not row or row.get("role") != "user" or row.get("display_kind")
+            or row.get("_compressed_summary") or not isinstance(row.get("content"), str)):
+        return False
+    identity = {"message_uid": row.get("message_uid"), "message_row_id": row.get("id")}
+    if _managed_turn_source_id(identity) != source_id:
+        return False
+    origin = row.get("session_id", session_id)
+    digest = hashlib.sha256(row["content"].encode()).hexdigest()
+    if _owner(origin) != owner or digest not in captured.get("input_hashes", set()):
+        return False
+    _store_source(origin, owner, source_id, digest, [])
+    return True
 
 
 def mark_managed_turn(session_id, source):
@@ -652,26 +849,25 @@ def mark_managed_turn(session_id, source):
     if not owner or not source_id or not isinstance(source.get("text_sha256"), str):
         return False
     from .task_requirement_extract import source_for_turn
-    for row in reversed(_history(session_id)):
-        if row.get("role") != "user" or row.get("display_kind") or row.get("_compressed_summary"):
-            continue
-        identity = {"message_uid": row.get("message_uid"), "message_row_id": row.get("id")}
-        if _managed_turn_source_id(identity) != source_id:
-            continue
-        origin = row.get("session_id", session_id)
-        if _owner(origin) != owner:
-            return False
-        from hermes_state import SessionDB
-        with closing(SessionDB(get_hermes_home() / "state.db", read_only=True)) as database:
-            session_source = (database.get_session(origin) or {}).get("source")
-        stored = {**row, "_row_id": row.get("id"), "_session_source": session_source}
-        verified = source_for_turn(row.get("content"), [stored], source.get("turn_id") or "managed-native", allow_legacy=True)
-        if not verified or verified["text_sha256"] != source["text_sha256"]:
-            return False
-        # 标记和助手来源共用已有账本；没有原生 UID/row 的测试状态仅使用内存拒绝记录。
-        _store_source(origin, owner, source_id, hashlib.sha256(row["content"].encode()).hexdigest(), [])
-        return True
-    return False
+    row, session_source = _find_lineage_user_row(
+        session_id, source.get("message_uid"), source.get("message_row_id")
+    )
+    if (not row or row.get("role") != "user" or row.get("display_kind")
+            or row.get("_compressed_summary") or not isinstance(row.get("content"), str)):
+        return False
+    identity = {"message_uid": row.get("message_uid"), "message_row_id": row.get("id")}
+    if _managed_turn_source_id(identity) != source_id:
+        return False
+    origin = row.get("session_id", session_id)
+    if _owner(origin) != owner:
+        return False
+    stored = {**row, "_row_id": row.get("id"), "_session_source": session_source}
+    verified = source_for_turn(row.get("content"), [stored], source.get("turn_id") or "managed-native", allow_legacy=True)
+    if not verified or verified["text_sha256"] != source["text_sha256"]:
+        return False
+    # 标记和助手来源共用已有账本；没有原生 UID/row 的测试状态仅使用内存拒绝记录。
+    _store_source(origin, owner, source_id, hashlib.sha256(row["content"].encode()).hexdigest(), [])
+    return True
 
 
 def _managed_turn_markers(session_id, owner):
@@ -823,22 +1019,48 @@ def reconcile_session_documents(session_id):
     if AGENT_PROFILES.get(owner, {}).get("own_protocol"):
         # 自带协议的 Agent 交付只在对话正文（Vee R8/R13），不自动存成稿件卡。
         return {**_snapshot(session_id, owner), "captures": []}
+
+    home_key = hermes_home_key()
+    lineage_ids = _verified_lineage_ids(session_id)
+    root_id = lineage_ids[0] if lineage_ids else session_id
+    allowed_lineage = [sid for sid in lineage_ids if _owner(sid) == owner]
+    pre_msg_sig = _lineage_state_signature(lineage_ids)
+    cache_key = (home_key, session_id, owner)
+    pre_auth_sig, pre_docs_sig, pre_sources_map, pre_has_pending = ("", "", {}, False)
+    if pre_msg_sig is not None and allowed_lineage:
+        pre_auth_sig, pre_docs_sig, pre_sources_map, pre_has_pending = _plugin_reconcile_state(
+            allowed_lineage, root_id, owner
+        )
+        if not pre_has_pending:
+            expected_wm = (tuple(lineage_ids), tuple(allowed_lineage), pre_msg_sig, pre_auth_sig, pre_docs_sig)
+            with _RECONCILE_LOCK:
+                cached_wm = _RECONCILE_WATERMARKS.get(cache_key)
+            if cached_wm == expected_wm:
+                return {**_snapshot(session_id, owner, lineage_ids=lineage_ids), "captures": []}
+
     messages = _history(session_id)
     origins = {session_id, *(row["session_id"] for row in messages if row.get("session_id"))}
     allowed_sessions = {origin for origin in origins if _owner(origin) == owner}
     managed_markers = {origin: _managed_turn_markers(origin, owner) for origin in allowed_sessions}
     from .delivery_authorization import history_turns, recoverable_turns
-    authorized_turns = history_turns(session_id)
+    authorized_turns = history_turns(session_id, rows=messages)
     recoverable = recoverable_turns(session_id, authorized_turns)
     with closing(plugin_db("jubao-drama")) as conn:
         _source_tables(conn)
-        processed = {(row[0], row[1]): (row[2], json.loads(row[3])) for row in conn.execute(
-            "SELECT session_id,source_id,response_sha256,document_ids FROM agent_document_sources WHERE agent_id=?", (owner,)
-        ) if row[0] in allowed_sessions}
-        allowed_documents = {row[0] for row in conn.execute(
-            "SELECT d.id,d.session_id FROM agent_documents d LEFT JOIN agent_document_delivery e ON e.document_id=d.id "
-            "WHERE d.agent_id=? AND COALESCE(e.kind,'document')!='internal'", (owner,)
-        ) if row[1] in allowed_sessions}
+        if allowed_sessions:
+            allowed_list = tuple(allowed_sessions)
+            placeholders = ",".join("?" for _ in allowed_list)
+            processed = {(row[0], row[1]): (row[2], json.loads(row[3])) for row in conn.execute(
+                f"SELECT session_id,source_id,response_sha256,document_ids FROM agent_document_sources "
+                f"WHERE session_id IN ({placeholders}) AND agent_id=?", (*allowed_list, owner)
+            )}
+            allowed_documents = {row[0] for row in conn.execute(
+                f"SELECT d.id FROM agent_documents d LEFT JOIN agent_document_delivery e ON e.document_id=d.id "
+                f"WHERE d.session_id IN ({placeholders}) AND d.agent_id=? AND COALESCE(e.kind,'document')!='internal'",
+                (*allowed_list, owner),
+            )}
+        else:
+            processed, allowed_documents = {}, set()
     activated = {origin: _activation_time(origin, owner) for origin in allowed_sessions}
     user_message, selected, captured, candidates, turn_documents, managed_turn = "", None, [], [], [], False
     explicit_selection_seen = False
@@ -900,22 +1122,63 @@ def reconcile_session_documents(session_id):
             continue
         candidates.append((origin, text, source, user_message, list(dict.fromkeys(turn_documents)), previous[1] if previous else [], managed_turn))
     automatic_delivery = _auto_capture_allowed(authorized_turns[-1]["request"] if authorized_turns else user_message)
+    skipped_candidate = False
+    written_sources: dict[tuple[str, str], tuple[str, str]] = {}
     # 最新交付优先，历史大会话逐次补偿；单次最多检查一百条未处理助手消息。
     for origin, text, source, request, linked, previous_ids, managed in candidates[-100:]:
         # 当前只读轮次暂停历史补存，待用户恢复交付后再处理，不能标记旧正文已完成。
         if not automatic_delivery and _auto_capture_allowed(request):
+            skipped_candidate = True
             continue
         # 已保存的部分与最终回复新交付的其他类型合并，只有纯摘要不进入正文分类。
         recovery = managed and source in recoverable and not linked
         created = _capture_ids(origin, owner, text, source, recoverable[source] if recovery else request, allowed_sessions, linked,
                                allow_create=not managed or recovery, reprocess_empty=recovery)
         identifiers = list(dict.fromkeys([*previous_ids, *linked, *created]))
-        _store_source(origin, owner, source, hashlib.sha256(text.encode()).hexdigest(), identifiers)
+        resp_sha = hashlib.sha256(text.encode()).hexdigest()
+        _store_source(origin, owner, source, resp_sha, identifiers)
+        written_sources[(str(origin), str(source))] = (resp_sha, json.dumps(identifiers, ensure_ascii=False))
         captured.extend(identifiers)
     if automatic_delivery and not managed_turn:
         for origin in allowed_sessions:
             _retry_failed_exports(origin, owner)
     result = _snapshot(session_id, owner, messages)
+    # 仅在消息与外部授权在对账前后完全一致、所有来源变更均可归因于本轮、无挂起或待重试项时登记水位。
+    cacheable = False
+    if (
+        pre_msg_sig is not None
+        and automatic_delivery
+        and not skipped_candidate
+        and len(candidates) <= 100
+        and allowed_lineage
+    ):
+        post_lineage_ids = _verified_lineage_ids(session_id)
+        post_msg_sig = _lineage_state_signature(post_lineage_ids)
+        if post_lineage_ids == lineage_ids and post_msg_sig == pre_msg_sig:
+            post_auth_sig, post_docs_sig, post_sources_map, post_has_pending = _plugin_reconcile_state(
+                allowed_lineage, root_id, owner
+            )
+            expected_sources = {**pre_sources_map, **written_sources}
+            if (
+                not post_has_pending
+                and post_auth_sig == pre_auth_sig
+                and post_sources_map == expected_sources
+                and (bool(written_sources) or pre_has_pending or post_docs_sig == pre_docs_sig)
+            ):
+                cacheable = True
+                with _RECONCILE_LOCK:
+                    if len(_RECONCILE_WATERMARKS) > 512:
+                        _RECONCILE_WATERMARKS.clear()
+                    _RECONCILE_WATERMARKS[cache_key] = (
+                        tuple(lineage_ids),
+                        tuple(allowed_lineage),
+                        pre_msg_sig,
+                        post_auth_sig,
+                        post_docs_sig,
+                    )
+    if not cacheable:
+        with _RECONCILE_LOCK:
+            _RECONCILE_WATERMARKS.pop(cache_key, None)
     return {**result, "captures": [item for item in result["documents"] if item["id"] in captured]}
 
 

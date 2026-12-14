@@ -463,9 +463,8 @@ class ChatCompletionsTransport(ProviderTransport):
         strip_reasoning_details = not (native_type or _route_replays_reasoning_details(kwargs.get("base_url")))
         sanitized_pairs = [(m, _sanitize_message(m, strip_extra_content, strip_reasoning_details, native_type))
                            for m in messages]
-        if all(s is None for _, s in sanitized_pairs):
-            return messages
-        return [m if s is None else s for m, s in sanitized_pairs]
+        cleaned = messages if all(s is None for _, s in sanitized_pairs) else [m if s is None else s for m, s in sanitized_pairs]
+        return cleaned
 
     def convert_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Tools are already in OpenAI format — identity."""
@@ -481,6 +480,9 @@ class ChatCompletionsTransport(ProviderTransport):
         """
         _profile = params.get("provider_profile")
         sanitized = self.convert_messages(messages, model=model, base_url=params.get("base_url"), provider_profile=_profile)
+        # 整单请求出口轮次兜底：正常交替序列零拷贝原样返回；仅在出现连续 assistant、中段 system 夹断或裸开头 tool_calls 时在副本上修复。
+        from agent.agent_runtime_helpers import normalize_chat_turn_order
+        sanitized = normalize_chat_turn_order(sanitized)
         # Gemini relays answer 429 to a few stock English guidance paragraphs; send them in Chinese.
         sanitized = localize_relay_sensitive_guidance(sanitized, model)
         if _profile:
@@ -571,7 +573,8 @@ class ChatCompletionsTransport(ProviderTransport):
         extra_body_from_profile, top_level_from_profile = profile.build_api_kwargs_extras(
             reasoning_config=reasoning_config, supports_reasoning=params.get("supports_reasoning", False),
             qwen_session_metadata=params.get("qwen_session_metadata"), model=model,
-            base_url=params.get("base_url"), ollama_num_ctx=params.get("ollama_num_ctx"),
+            base_url=params.get("base_url"), provider=params.get("provider"),
+            ollama_num_ctx=params.get("ollama_num_ctx"),
             session_id=params.get("session_id"), cache_scope_id=params.get("cache_scope_id"),
         )
         api_kwargs.update(top_level_from_profile)

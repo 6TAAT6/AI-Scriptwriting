@@ -2,8 +2,18 @@
 
 import hashlib
 import re
+import threading
+
+from hermes_constants import hermes_home_key
 
 from .manuscript_text import visible_manuscript
+
+# 同一会话同轮连续单集细纲字数不达标计数，防止模型小幅微调反复卡边界空转。
+_OUTLINE_STREAK_LOCK = threading.Lock()
+_OUTLINE_LENGTH_STREAK: dict[tuple[str, str, str], int] = {}
+_OUTLINE_MIN_HAN = 450
+_OUTLINE_MAX_HAN = 600
+_OUTLINE_TARGET_HAN = 520
 
 
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]+")
@@ -55,6 +65,92 @@ def _counts(content):
         "han_characters": sum(len(match[0]) for match in _HAN.finditer(content)),
         "non_whitespace_characters": sum(not char.isspace() for char in content),
     }
+
+
+EPISODE_OUTLINE_LENGTH = "episode_outline_length"
+_EPISODE_OUTLINE_TITLE = re.compile(
+    r"^第[ \t]*(?:[0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})[ \t]*集[ \t]+\S[^\n]{0,79}\n"
+)
+_OTHER_OUTLINE_HEADING = re.compile(
+    r"^[\t >*+\-#]*(?:《[^》\n]+》[ \t]*)?第[ \t]*[0-9〇零一二三四五六七八九十百千两]+[ \t]*[集章回]"
+    r"(?=[ \t*#：:·—\-（(《【]|$)", re.MULTILINE,
+)
+
+
+_EPISODE_OUTLINE_SAVE_NOTE = re.compile(
+    r"^字数(?:核验|校验)(?:已)?通过(?:[（(][^）)\n]{1,32}[）)])?[，,。；; ]*"
+    r"(?:现在|接下来|随后|下面)(?:将|会)?(?:保存|另存)[^。！？\n]{0,24}[。:：!！]?$"
+)
+
+
+def episode_outline_from_reply(text):
+    """提取当前已展示的一份细纲，保留正文，用独立集标题排除前后说明。"""
+    from .agent_delivery import _clean, _plain_line, split_glued_heading
+
+    lines = split_glued_heading(re.sub(r"(?s)<think>.*?</think>", "", text)).splitlines()
+    headings = [(index, title) for index, line in enumerate(lines)
+                if _OTHER_OUTLINE_HEADING.match(title := _plain_line(line))]
+    if len(headings) != 1:
+        return ""
+    start, title = headings[0]
+    if not _EPISODE_OUTLINE_TITLE.fullmatch(title + "\n"):
+        return ""
+    body = _clean("\n".join(lines[start + 1:]))
+    head, boundary, tail = body.rpartition("\n\n")
+    if boundary and _EPISODE_OUTLINE_SAVE_NOTE.fullmatch(_plain_line(tail)):
+        body = head.rstrip()
+    return title + "\n\n" + body if body else ""
+
+
+def episode_outline_scope_error(message):
+    return {"ok": False, "saved": False, "blocked_reason": "episode_outline_scope", "retryable": True,
+            "error": message, "required_user_action": "只提交一集，首行写“第3集 章名”，下一行起写完整细纲正文。"}
+
+
+def check_episode_outline_length(content, *, session_id: str = "", turn_id: str = ""):
+    """单集标题按独立首行约定排除，正文复用稿件的 Unicode 汉字计数（450–600 汉字，目标 520 字）。"""
+    if not isinstance(content, str):
+        return episode_outline_scope_error("没有收到完整的 AI 单集细纲。")
+    source, _ = visible_manuscript(content.replace("\r\n", "\n").replace("\r", "\n"))
+    source = source.lstrip()
+    heading = _EPISODE_OUTLINE_TITLE.match(source)
+    if not heading or _OTHER_OUTLINE_HEADING.search(source, heading.end()):
+        return episode_outline_scope_error("需要一份使用独立集标题的单集细纲，不能同时提交多个集或章。")
+    actual = _counts(source[heading.end():])["han_characters"]
+    minimum, maximum, target = _OUTLINE_MIN_HAN, _OUTLINE_MAX_HAN, _OUTLINE_TARGET_HAN
+    valid = minimum <= actual <= maximum
+    sid = str(session_id or "").strip()
+    tid = str(turn_id or "").strip()
+    streak_key = (hermes_home_key(), sid, tid) if sid and tid else None
+    streak = 0
+    if streak_key is not None:
+        with _OUTLINE_STREAK_LOCK:
+            if valid:
+                _OUTLINE_LENGTH_STREAK.pop(streak_key, None)
+            else:
+                streak = _OUTLINE_LENGTH_STREAK.get(streak_key, 0) + 1
+                _OUTLINE_LENGTH_STREAK[streak_key] = streak
+                if len(_OUTLINE_LENGTH_STREAK) > 512:
+                    _OUTLINE_LENGTH_STREAK.pop(next(iter(_OUTLINE_LENGTH_STREAK)))
+    result = {"ok": valid, "saved": False, "han_characters": actual, "min_han_characters": minimum,
+              "max_han_characters": maximum, "target_han_characters": target}
+    if not valid:
+        diff = (target - actual) if actual < minimum else (actual - target)
+        if actual < minimum:
+            adjustment = f"补写约{diff}个汉字，从人物选择或因果推进补足细节。"
+        else:
+            adjustment = f"删减约{diff}个汉字，压缩重复交代与次要铺垫。"
+        if streak >= 3:
+            step = max(80, diff)
+            adjustment = (
+                f"已连续{streak}次未达标（本次{actual}字），请一次性{'大幅补充完整情节段落（至少增加' + str(step) + '个汉字）' if actual < minimum else '大幅精简冗余叙述（至少删减' + str(step) + '个汉字）'}，"
+                f"直接落在{minimum}–{maximum}汉字区间正中，避免只微调十几个字反复卡边界。"
+            )
+            result["consecutive_length_failures"] = streak
+        result.update(blocked_reason=EPISODE_OUTLINE_LENGTH, retryable=True,
+                      error=f"细纲正文实测{actual}个汉字，需达到{minimum}–{maximum}个汉字。",
+                      required_user_action=adjustment + "提交改完的完整单集细纲，再核验和保存。")
+    return result
 
 
 def text_statistics(content):

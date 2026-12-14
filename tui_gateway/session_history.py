@@ -3,7 +3,12 @@ turn tracking and turn-failure detail. Bodies are rebound onto server.py's globa
 
 from __future__ import annotations
 
+import json
 import re
+import threading
+
+_VERIFIED_IMAGE_CACHE: dict[tuple, bool] = {}
+_VERIFIED_IMAGE_LOCK = threading.Lock()
 
 from .method_ctx import bind_module
 from agent.prompt_builder import STEER_DISPLAY_KIND
@@ -203,10 +208,41 @@ def _user_image_display_text(content: Any) -> str | None:
         if not match or len(match[1]) > ((_FS_DATA_URL_MAX_BYTES + 2) // 3) * 4:
             return None
         try:
+            import hashlib
+            import os
+            import stat as _stat
             target, st = _fs_regular_file(Path(path))
-            if st.st_size > _FS_DATA_URL_MAX_BYTES or target.read_bytes() != base64.b64decode(match[1], validate=True):
+            if st.st_size <= 0 or st.st_size > _FS_DATA_URL_MAX_BYTES:
                 return None
-        except (OSError, ValueError, binascii.Error, HTTPException):
+            b64_digest = hashlib.sha256(match[1].encode("ascii")).digest()
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not _stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > _FS_DATA_URL_MAX_BYTES:
+                    return None
+                cache_key = (
+                    str(target), info.st_dev, info.st_ino, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns, len(match[1]), b64_digest,
+                )
+                with _VERIFIED_IMAGE_LOCK:
+                    verified = _VERIFIED_IMAGE_CACHE.get(cache_key)
+                if verified is None:
+                    raw = handle.read(_FS_DATA_URL_MAX_BYTES + 1)
+                    after = os.fstat(handle.fileno())
+                    if (
+                        len(raw) > _FS_DATA_URL_MAX_BYTES
+                        or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                        != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    ):
+                        return None
+                    verified = raw == base64.b64decode(match[1], validate=True)
+                    with _VERIFIED_IMAGE_LOCK:
+                        if len(_VERIFIED_IMAGE_CACHE) > 1024:
+                            _VERIFIED_IMAGE_CACHE.clear()
+                        _VERIFIED_IMAGE_CACHE[cache_key] = verified
+            if not verified:
+                return None
+        except (OSError, ValueError, binascii.Error, UnicodeEncodeError, HTTPException):
             return None
     return projected
 
@@ -282,9 +318,311 @@ _HISTORY_ASSISTANT_DETAIL_KEYS = (
 _HISTORY_ROLES = frozenset({"user", "assistant", "tool", "system"})
 
 
-def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
-    """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
-    so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
+_RESUME_TOOL_RECEIPT_MAX_BYTES = 256 * 1024
+_RESUME_TOOL_ARGS_MAX_BYTES = 64 * 1024
+_RESUME_TOOL_BUDGET_BYTES = 12 * 1024 * 1024
+_RESUME_FRAME_BUDGET_BYTES = 25_000_000
+_RESUME_ENVELOPE_MAX_BYTES = 28_000_000
+_RESUME_NON_JSON_FAILURE_RE = re.compile(
+    r"\[TOOL_ERROR\]|(?:APIConnectionError|PermissionError|ValueError|Traceback)|\b(?:Error|Failed):",
+    re.IGNORECASE,
+)
+_RESUME_BOUNDED_SCALAR_STR_LIMITS = {
+    "error": 2000,
+    "blocked_reason": 2000,
+    "required_user_action": 4000,
+    "summary": 2000,
+    "export_error": 1000,
+    "image": 4096,
+    "document_id": 512,
+}
+
+
+def _read_resume_lineage_with_prefix(db, session_id: str) -> tuple[list, list, list]:
+    """统一冷恢复与延迟恢复的压缩谱系单次读取入口：若测试替身覆盖了旧方法则退回兼容双调。"""
+    inst_dict = getattr(db, "__dict__", {})
+    with_prefix = getattr(db, "get_resume_conversations_with_prefix", None)
+    if (
+        callable(with_prefix)
+        and "get_resume_conversations" not in inst_dict
+        and "get_ancestor_display_prefix" not in inst_dict
+    ):
+        return with_prefix(session_id)
+    raw_history, display_history = db.get_resume_conversations(session_id)
+    return raw_history, display_history, db.get_ancestor_display_prefix(session_id)
+
+
+def _wire_json_size(value: Any) -> int:
+    """按网关生产序列化器 json.dumps 默认转义规则（含 \\uXXXX）精确计算线上字节数。"""
+    if value is None:
+        return 4
+    try:
+        return len(json.dumps(value).encode("utf-8", errors="replace"))
+    except Exception:
+        return len(json.dumps(str(value)).encode("utf-8", errors="replace"))
+
+
+def _shrink_wire_value(value: Any, str_limit: int = 1024, depth: int = 0) -> Any:
+    if depth > 4:
+        return None
+    if isinstance(value, str):
+        return value if len(value) <= str_limit else (value[:str_limit] + "…")
+    if isinstance(value, dict):
+        out = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 48:
+                break
+            ks = str(k)[:128]
+            out[ks] = _shrink_wire_value(v, str_limit=str_limit, depth=depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_shrink_wire_value(item, str_limit=str_limit, depth=depth + 1) for item in value[:32]]
+    return value
+
+
+def _compact_tool_args_for_resume(args: dict) -> dict:
+    if not args or _wire_json_size(args) <= _RESUME_TOOL_ARGS_MAX_BYTES:
+        return args
+    shrunk = _shrink_wire_value(args, str_limit=1024)
+    if isinstance(shrunk, dict) and _wire_json_size(shrunk) <= _RESUME_TOOL_ARGS_MAX_BYTES:
+        return shrunk
+    shrunk_tight = _shrink_wire_value(args, str_limit=128)
+    if isinstance(shrunk_tight, dict) and _wire_json_size(shrunk_tight) <= _RESUME_TOOL_ARGS_MAX_BYTES:
+        return shrunk_tight
+    return {}
+
+
+def _compact_plain_tool_text(raw_text: str) -> str:
+    if len(raw_text) <= 4096:
+        return raw_text
+    head = raw_text[:2048]
+    tail = raw_text[-1024:]
+    fail_match = _RESUME_NON_JSON_FAILURE_RE.search(raw_text)
+    if fail_match and not _RESUME_NON_JSON_FAILURE_RE.search(head) and not _RESUME_NON_JSON_FAILURE_RE.search(tail):
+        mid = raw_text[max(0, fail_match.start() - 120):min(len(raw_text), fail_match.end() + 280)]
+        return f"{head}\n...\n{mid}\n...\n{tail}"
+    return f"{head}\n...\n{tail}"
+
+
+def _compact_tool_result_for_resume(name: str, raw: Any) -> tuple[Any, bool]:
+    """提取恢复报文所需的有界工具回执字段，防止单帧超出上游 WebSocket 32MB 上限。"""
+    if raw is None:
+        return None, True
+    if name in {"write_file", "patch", "skill_manage"}:
+        if _wire_json_size(raw) <= _RESUME_TOOL_RECEIPT_MAX_BYTES:
+            return raw, False
+        return None, True
+    if isinstance(raw, str) and raw.startswith("<persisted-output>"):
+        return raw[:16384], False
+    parsed = None
+    was_string = isinstance(raw, str)
+    if isinstance(raw, dict):
+        parsed = raw
+    elif was_string and raw.lstrip().startswith("{"):
+        try:
+            candidate = json.loads(raw)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except Exception:
+            parsed = None
+    if parsed is not None:
+        compact: dict[str, Any] = {}
+        for key in (
+            "ok",
+            "success",
+            "error",
+            "exit_code",
+            "retryable",
+            "blocked_reason",
+            "required_user_action",
+            "summary",
+            "saved",
+            "export_status",
+            "export_error",
+            "image",
+            "document_id",
+            "receipt",
+            "quality_check",
+            "document",
+        ):
+            if key not in parsed or parsed[key] is None:
+                continue
+            val = parsed[key]
+            cap = _RESUME_BOUNDED_SCALAR_STR_LIMITS.get(key)
+            if cap and isinstance(val, str) and len(val) > cap:
+                val = val[:cap]
+            compact[key] = val
+        project = parsed.get("project")
+        if isinstance(project, dict):
+            if project.get("id") == "agent-documents":
+                quality = parsed.get("quality_check") if isinstance(parsed.get("quality_check"), dict) else {}
+                doc = parsed.get("document") if isinstance(parsed.get("document"), dict) else {}
+                receipt = parsed.get("receipt") if isinstance(parsed.get("receipt"), dict) else {}
+                doc_id = next(
+                    (
+                        v
+                        for v in (
+                            parsed.get("document_id"),
+                            quality.get("document_id"),
+                            doc.get("id"),
+                            receipt.get("artifact_id"),
+                            receipt.get("document_id"),
+                        )
+                        if isinstance(v, str) and v
+                    ),
+                    None,
+                )
+                artifacts = project.get("artifacts") if isinstance(project.get("artifacts"), list) else []
+                exports = project.get("exports") if isinstance(project.get("exports"), list) else []
+                compact["project"] = {
+                    **project,
+                    "artifacts": [row for row in artifacts if isinstance(row, dict) and row.get("id") == doc_id]
+                    if doc_id
+                    else [],
+                    "exports": [row for row in exports if isinstance(row, dict) and row.get("artifact_id") == doc_id]
+                    if doc_id
+                    else [],
+                }
+            else:
+                compact["project"] = project
+        if not compact:
+            compact = {"ok": True}
+        serialized = json.dumps(compact, ensure_ascii=False)
+        out_val = serialized if was_string else compact
+        if _wire_json_size(out_val) > _RESUME_TOOL_RECEIPT_MAX_BYTES:
+            return None, True
+        return out_val, False
+    if isinstance(raw, str):
+        trimmed = _compact_plain_tool_text(raw)
+        if _wire_json_size(trimmed) <= _RESUME_TOOL_RECEIPT_MAX_BYTES:
+            return trimmed, False
+        return None, True
+    if _wire_json_size(raw) <= _RESUME_TOOL_RECEIPT_MAX_BYTES:
+        return raw, False
+    return None, True
+
+
+def _trim_oversized_single_row(row: dict, max_wire_bytes: int) -> tuple[dict, bool]:
+    """当最新单条消息自身超过帧预算时，对全字段（text/content/args/推理附件）执行有界收敛。"""
+    trimmed = dict(row)
+    tool_omitted = False
+    for detail_key in _HISTORY_ASSISTANT_DETAIL_KEYS:
+        trimmed.pop(detail_key, None)
+    if "display_metadata" in trimmed and _wire_json_size(trimmed["display_metadata"]) > 16384:
+        trimmed["display_metadata"] = _shrink_wire_value(trimmed["display_metadata"], str_limit=256)
+    if trimmed.get("role") == "tool":
+        if "args" in trimmed:
+            trimmed["args"] = _compact_tool_args_for_resume(trimmed["args"])
+        if "content" in trimmed:
+            trimmed.pop("content", None)
+            trimmed["content_omitted"] = True
+            tool_omitted = True
+        if _wire_json_size(trimmed) > max_wire_bytes:
+            trimmed.pop("args", None)
+            trimmed.pop("labels", None)
+            if isinstance(trimmed.get("context"), str):
+                trimmed["context"] = trimmed["context"][:256]
+        return trimmed, tool_omitted
+    if isinstance(trimmed.get("text"), str) and _wire_json_size(trimmed) > max_wire_bytes:
+        # 考虑 \uXXXX 最坏 6 字节/字符，保留安全字符数并循环减半确保严格低于上限。
+        char_budget = max(1024, max_wire_bytes // 6)
+        text_val = trimmed["text"][:char_budget]
+        trimmed["text"] = text_val
+        while _wire_json_size(trimmed) > max_wire_bytes and len(trimmed["text"]) > 256:
+            trimmed["text"] = trimmed["text"][: len(trimmed["text"]) // 2]
+    return trimmed, tool_omitted
+
+
+def _enforce_resume_wire_budget(messages: list[dict]) -> tuple[list[dict], bool, bool]:
+    """按生产 json.dumps 字节数从最新消息倒序核算预算，确保消息列表远低于 32MB 帧上限。"""
+    tool_complete = True
+    tool_bytes = 0
+    for row in reversed(messages):
+        if row.get("role") != "tool":
+            continue
+        if isinstance(row.get("args"), dict):
+            row["args"] = _compact_tool_args_for_resume(row["args"])
+            if not row["args"]:
+                row.pop("args", None)
+        if row.get("content_omitted"):
+            row.pop("content", None)
+            tool_complete = False
+            continue
+        if "content" not in row or row["content"] is None:
+            continue
+        c_bytes = _wire_json_size(row["content"])
+        if tool_bytes + c_bytes > _RESUME_TOOL_BUDGET_BYTES:
+            row.pop("content", None)
+            row["content_omitted"] = True
+            tool_complete = False
+        else:
+            tool_bytes += c_bytes
+
+    kept_reversed: list[dict] = []
+    frame_bytes = 2
+    budget_omitted = False
+    for row in reversed(messages):
+        row_bytes = _wire_json_size(row) + 2
+        if kept_reversed and frame_bytes + row_bytes > _RESUME_FRAME_BUDGET_BYTES:
+            budget_omitted = True
+            tool_complete = False
+            break
+        if not kept_reversed and row_bytes > _RESUME_FRAME_BUDGET_BYTES:
+            trimmed, tool_omitted = _trim_oversized_single_row(row, min(4 * 1024 * 1024, _RESUME_FRAME_BUDGET_BYTES - 4096))
+            kept_reversed.append(trimmed)
+            budget_omitted = True
+            if tool_omitted or trimmed.get("role") != "tool":
+                tool_complete = False
+            break
+        kept_reversed.append(row)
+        frame_bytes += row_bytes
+    kept_reversed.reverse()
+    return kept_reversed, tool_complete, budget_omitted
+
+
+def _cap_resume_payload_wire_bytes(payload: dict, *, include_tool_results: bool = False) -> dict:
+    """对整份 session.resume result 载荷（含 inflight/open_requests/todo_state/info）实施 28MB 序列化硬上限。"""
+    if _wire_json_size({"jsonrpc": "2.0", "id": "x" * 64, "result": payload}) <= _RESUME_ENVELOPE_MAX_BYTES:
+        return payload
+    # 1) 先收敛超大附属状态字段（inflight / todo_state / open_requests），避免附属字段单独撑破帧上限。
+    inflight = payload.get("inflight")
+    if isinstance(inflight, dict) and _wire_json_size(inflight) > 1024 * 1024:
+        shrunk_inflight = dict(inflight)
+        for k in ("assistant", "user"):
+            if isinstance(shrunk_inflight.get(k), str) and len(shrunk_inflight[k]) > 65536:
+                shrunk_inflight[k] = shrunk_inflight[k][:65536]
+        if isinstance(shrunk_inflight.get("corrections"), list):
+            shrunk_inflight["corrections"] = [
+                (item[:8192] if isinstance(item, str) else item) for item in shrunk_inflight["corrections"][:16]
+            ]
+        payload["inflight"] = shrunk_inflight
+    for aux_key in ("todo_state", "open_requests"):
+        if aux_key in payload and _wire_json_size(payload[aux_key]) > 512 * 1024:
+            payload[aux_key] = _shrink_wire_value(payload[aux_key], str_limit=512)
+    # 2) 若整包仍超预算，从最旧可见消息依次裁剪并标明 messages_omitted=True，使前端自动走 HTTP 分页补齐。
+    msgs = list(payload.get("messages") or [])
+    removed = False
+    while msgs and _wire_json_size({"jsonrpc": "2.0", "id": "x" * 64, "result": {**payload, "messages": msgs}}) > _RESUME_ENVELOPE_MAX_BYTES:
+        if len(msgs) == 1:
+            trimmed_only, _ = _trim_oversized_single_row(msgs[0], 2 * 1024 * 1024)
+            msgs = [trimmed_only] if _wire_json_size(trimmed_only) <= 4 * 1024 * 1024 else []
+            removed = True
+            break
+        msgs.pop(0)
+        removed = True
+    if removed:
+        payload["messages"] = msgs
+        if "hydrating" not in payload:
+            payload["messages_omitted"] = True
+        if include_tool_results:
+            payload["tool_results_complete"] = False
+    return payload
+
+
+def _history_to_messages_with_meta(
+    history: list[dict], *, profile_home=None, image_urls: bool = True, include_tool_results: bool = False
+) -> tuple[list[dict], bool, bool]:
+    """投影历史消息并在开启 include_tool_results 时返回回执覆盖完整度与帧预算裁剪标记。"""
     from agent.history_commentary import project_history_commentary
 
     messages = []
@@ -325,10 +663,17 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             args = tc_args or {}
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
             labels = _bridged_tool_labels(name, args)
+            tool_fields: dict[str, Any] = {}
+            if include_tool_results:
+                compacted, omitted = _compact_tool_result_for_resume(name, m.get("content"))
+                if omitted:
+                    tool_fields["content_omitted"] = True
+                else:
+                    tool_fields["content"] = compacted
+            elif name in {"write_file", "patch", "skill_manage"}:
+                tool_fields["content"] = m.get("content")
             messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit cards need the original result; other tool outputs
-                             # remain omitted from this compact display projection.
-                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage"} else {}),
+                             **tool_fields,
                              **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata", "message_uid")
                                 if m.get(key) is not None},
                              **({"args": args} if args else {}), **({"labels": labels} if labels else {})})
@@ -361,7 +706,23 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if m.get("display_metadata"):
             msg["display_metadata"] = m["display_metadata"]
         messages.append(msg)
-    return project_history_commentary(messages, home=profile_home)
+    projected = project_history_commentary(messages, home=profile_home)
+    if not include_tool_results:
+        return projected, False, False
+    return _enforce_resume_wire_budget(projected)
+
+
+def _history_to_messages(
+    history: list[dict], *, profile_home=None, image_urls: bool = True, include_tool_results: bool = False
+) -> list[dict]:
+    """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
+    so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
+    return _history_to_messages_with_meta(
+        history,
+        profile_home=profile_home,
+        image_urls=image_urls,
+        include_tool_results=include_tool_results,
+    )[0]
 
 
 def _coerce_seed_history(value: Any) -> list[dict]:

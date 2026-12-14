@@ -1,10 +1,120 @@
 import { ChevronDown, List, Search } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { marked, type Token, type Tokens } from 'marked'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { prepareDocument } from '../lib/document-layout'
-import { Markdown } from './Markdown'
+import {
+  cjkEmphasis,
+  inlineTokensPlainText,
+  MARKDOWN_LEXER_OPTIONS,
+  renderBlockTokens,
+  splitMarkdownBlocks
+} from './MarkdownBody'
 import './DocumentReader.css'
 
-interface Chapter { id: string; label: string; level: number }
+export interface DocumentChapter {
+  id: string
+  label: string
+  level: number
+}
+
+interface ParsedDocumentChunk {
+  index: number
+  startHeadingIndex: number
+  blocks: Token[][]
+}
+
+interface ParsedDocument {
+  chapters: DocumentChapter[]
+  chunks: ParsedDocumentChunk[]
+}
+
+/** 长稿件按块分组，每组默认 20 个 Markdown 块启用 content-visibility 降载布局成本。 */
+const BLOCKS_PER_CHUNK = 20
+
+function collectHeadingsFromTokens(
+  tokens: Token[] | undefined,
+  prefix: string,
+  chapters: DocumentChapter[]
+): void {
+  if (!tokens?.length) return
+  for (const token of tokens) {
+    if (token.type === 'heading') {
+      const heading = token as Tokens.Heading
+      const id = `${prefix}-chapter-${chapters.length}`
+      const label = inlineTokensPlainText(heading.tokens).replace(/\s+/g, ' ').trim() || '章节'
+      chapters.push({ id, label, level: heading.depth })
+      continue
+    }
+    if (token.type === 'blockquote') {
+      collectHeadingsFromTokens((token as Tokens.Blockquote).tokens, prefix, chapters)
+    } else if (token.type === 'list') {
+      for (const item of (token as Tokens.List).items) {
+        collectHeadingsFromTokens(item.tokens, prefix, chapters)
+      }
+    } else if ('tokens' in token && Array.isArray(token.tokens) && token.type !== 'paragraph' && token.type !== 'text') {
+      collectHeadingsFromTokens(token.tokens as Token[], prefix, chapters)
+    }
+  }
+}
+
+/** 直接基于 marked.lexer AST 产出章节目录与分块 Token，彻底消除 MutationObserver 与全树 DOM 扫描。 */
+export function parseDocumentAst(text: string, prefix: string): ParsedDocument {
+  const formatted = prepareDocument(text)
+  const rawBlocks = splitMarkdownBlocks(cjkEmphasis(formatted))
+  const chapters: DocumentChapter[] = []
+  const chunks: ParsedDocumentChunk[] = []
+  let currentBlocks: Token[][] = []
+  let chunkStartHeading = 0
+
+  const flushChunk = () => {
+    if (!currentBlocks.length) return
+    chunks.push({
+      index: chunks.length,
+      startHeadingIndex: chunkStartHeading,
+      blocks: currentBlocks
+    })
+    currentBlocks = []
+  }
+
+  for (const block of rawBlocks) {
+    if (!currentBlocks.length) chunkStartHeading = chapters.length
+    const tokens = marked.lexer(block, MARKDOWN_LEXER_OPTIONS)
+    collectHeadingsFromTokens(tokens, prefix, chapters)
+    currentBlocks.push(tokens)
+    if (currentBlocks.length >= BLOCKS_PER_CHUNK) flushChunk()
+  }
+  flushChunk()
+  return { chapters, chunks }
+}
+
+interface DocumentChunkProps {
+  chunk: ParsedDocumentChunk
+  prefix: string
+  virtualized: boolean
+  onHeadingElement: (id: string, element: HTMLHeadingElement | null) => void
+}
+
+const DocumentChunkView = memo(function DocumentChunkView({
+  chunk,
+  prefix,
+  virtualized,
+  onHeadingElement
+}: DocumentChunkProps) {
+  const nodes = useMemo(() => {
+    let headingCursor = chunk.startHeadingIndex
+    const nextHeadingId = () => `${prefix}-chapter-${headingCursor++}`
+    return chunk.blocks.flatMap((tokens, blockIndex) =>
+      renderBlockTokens(tokens, { chat: false, nextHeadingId, onHeadingElement }, `c${chunk.index}-b${blockIndex}`)
+    )
+  }, [chunk, prefix, onHeadingElement])
+
+  return <div className={virtualized ? 'document-chunk is-virtualized' : 'document-chunk'}>{nodes}</div>
+})
+
+/** 文档正文所在的合法内层滚动容器选择器，严禁向外层 .studio-app 或视口冒泡滚动。 */
+const DOCUMENT_SCROLL_CONTAINER_SELECTOR = '.document-preview, .transcript-scroll, .employee-viewer-transcript'
+const DEFAULT_HEADING_SCROLL_OFFSET = 70
+
 interface DocumentReaderProps { text: string }
 
 export function DocumentReader({ text }: DocumentReaderProps) {
@@ -12,35 +122,21 @@ export function DocumentReader({ text }: DocumentReaderProps) {
   const body = useRef<HTMLDivElement>(null)
   const toggle = useRef<HTMLButtonElement>(null)
   const targets = useRef(new Map<string, HTMLHeadingElement>())
-  const [chapters, setChapters] = useState<Chapter[]>([])
   const [expanded, setExpanded] = useState(false)
   const [query, setQuery] = useState('')
   const [current, setCurrent] = useState('')
-  const formatted = useMemo(() => prepareDocument(text), [text])
 
-  useLayoutEffect(() => {
-    const element = body.current
-    if (!element) return
+  const parsed = useMemo(() => parseDocumentAst(text, prefix), [text, prefix])
+  const { chapters, chunks } = parsed
+
+  const registerHeading = useCallback((id: string, element: HTMLHeadingElement | null) => {
+    if (element) targets.current.set(id, element)
+    else targets.current.delete(id)
+  }, [])
+
+  useEffect(() => {
     setQuery(''); setExpanded(false); setCurrent('')
-    const collect = () => {
-      const nodes = element.querySelectorAll<HTMLHeadingElement>('h1, h2, h3, h4, h5, h6')
-      const next: Chapter[] = []
-      targets.current.clear()
-      nodes.forEach((heading, index) => {
-        const id = `${prefix}-chapter-${index}`
-        heading.id = id
-        heading.tabIndex = -1
-        targets.current.set(id, heading)
-        next.push({ id, label: heading.textContent?.trim() || '章节', level: Number(heading.tagName.slice(1)) })
-      })
-      setChapters(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
-    }
-    collect()
-    // Markdown 延迟载入后才有标题节点，目录以实际渲染出的标题为准。
-    const observer = new MutationObserver(collect)
-    observer.observe(element, { childList: true, subtree: true })
-    return () => observer.disconnect()
-  }, [formatted, prefix])
+  }, [text, prefix])
 
   useEffect(() => {
     if (!chapters.length || typeof IntersectionObserver === 'undefined') return
@@ -52,16 +148,26 @@ export function DocumentReader({ text }: DocumentReaderProps) {
       }
       const first = [...visible].sort((a, b) => a[1] - b[1])[0]
       if (first) setCurrent(first[0])
-    }, { root: body.current?.closest('.document-preview'), rootMargin: '-48px 0px -60% 0px' })
-    targets.current.forEach(target => observer.observe(target))
+    }, { root: body.current?.closest(DOCUMENT_SCROLL_CONTAINER_SELECTOR), rootMargin: '-48px 0px -60% 0px' })
+    for (const chapter of chapters) {
+      const target = targets.current.get(chapter.id)
+      if (target) observer.observe(target)
+    }
     return () => observer.disconnect()
   }, [chapters])
 
   function jump(id: string) {
-    const target = targets.current.get(id)
+    const target = targets.current.get(id) ?? (document.getElementById(id) as HTMLHeadingElement | null)
     if (!target) return
     setCurrent(id); setExpanded(false)
-    target.scrollIntoView({ block: 'start', behavior: 'auto' })
+    // 仅改写最近内层阅读滚动容器的 scrollTop，绝不向外层工作区冒泡滚动。
+    const container = body.current?.closest<HTMLElement>(DOCUMENT_SCROLL_CONTAINER_SELECTOR)
+    if (container) {
+      const parsedMargin = Number.parseFloat(getComputedStyle(target).scrollMarginTop)
+      const offset = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : DEFAULT_HEADING_SCROLL_OFFSET
+      const nextTop = Math.max(0, container.scrollTop + target.getBoundingClientRect().top - container.getBoundingClientRect().top - offset)
+      container.scrollTop = nextTop
+    }
     target.focus({ preventScroll: true })
   }
 
@@ -79,6 +185,18 @@ export function DocumentReader({ text }: DocumentReaderProps) {
         {!filtered.length && <p className="document-toc-empty">没有匹配的章节</p>}
       </div>
     </div>}
-    <div ref={body} className="document-reader-body"><Markdown text={formatted} /></div>
+    <div ref={body} className="document-reader-body">
+      <div className="markdown">
+        {chunks.map(chunk => (
+          <DocumentChunkView
+            key={chunk.index}
+            chunk={chunk}
+            prefix={prefix}
+            virtualized={chunks.length > 1 && chunk.index > 0}
+            onHeadingElement={registerHeading}
+          />
+        ))}
+      </div>
+    </div>
   </div>
 }

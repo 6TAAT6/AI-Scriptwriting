@@ -1,11 +1,16 @@
 import { fail } from './accounts.mjs'
 
-export async function saveImageSelection(backend, user, params) {
+export function validateImageSelection(backend, user, params) {
   const { image_model: model = '', image_provider: provider = '' } = params
   if (model || provider) {
     const catalog = backend.catalogs.get(user.id)
     if (typeof model !== 'string' || typeof provider !== 'string' || !catalog?.providers.some(row => row.slug === provider && row.image_models?.includes(model))) fail(403, '请选择已接入的生图模型。')
   }
+  return { model, provider }
+}
+
+export async function saveImageSelection(backend, user, params) {
+  const { model, provider } = validateImageSelection(backend, user, params)
   const state = backend.runtimeStates.get(params.session_id)
   if (state?.running || state?.submitting || state?.selectingImage || state?.switchingModel) fail(409, '本轮正在生成或切换模型，请完成后再发送。')
   if (state) state.selectingImage = true

@@ -39,7 +39,9 @@ from hermes_cli.web_routers._common import _CONFIG_MUTATION_LOCK
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name, _write_profile_mcp_servers,
 )
-from hermes_cli.web_server_sessions import _open_session_db_at_path
+from hermes_cli.web_server_sessions import (
+    _db_read_cache_get, _db_read_cache_identity, _db_read_cache_put, _open_session_db_at_path,
+)
 from hermes_state_health import STORAGE_CORRUPT, note_storage_error, storage_state
 from starlette.concurrency import run_in_threadpool
 from hermes_cli.web_models import (
@@ -449,23 +451,11 @@ def _csv_list(value: Optional[str]) -> List[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
-@sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
-    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
-    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
-    # over-fetches ``limit + offset``.
-    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "recent", profile: str = "all",
-    source: str = None, sources: str = None, exclude_sources: str = None, full: bool = False):
-    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
-    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
-    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``."""
-    if archived not in ("exclude", "only", "include"):
-        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
-
+def _get_profiles_sessions_sync(
+    limit: int, offset: int, min_messages: int, archived: str, order: str,
+    profile: str, source: Optional[str], sources: Optional[str],
+    exclude_sources: Optional[str], full: bool,
+):
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
@@ -489,11 +479,29 @@ def get_profiles_sessions(
                 home, source=filters["source"], sources=filters["sources"],
                 exclude_sources=filters["exclude_sources"])
             scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
-            rows = db.list_sessions_rich(
-                limit=per_profile, offset=0, order_by_last_active=order == "recent",
-                # Same SQL-level blob skip as /api/sessions.
-                compact_rows=not full, include_pinned=True, **scoped)
-            totals[name] = db.session_count(exclude_children=True, **scoped)
+            db_ident = _db_read_cache_identity(db)
+            cache_key = (
+                (
+                    "profiles_sessions_slice", db_ident, name, per_profile, order, bool(full),
+                    scoped["source"], tuple(scoped["sources"] or ()),
+                    tuple(scoped["exclude_sources"] or ()), scoped["min_message_count"],
+                    bool(scoped["include_archived"]), bool(scoped["archived_only"]),
+                    bool(scoped["include_subagents"]),
+                )
+                if db_ident is not None else None
+            )
+            cached = _db_read_cache_get(cache_key)
+            if cached is not None:
+                rows, total_count = cached
+            else:
+                rows = db.list_sessions_rich(
+                    limit=per_profile, offset=0, order_by_last_active=order == "recent",
+                    # Same SQL-level blob skip as /api/sessions.
+                    compact_rows=not full, include_pinned=True, **scoped)
+                total_count = db.session_count(exclude_children=True, **scoped)
+                if storage_state(db.db_path) != STORAGE_CORRUPT:
+                    _db_read_cache_put(cache_key, (rows, total_count))
+            totals[name] = total_count
             merged.extend(_tag_rows(rows, name, now))
         _read_profile_db(name, home, errors, _read)
 
@@ -505,6 +513,33 @@ def get_profiles_sessions(
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets)}
+
+
+_coalesced_profiles_sessions = coalesced_read(
+    _get_profiles_sessions_sync, thread_runner=lambda func: run_in_threadpool(func)
+)
+
+
+@sessions_router.get("/api/profiles/sessions")
+async def get_profiles_sessions(
+    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
+    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
+    # over-fetches ``limit + offset``.
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str = None, sources: str = None, exclude_sources: str = None, full: bool = False):
+    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
+    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
+    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
+    projection as ``/api/sessions``."""
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    return await _coalesced_profiles_sessions(
+        limit, offset, min_messages, archived, order,
+        profile, source, sources, exclude_sources, full,
+    )
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
@@ -802,75 +837,78 @@ async def list_profiles_endpoint():
 
 @router.post("/api/profiles")
 async def create_profile_endpoint(body: ProfileCreate):
-    from hermes_cli import profiles as profiles_mod
-    explicit_source = (body.clone_from or "").strip()
-    if explicit_source:
-        # Clone config/skills/SOUL (or full state when clone_all) from the named source.
-        clone, clone_from, clone_config = True, explicit_source, not body.clone_all
-    elif body.clone_all:
-        # Historical dashboard behavior: clone-all with no explicit source copies default.
-        clone, clone_from, clone_config = True, "default", False
-    else:
-        clone = body.clone_from_default
-        clone_from = "default" if clone else None
-        clone_config = clone
-    with _profile_errors("POST /api/profiles failed", not_found=(),
-                         bad_request=(ValueError, FileExistsError, FileNotFoundError)):
-        path = profiles_mod.create_profile(
-            name=body.name, clone_from=clone_from, clone_all=body.clone_all,
-            clone_config=clone_config, no_skills=body.no_skills, description=body.description,
-            clone_channels=body.clone_channels)
-        # Match the CLI flow: fresh named profiles get the bundled skills (cloning already
-        # copied the source's; no_skills wrote the opt-out marker so seeding no-ops) and a
-        # ~/.local/bin wrapper when the alias is safe.
-        if not clone:
-            profiles_mod.seed_profile_skills(path, quiet=True)
-        if not profiles_mod.check_alias_collision(body.name):
-            profiles_mod.create_wrapper_script(body.name)
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        explicit_source = (body.clone_from or "").strip()
+        if explicit_source:
+            # Clone config/skills/SOUL (or full state when clone_all) from the named source.
+            clone, clone_from, clone_config = True, explicit_source, not body.clone_all
+        elif body.clone_all:
+            # Historical dashboard behavior: clone-all with no explicit source copies default.
+            clone, clone_from, clone_config = True, "default", False
+        else:
+            clone = body.clone_from_default
+            clone_from = "default" if clone else None
+            clone_config = clone
+        with _profile_errors("POST /api/profiles failed", not_found=(),
+                             bad_request=(ValueError, FileExistsError, FileNotFoundError)):
+            path = profiles_mod.create_profile(
+                name=body.name, clone_from=clone_from, clone_all=body.clone_all,
+                clone_config=clone_config, no_skills=body.no_skills, description=body.description,
+                clone_channels=body.clone_channels)
+            # Match the CLI flow: fresh named profiles get the bundled skills (cloning already
+            # copied the source's; no_skills wrote the opt-out marker so seeding no-ops) and a
+            # ~/.local/bin wrapper when the alias is safe.
+            if not clone:
+                profiles_mod.seed_profile_skills(path, quiet=True)
+            if not profiles_mod.check_alias_collision(body.name):
+                profiles_mod.create_wrapper_script(body.name)
 
-    # Everything below is best-effort: the profile already exists, so a hiccup must not 500
-    # the whole create — the user can fix it from the dashboard or `<profile> setup`.
-    provider = (body.provider or "").strip()
-    model = (body.model or "").strip()
-    # Validate against THIS dashboard's home (the catalog the picker offered), not the empty
-    # new profile; the write still lands in the new profile. A rejection is reported (not just
-    # logged) so the dialog can say WHY the model was not set.
-    model_error = ""
+        # Everything below is best-effort: the profile already exists, so a hiccup must not 500
+        # the whole create — the user can fix it from the dashboard or `<profile> setup`.
+        provider = (body.provider or "").strip()
+        model = (body.model or "").strip()
+        # Validate against THIS dashboard's home (the catalog the picker offered), not the empty
+        # new profile; the write still lands in the new profile. A rejection is reported (not just
+        # logged) so the dialog can say WHY the model was not set.
+        model_error = ""
 
-    def _set_model() -> bool:
-        nonlocal model_error
-        try:
-            _write_profile_model(path, provider, model, validate_in=get_process_hermes_home())
-        except HTTPException as exc:
-            model_error = str(exc.detail)
-            return False
-        return True
+        def _set_model() -> bool:
+            nonlocal model_error
+            try:
+                _write_profile_model(path, provider, model, validate_in=get_process_hermes_home())
+            except HTTPException as exc:
+                model_error = str(exc.detail)
+                return False
+            return True
 
-    model_set = bool(provider and model) and _best_effort(
-        "Setting model for new profile %s failed", body.name, fn=_set_model, default=False)
-    mcp_written = _best_effort(
-        "Writing MCP servers for new profile %s failed", body.name, default=0,
-        fn=lambda: _write_profile_mcp_servers(path, body.mcp_servers)) if body.mcp_servers else 0
-    # "keep" has replace semantics; skipped when empty (legacy: keep the bundle).
-    skills_disabled = _best_effort(
-        "Applying skill selection for new profile %s failed", body.name, default=0,
-        fn=lambda: _disable_unselected_skills(path, body.keep_skills)) if body.keep_skills else 0
+        model_set = bool(provider and model) and _best_effort(
+            "Setting model for new profile %s failed", body.name, fn=_set_model, default=False)
+        mcp_written = _best_effort(
+            "Writing MCP servers for new profile %s failed", body.name, default=0,
+            fn=lambda: _write_profile_mcp_servers(path, body.mcp_servers)) if body.mcp_servers else 0
+        # "keep" has replace semantics; skipped when empty (legacy: keep the bundle).
+        skills_disabled = _best_effort(
+            "Applying skill selection for new profile %s failed", body.name, default=0,
+            fn=lambda: _disable_unselected_skills(path, body.keep_skills)) if body.keep_skills else 0
 
-    # Hub installs spawn async, scoped via `-p <name>` (a fresh subprocess re-binds
-    # skills_hub.SKILLS_DIR at import). PIDs go back for the UI to poll.
-    def _spawn_install(ident: str):
-        return _spawn_hermes_action(["-p", body.name, "skills", "install", ident, "--yes"],
-                                    _hub_action_name("install", ident)).pid
+        # Hub installs spawn async, scoped via `-p <name>` (a fresh subprocess re-binds
+        # skills_hub.SKILLS_DIR at import). PIDs go back for the UI to poll.
+        def _spawn_install(ident: str):
+            return _spawn_hermes_action(["-p", body.name, "skills", "install", ident, "--yes"],
+                                        _hub_action_name("install", ident)).pid
 
-    hub_installs: List[Dict[str, Any]] = [
-        {"identifier": ident, "pid": _best_effort(
-            "Spawning hub-skill install %s for new profile %s failed", ident, body.name,
-            fn=lambda: _spawn_install(ident))}
-        for ident in ((i or "").strip() for i in body.hub_skills) if ident]
+        hub_installs: List[Dict[str, Any]] = [
+            {"identifier": ident, "pid": _best_effort(
+                "Spawning hub-skill install %s for new profile %s failed", ident, body.name,
+                fn=lambda: _spawn_install(ident))}
+            for ident in ((i or "").strip() for i in body.hub_skills) if ident]
 
-    return {"ok": True, "name": body.name, "path": str(path), "model_set": model_set, "model_error": model_error,
-            "mcp_written": mcp_written, "skills_disabled": skills_disabled,
-            "hub_installs": hub_installs}
+        return {"ok": True, "name": body.name, "path": str(path), "model_set": model_set, "model_error": model_error,
+                "mcp_written": mcp_written, "skills_disabled": skills_disabled,
+                "hub_installs": hub_installs}
+
+    return await run_in_threadpool(_run)
 
 
 @router.get("/api/profiles/active")
@@ -907,7 +945,7 @@ async def set_active_profile_endpoint(body: ProfileActiveUpdate):
 
 @router.get("/api/profiles/{name}/setup-command")
 async def get_profile_setup_command(name: str):
-    return {"command": _profile_setup_command(name)}
+    return {"command": await run_in_threadpool(_profile_setup_command, name)}
 
 
 # (executable, flag): None = takes one quoted `sh -lc '…'` string after -e; "" = argv follows
@@ -928,24 +966,27 @@ def _linux_terminal_commands(command: str) -> list:
 
 @router.post("/api/profiles/{name}/open-terminal")
 async def open_profile_terminal_endpoint(name: str):
-    with _profile_errors("POST /api/profiles/%s/open-terminal failed", name):
-        command = _profile_setup_command(name)
+    def _run():
+        with _profile_errors("POST /api/profiles/%s/open-terminal failed", name):
+            command = _profile_setup_command(name)
 
-        if sys.platform.startswith("win"):
-            subprocess.Popen(["cmd.exe", "/c", "start", "", command])
-        elif sys.platform == "darwin":
-            escaped = command.replace("\\", "\\\\").replace('"', '\\"')
-            subprocess.Popen(["osascript", "-e",
-                              f'tell application "Terminal"\nactivate\ndo script "{escaped}"\nend tell'])
-        else:
-            for executable, popen_args in _linux_terminal_commands(command):
-                if subprocess.call(["which", executable], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL) == 0:
-                    subprocess.Popen(popen_args)
-                    break
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["cmd.exe", "/c", "start", "", command])
+            elif sys.platform == "darwin":
+                escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+                subprocess.Popen(["osascript", "-e",
+                                  f'tell application "Terminal"\nactivate\ndo script "{escaped}"\nend tell'])
             else:
-                raise HTTPException(status_code=400, detail="No supported terminal emulator found")
-    return {"ok": True, "command": command}
+                for executable, popen_args in _linux_terminal_commands(command):
+                    if subprocess.call(["which", executable], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL) == 0:
+                        subprocess.Popen(popen_args)
+                        break
+                else:
+                    raise HTTPException(status_code=400, detail="No supported terminal emulator found")
+        return {"ok": True, "command": command}
+
+    return await run_in_threadpool(_run)
 
 
 @router.patch("/api/profiles/{name}")
@@ -1117,18 +1158,22 @@ async def import_profile_endpoint(body: ProfileImport):
 
     imported = profile_dir.name
 
-    # Match the CLI import flow: create the wrapper alias when it's safe.
-    _best_effort("Creating wrapper for imported profile %s failed", imported,
-                 fn=lambda: (profiles_mod.check_alias_collision(imported)
-                             or profiles_mod.create_wrapper_script(imported)))
+    def _finish_import():
+        # Match the CLI import flow: create the wrapper alias when it's safe.
+        _best_effort("Creating wrapper for imported profile %s failed", imported,
+                     fn=lambda: (profiles_mod.check_alias_collision(imported)
+                                 or profiles_mod.create_wrapper_script(imported)))
 
-    # Bundled desktop appearance overlay, so the desktop needn't make another round-trip.
-    desktop_overlay = None
-    overlay_path = profile_dir / "desktop.json"
-    if overlay_path.is_file():
-        desktop_overlay = _best_effort(
-            "Reading desktop.json from imported profile %s failed", imported,
-            fn=lambda: _read_desktop_overlay(profile_dir))
+        # Bundled desktop appearance overlay, so the desktop needn't make another round-trip.
+        desktop_overlay = None
+        overlay_path = profile_dir / "desktop.json"
+        if overlay_path.is_file():
+            desktop_overlay = _best_effort(
+                "Reading desktop.json from imported profile %s failed", imported,
+                fn=lambda: _read_desktop_overlay(profile_dir))
+        return desktop_overlay
+
+    desktop_overlay = await run_in_threadpool(_finish_import)
     return {"ok": True, "name": imported, "path": str(profile_dir), "desktop": desktop_overlay}
 
 

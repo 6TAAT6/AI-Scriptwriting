@@ -264,38 +264,44 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
     return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg}
 
 
-def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot):
-    """Swap the live agent in place, then restart/persist/mark/announce; a failed swap aborts."""
+def _commit_agent_switch(
+    sid: str, session: dict, agent, result, current_model: str, snapshot, *,
+    defer_persist_and_emit: bool = False, history_locked: bool = False,
+) -> dict | None:
+    """在位切换已构建的 Agent；若同时携带思考档位变更则延后统一落库并广播一次 session.info。"""
     try:
         agent.switch_model(
             new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
             base_url=result.base_url, api_mode=result.api_mode,
             capabilities=getattr(result, "runtime_capabilities", None))
     except Exception as exc:
-        # The in-place swap rolled the agent back and re-raised. Abort the whole commit (worker
-        # restart, persist, marker, override, config write) or the session pins a broken model.
-        # Abort the commit: do NOT restart the slash worker, persist runtime, append the switch marker, set
-        # a session model_override, or persist to config — all of which would otherwise leave the session
-        # pinned to a broken model and kill the conversation on the next turn (#50163). A failed switch is a
-        # no-op; surface a clean error to the client.
         logger.warning("In-place model switch failed for TUI agent: %s", exc)
         raise ValueError(f"Model switch to {result.new_model} failed ({exc}); "
                          f"staying on {getattr(agent, 'model', current_model)}.") from exc
-    _restart_slash_worker(sid, session)
-    _persist_live_session_runtime(session)
-    _persist_live_session_system_prompt(session)
-    _append_model_switch_marker(session, model=result.new_model, provider=result.target_provider)
-    _emit_session_info(sid, session)
+    if session.get("slash_worker") is not None:
+        _restart_slash_worker(sid, session)
+    _append_model_switch_marker(
+        session, model=result.new_model, provider=result.target_provider, history_locked=history_locked
+    )
     if snapshot is not None:
         session["one_turn_model_restore"] = snapshot
     else:
         session.pop("one_turn_model_restore", None)
+    if defer_persist_and_emit:
+        return None
+    _persist_live_session_runtime(session)
+    _persist_live_session_system_prompt(session)
+    info = _session_info(agent, session)
+    _emit("session.info", sid, info)
+    return info
 
 
 def _apply_model_switch(
     sid: str, session: dict, raw_input: str, *, confirm_expensive_model: bool = False,
     pin_session_override: bool = True, parsed_flags: Any | None = None,
-    persist_override: bool | None = None, count_switch: bool = True) -> dict:
+    persist_override: bool | None = None, count_switch: bool = True,
+    enforce_idle: bool = False,
+) -> dict:
     """``count_switch=False``: an internal swap (config adoption, MoA one-shot and its restore), not a
     user's /model pick, so it stays out of the shared-metrics switch count."""
     from hermes_cli.model_switch import switch_model
@@ -328,38 +334,104 @@ def _apply_model_switch(
         confirm = _expensive_model_confirm(result, current_base_url, current_api_key, agent)
         if confirm is not None:
             return confirm
-    records_composer_override = (
-        pin_session_override and isinstance(session, dict) and not one_turn
-        and not persist_global and session.get("follow_profile_config"))
-    had_composer_profile = "composer_override_profile" in session
-    previous_composer_profile = session.get("composer_override_profile")
-    if records_composer_override:
-        profile_model, profile_provider = _config_model_target()
-        session["composer_override_profile"] = {
-            "model": profile_model, "provider": profile_provider}
-    try:
-        if agent:
-            # Provenance must exist before this transaction persists the switched runtime.
-            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
-    except Exception:
-        if records_composer_override:
-            if had_composer_profile:
-                session["composer_override_profile"] = previous_composer_profile
-            else:
-                session.pop("composer_override_profile", None)
-        raise
-    # PER-SESSION override so a rebuild of THIS session (/new, resume) re-derives the model.
-    # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
-    # every same-profile session in one process, so os.environ would leak the switch to all.
-    if pin_session_override and isinstance(session, dict) and not one_turn:
-        session["model_override"] = {
-            "model": result.new_model, "provider": result.target_provider,
-            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
-    if persist_global:
-        from hermes_cli.model_switch import persist_model_selection
-        persist_model_selection(result)
-    if reasoning_effort:
-        _apply_switch_reasoning(sid, session, agent, reasoning_effort, persist_global=persist_global, one_turn=one_turn)
+
+    history_lock = session.setdefault("history_lock", threading.Lock()) if isinstance(session, dict) else contextlib.nullcontext()
+    build_lock = session.setdefault("agent_build_lock", threading.Lock()) if isinstance(session, dict) else contextlib.nullcontext()
+    with history_lock:
+        if isinstance(session, dict) and (session.get("_closing") or session.get("_finalized")):
+            return {"_session_replaced": True}
+        if isinstance(session, dict) and sid:
+            with _sessions_lock:
+                if enforce_idle:
+                    if _sessions.get(sid) is not session:
+                        return {"_session_replaced": True}
+                elif sid in _sessions and _sessions.get(sid) is not session:
+                    return {"_session_replaced": True}
+        if enforce_idle and isinstance(session, dict) and sid and (session.get("running") or session.get("_compute_host_active")):
+            return {"_defer_to_pending": True}
+        with build_lock:
+            agent = session.get("agent") if isinstance(session, dict) else None
+            if one_turn and not agent:
+                raise ValueError("/model --once requires a live session")
+            if enforce_idle and isinstance(session, dict) and sid and agent is None and session.get("agent_build_started") and session.get("agent_error") is None:
+                return {"_await_started_build": True}
+            if isinstance(session, dict) and agent is None:
+                session["_prewarm_gen"] = int(session.get("_prewarm_gen") or 0) + 1
+                prewarm_timer = session.pop("_prewarm_timer", None)
+                if prewarm_timer is not None:
+                    prewarm_timer.cancel()
+
+            records_composer_override = (
+                pin_session_override and isinstance(session, dict) and not one_turn
+                and not persist_global and session.get("follow_profile_config"))
+            had_composer_profile = "composer_override_profile" in session if isinstance(session, dict) else False
+            previous_composer_profile = session.get("composer_override_profile") if isinstance(session, dict) else None
+            if records_composer_override:
+                profile_model, profile_provider = _config_model_target()
+                session["composer_override_profile"] = {
+                    "model": profile_model, "provider": profile_provider}
+            emitted_info = None
+            will_apply_reasoning = False
+            if reasoning_effort:
+                from hermes_constants import parse_reasoning_effort
+                will_apply_reasoning = parse_reasoning_effort(reasoning_effort) is not None
+            try:
+                if agent:
+                    restore_snapshot = _snapshot_agent_model_runtime(agent) if one_turn else None
+                    # Provenance must exist before this transaction persists the switched runtime.
+                    emitted_info = _commit_agent_switch(
+                        sid, session, agent, result, current_model, restore_snapshot,
+                        defer_persist_and_emit=will_apply_reasoning,
+                        history_locked=True,
+                    )
+            except Exception:
+                if records_composer_override:
+                    if had_composer_profile:
+                        session["composer_override_profile"] = previous_composer_profile
+                    else:
+                        session.pop("composer_override_profile", None)
+                raise
+            # PER-SESSION override so a rebuild of THIS session (/new, resume) re-derives the model.
+            # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
+            # every same-profile session in one process, so os.environ would leak the switch to all.
+            if pin_session_override and isinstance(session, dict) and not one_turn:
+                new_override = {
+                    "model": result.new_model, "provider": result.target_provider,
+                    "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+                session["model_override"] = new_override
+                if isinstance(session.get("resume_runtime_overrides"), dict):
+                    updated_resume = dict(session["resume_runtime_overrides"])
+                    updated_resume["model_override"] = dict(new_override)
+                    updated_resume["provider_override"] = result.target_provider
+                    if not will_apply_reasoning:
+                        try:
+                            from hermes_constants import resolve_reasoning_config
+                            resolved_rc = resolve_reasoning_config(cfg or {}, result.new_model)
+                            if isinstance(resolved_rc, dict):
+                                updated_resume["reasoning_config_override"] = resolved_rc
+                                session["create_reasoning_override"] = resolved_rc
+                            else:
+                                updated_resume.pop("reasoning_config_override", None)
+                                session.pop("create_reasoning_override", None)
+                        except Exception:
+                            pass
+                    session["resume_runtime_overrides"] = updated_resume
+            if persist_global:
+                from hermes_cli.model_switch import persist_model_selection
+                with _profile_cfg_write_lock():
+                    persist_model_selection(result)
+            if reasoning_effort:
+                emitted_info = _apply_switch_reasoning(
+                    sid, session, agent, reasoning_effort, persist_global=persist_global, one_turn=one_turn,
+                    also_persist_prompt=bool(agent and will_apply_reasoning),
+                ) or emitted_info
+            if agent is None and isinstance(session, dict) and not one_turn and sid:
+                _append_model_switch_marker(
+                    session, model=result.new_model, provider=result.target_provider, history_locked=True
+                )
+                _persist_deferred_session_runtime(session)
+                emitted_info = _session_info(None, session)
+                _emit("session.info", sid, emitted_info)
     if count_switch:
         from hermes_cli.observability.shared_metrics_events import record_model_switch
 
@@ -370,30 +442,48 @@ def _apply_model_switch(
     return {
         "value": result.new_model, "warning": result.warning_message or "",
         "confirm_required": False,
-        "scope": "once" if one_turn else ("global" if persist_global else "session")}
+        "scope": "once" if one_turn else ("global" if persist_global else "session"),
+        **({"_emitted_info": emitted_info} if isinstance(emitted_info, dict) else {}),
+    }
 
 
-def _apply_switch_reasoning(sid: str, session, agent, effort: str, *, persist_global: bool, one_turn: bool) -> None:
-    """``/model X --reasoning <level>``: the effort rides with the pick and shares its scope. Runs
-    AFTER ``agent.switch_model`` (which re-resolves ``reasoning_config`` from config.yaml, so an
-    earlier write would be clobbered). ``--once`` restores through ``one_turn_model_restore`` —
-    the snapshot's ``primary_runtime`` carries the pre-switch ``reasoning_config``."""
+def _apply_switch_reasoning(
+    sid: str, session, agent, effort: str, *, persist_global: bool, one_turn: bool,
+    also_persist_prompt: bool = False,
+) -> dict | None:
+    """应用随模型切换传入的思考强度；合并落库并仅发送一次最新 session.info。"""
     from hermes_constants import parse_reasoning_effort
     parsed = parse_reasoning_effort(effort)
     if parsed is None:
-        return
+        return None
     if agent is not None:
         agent.reasoning_config = parsed
-    if one_turn or not isinstance(session, dict):
-        return
+    if not isinstance(session, dict):
+        return None
+    if one_turn:
+        if agent is not None and sid:
+            info = _session_info(agent, session)
+            _emit("session.info", sid, info)
+            return info
+        return None
     if persist_global:
         _write_config_key("agent.reasoning_effort", effort)
-        session.pop("create_reasoning_override", None)  # global wins; see _set_reasoning
+        session.pop("create_reasoning_override", None)
     else:
         session["create_reasoning_override"] = parsed
+        if isinstance(session.get("resume_runtime_overrides"), dict):
+            session["resume_runtime_overrides"] = {
+                **session["resume_runtime_overrides"],
+                "reasoning_config_override": parsed,
+            }
     if agent is not None:
         _persist_live_session_runtime(session)
-        _emit_session_info(sid, session)  # the switch's own emit predates the effort change
+        if also_persist_prompt:
+            _persist_live_session_system_prompt(session)
+        info = _session_info(agent, session)
+        _emit("session.info", sid, info)
+        return info
+    return None
 
 
 def _sync_bot_capabilities(sid: str, session: dict) -> None:

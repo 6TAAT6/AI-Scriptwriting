@@ -12,12 +12,14 @@ def main():
     options = json.loads(sys.stdin.read())
     from hermes_platform.host.facts import os_family
     from hermes_platform.resolver import locate_command
-    from profiles import sync_worker_capabilities
+    from profiles import refresh_inference, sync_worker_capabilities
 
     host = os_family()
     if host not in {"darwin", "linux"}:
         raise RuntimeError("此主机尚未配置员工进程隔离，拒绝启动。")
     home = Path(options["home"])
+    if options.get("inference") is not None and options.get("profile"):
+        refresh_inference(options["profile"], options["inference"], workers_root=options.get("workersRoot"))
     sync_worker_capabilities(home)
     home = home.resolve()
     repo = Path(options["repoRoot"]).resolve()

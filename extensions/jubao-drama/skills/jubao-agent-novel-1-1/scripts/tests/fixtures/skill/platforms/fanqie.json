@@ -1,0 +1,12 @@
+{
+  "platform": "fanqie",
+  "chapter_chars": [200, 300],
+  "chapter_chars_float": 50,
+  "batch_size": 2,
+  "hook_window": 3,
+  "unit_len": [2, 5],
+  "boom": {"small_every": 2, "big_every": 4},
+  "book_plan": {"target_chars": 1200, "chapters": [4, 4], "volumes": [1, 1], "volume_chapters": [3, 6]},
+  "runner": "",
+  "runner_resume": ""
+}

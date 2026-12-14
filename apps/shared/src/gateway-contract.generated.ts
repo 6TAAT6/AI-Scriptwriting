@@ -2984,6 +2984,7 @@ export interface TranscriptMessage {
   args?: Record<string, unknown> | null
   labels?: ToolLabel[] | null
   reasoning?: string | null
+  content_omitted?: boolean | null
   [key: string]: unknown
 }
 /** ``tools.tool_labels.ToolLabel`` — what one call executed through the tool_search bridge is, in words. Clients render ``text`` (or ``app``/``action`` in their own columns) and never parse the tool name themselves. */
@@ -3025,6 +3026,7 @@ export interface SessionResumeParams {
   eager_build?: boolean
   close_on_disconnect?: boolean
   inline_images?: boolean
+  include_tool_results?: boolean
 }
 export interface SessionResumeResult {
   session_id: string
@@ -3035,6 +3037,7 @@ export interface SessionResumeResult {
   resumed?: string | null
   session_key?: string | null
   messages_omitted?: boolean | null
+  tool_results_complete?: boolean | null
   hydrating?: boolean | null
   running?: boolean | null
   turn_started_at?: number | null
@@ -3105,6 +3108,7 @@ export interface SessionActivateResult {
   resumed?: string | null
   session_key?: string | null
   messages_omitted?: boolean | null
+  tool_results_complete?: boolean | null
   hydrating?: boolean | null
   running?: boolean | null
   turn_started_at?: number | null
@@ -3122,6 +3126,7 @@ export interface SessionListParams {
   profile?: string | null
   title?: string | null
   limit?: number | null
+  offset?: number | null
   include_hidden?: boolean
 }
 export interface SessionListResult {

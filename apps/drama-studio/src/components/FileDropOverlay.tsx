@@ -12,14 +12,15 @@ function containsFiles(event: DragEvent) {
 }
 
 export function FileDropOverlay({ disabled = false }: FileDropOverlayProps) {
-  const draft = useStore(workspace.composer)
-  const conversation = useStore(workspace.conversation)
-  const navigation = useStore(workspace.navigation)
+  // 仅订阅精确标量状态，输入打字和流式 delta 不触发拖放遮罩重渲染。
+  const draftBusy = useStore(workspace.composerBusy)
+  const conversationRunning = useStore(workspace.conversationRunning)
+  const navigationLoading = useStore(workspace.navigationLoading)
   const connection = useStore(workspace.connection)
   const preparing = useStore(workspace.preparing)
   const [dragging, setDragging] = useState(false)
   const blocked = disabled ? '请先关闭设置，再添加原稿。' : attachmentBlockReason({
-    busy: draft.busy, running: conversation.running, loading: navigation.loading, preparing, connection
+    busy: draftBusy, running: conversationRunning, loading: navigationLoading, preparing, connection
   })
   const dragOver = useEffectEvent((event: DragEvent) => {
     if (!containsFiles(event)) return

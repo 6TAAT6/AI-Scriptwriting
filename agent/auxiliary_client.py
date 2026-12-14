@@ -1509,14 +1509,38 @@ class _CodexCompletionsAdapter:
             if isinstance(service_tier, str) and service_tier.strip() and not is_xai:
                 resp_kwargs["service_tier"] = service_tier.strip()
             reasoning_cfg = extra_body.get("reasoning")
+            if not isinstance(reasoning_cfg, dict):
+                top_effort = kwargs.get("reasoning_effort")
+                if isinstance(top_effort, str) and top_effort.strip():
+                    norm_eff = top_effort.strip().lower()
+                    reasoning_cfg = (
+                        {"enabled": False}
+                        if norm_eff in {"none", "off", "disabled", "false", "0"}
+                        else {"enabled": True, "effort": norm_eff}
+                    )
             if isinstance(reasoning_cfg, dict):
                 # Shared per-model vocabulary with the main transport ("max" only where the model publishes it; "minimal"/"ultra"
                 # clamp to a listed level; ``()`` = the model takes no ``reasoning`` field at all — gpt-4o/4.1 on api.openai.com,
                 # #76255). ``enabled: False`` goes on the wire as ``effort: none`` where the vocabulary has it,
                 # since an omitted field leaves the model's default effort on (#75227).
                 from agent.reasoning_effort import clamp_effort
-                from agent.transports.codex import _codex_efforts_for_route
-                supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
+                from agent.transports.codex import (
+                    _codex_efforts_for_route,
+                    _is_openai_api_origin,
+                    _profile_declared_efforts,
+                )
+                declared = None
+                if not (route.is_codex_backend or _is_openai_api_origin(host)):
+                    declared = _profile_declared_efforts(
+                        getattr(self._client, "_hermes_aux_effective_provider", "") or None,
+                        model,
+                        host,
+                    )
+                supported = (
+                    declared
+                    if declared is not None
+                    else _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
+                )
                 if supported and reasoning_cfg.get("enabled") is not False:
                     # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
                     effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
@@ -3338,6 +3362,16 @@ def _transient_retry_count() -> int:
         return _DEFAULT_TRANSIENT_RETRIES
 
 
+def _task_transient_retries(task: Optional[str]) -> Optional[int]:
+    """``auxiliary.<task>.transient_retries`` clamped to [0, 6], or None when unset/invalid. A task
+    with its own fallback chain can switch on the first blip instead of re-waiting a full timeout
+    window on the same provider (the global default retries twice)."""
+    raw = _get_auxiliary_task_config(task).get("transient_retries") if task else None
+    with contextlib.suppress(TypeError, ValueError):
+        return None if raw is None else max(0, min(int(raw), 6))
+    return None
+
+
 def _is_auth_error(exc: Exception) -> bool:
     """Auth failures that should trigger provider-specific refresh."""
     status = getattr(exc, "status_code", None)
@@ -3367,7 +3401,13 @@ def _is_structured_output_rejection(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if status is not None and status not in {400, 422}:
         return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        if body["error"].get("code") == "provider_response_schema_rejected":
+            return True
     err_lower = str(exc).lower()
+    if "provider_response_schema_rejected" in err_lower:
+        return True
     # vLLM grammar-backend failures name the translated parameter, not ours.
     if _contains_any(err_lower, ("guided_grammar", "xgrammar", "compile_grammar_error")):
         return True
@@ -3417,6 +3457,10 @@ def _is_reasoning_field_rejection(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if status is not None and status not in {400, 422}:
         return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        if body["error"].get("code") == "provider_reasoning_rejected":
+            return True
     return is_reasoning_field_rejection(str(exc))
 
 
@@ -3427,6 +3471,10 @@ def _is_reasoning_required_rejection(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if status is not None and status not in {400, 422}:
         return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        if body["error"].get("code") == "provider_reasoning_required":
+            return True
     return is_reasoning_required_rejection(str(exc))
 
 
@@ -3491,6 +3539,21 @@ def _is_model_incompatible_error(exc: Exception) -> bool:
         "model is not supported", "not supported with this", "not supported for this account",
         "model_not_supported", "does not support this model", "unsupported model",
     ))
+
+
+def _is_content_policy_error(exc: Exception) -> bool:
+    """识别上游或员工代理投影的内容安全拦截（含 HTTP 400 与 SSE 流内 provider_content_filtered / data_inspection_failed），允许辅助调用切换到跨站备用链。"""
+    status = _exc_http_status(exc)
+    if status not in {400, 403, 422, None}:
+        return False
+    from agent.error_classifier import _CONTENT_POLICY_BLOCKED_PATTERNS
+    body = getattr(exc, "body", None)
+    err = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else (body if isinstance(body, dict) else {})
+    code = str(err.get("code") or "").strip().lower()
+    if code in {"provider_content_filtered", "data_inspection_failed", "content_filter", "content_policy_violation"}:
+        return True
+    haystack = f"{exc} {err.get('message', '')}".lower()
+    return _contains_any(haystack, _CONTENT_POLICY_BLOCKED_PATTERNS)
 
 
 def _is_invalid_aux_response_error(exc: Exception) -> bool:
@@ -3558,6 +3621,37 @@ def _evict_cached_clients(provider: str) -> None:
             _client_cache.pop(key, None)
 
 
+def _mark_client_transport_poisoned(target: Any) -> None:
+    """标记客户端底层传输已被超时或连接断开关闭，避免同请求内的瞬时重试继续复用死连接。"""
+    if target is None:
+        return
+    with contextlib.suppress(Exception):
+        setattr(target, "_hermes_transport_poisoned", True)
+    real = getattr(target, "_real_client", None)
+    if real is not None and real is not target:
+        with contextlib.suppress(Exception):
+            setattr(real, "_hermes_transport_poisoned", True)
+
+
+def _is_client_transport_poisoned(client: Any) -> bool:
+    """检查辅助客户端或其底层 SDK 客户端是否已在超时清理或连接关闭中失效。"""
+    if client is None:
+        return False
+    for candidate in (client, getattr(client, "_real_client", None), getattr(client, "_client", None)):
+        if candidate is None:
+            continue
+        if getattr(candidate, "_hermes_transport_poisoned", False) is True:
+            return True
+        is_closed_attr = getattr(candidate, "is_closed", None)
+        if is_closed_attr is True or (callable(is_closed_attr) and is_closed_attr() is True):
+            return True
+        inner_http = getattr(candidate, "_client", None)
+        inner_closed = getattr(inner_http, "is_closed", None)
+        if inner_closed is True or (callable(inner_closed) and inner_closed() is True):
+            return True
+    return False
+
+
 def _evict_cached_client_instance(target: Any) -> bool:
     """Drop cache entries whose stored client (or its ``_real_client``) is *target*; True if any evicted.
 
@@ -3566,11 +3660,13 @@ def _evict_cached_client_instance(target: Any) -> bool:
     """
     if target is None:
         return False
+    _mark_client_transport_poisoned(target)
     evicted = False
     with _client_cache_lock:
         for key, entry in list(_client_cache.items()):
             cached = entry[0] if entry is not None else None
             if cached is not None and (cached is target or getattr(cached, "_real_client", None) is target):
+                _mark_client_transport_poisoned(cached)
                 del _client_cache[key]
                 evicted = True
     return evicted
@@ -3749,28 +3845,41 @@ def _prepare_same_provider_retry(
     effective_extra_body: dict, reasoning_config: Optional[dict], async_mode: bool,
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Rebuild (client, request kwargs) for a same-provider retry after credential recovery."""
+    """Rebuild (client, request kwargs) for a same-provider retry after credential or transport recovery."""
+    lookup_model = resolved_model if resolved_model is not None else final_model
     if task == "vision":
         effective_provider, retry_client, retry_model = resolve_vision_provider_client(
-            provider=resolved_provider, model=final_model, base_url=resolved_base_url,
-            api_key=resolved_api_key, async_mode=async_mode,
+            provider=resolved_provider, model=lookup_model, base_url=resolved_base_url,
+            api_key=resolved_api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
     else:
         retry_client, retry_model = _get_cached_client(
-            resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
+            resolved_provider, lookup_model, async_mode=async_mode, base_url=resolved_base_url,
             api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
+            task=task,
         )
-        effective_provider = _effective_provider_for_client(retry_client, resolved_provider)
+        if retry_client is None and not resolved_base_url:
+            retry_client, retry_model = _get_cached_client(
+                "auto", lookup_model, async_mode=async_mode, main_runtime=main_runtime, task=task,
+            )
+            effective_provider = _effective_provider_for_client(retry_client, "auto")
+        else:
+            effective_provider = _effective_provider_for_client(retry_client, resolved_provider)
     if retry_client is None:
         raise RuntimeError(
             f"Auxiliary {task or 'call'}: provider {resolved_provider} could not be rebuilt after recovery"
         )
+    no_progress_timeout = (
+        _get_task_no_progress_timeout(task)
+        if isinstance(retry_client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
+    )
     retry_base = str(getattr(retry_client, "base_url", "") or "")
     retry_kwargs = _build_call_kwargs(
         effective_provider or resolved_provider, retry_model or final_model, messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=effective_timeout,
         extra_body=effective_extra_body, reasoning_config=reasoning_config,
         base_url=retry_base or resolved_base_url, task=task,
+        no_progress_timeout=no_progress_timeout,
     )
     # Preserve per-request attribution headers (e.g. Copilot ``x-initiator``) so the retry keeps capability gating.
     if extra_headers:
@@ -4678,11 +4787,28 @@ def _resolve_auto_route(
     return _try_discovery_chain()
 
 
+def _stamp_aux_effective_provider(client: Any, provider: Optional[str]) -> None:
+    """将已解析的接入标识同时写入包装客户端与底层 SDK 客户端，确保适配器读取到真实接入配置。"""
+    prov = str(provider or "").strip()
+    if client is None or isinstance(client, _AuxProbeClientStub) or not prov or prov.lower() in {"auto", "main"}:
+        return
+    for target in (client, getattr(client, "_real_client", None), getattr(client, "_client", None)):
+        if target is None:
+            continue
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(target, "_hermes_aux_effective_provider", prov)
+
+
 def _effective_provider_for_client(client: Any, fallback: str) -> str:
-    """Return the concrete provider selected for an auto-routed client."""
-    effective_provider = getattr(client, "_hermes_aux_effective_provider", "")
-    if isinstance(effective_provider, str) and effective_provider:
-        return effective_provider
+    """Return the concrete provider selected for an auto-routed or named-custom client."""
+    if client is None or isinstance(client, _AuxProbeClientStub):
+        return str(fallback or "")
+    for target in (client, getattr(client, "_real_client", None)):
+        if target is None:
+            continue
+        effective_provider = getattr(target, "_hermes_aux_effective_provider", "")
+        if isinstance(effective_provider, str) and effective_provider:
+            return effective_provider
     return str(fallback or "")
 
 
@@ -4693,18 +4819,27 @@ def _effective_provider_for_client(client: Any, fallback: str) -> str:
 def _to_async_client(sync_client, model: str, is_vision: bool = False):
     """Sync client → async counterpart, preserving Codex routing (``is_vision`` adds the Copilot vision header)."""
     from openai import AsyncOpenAI
+    stamped_provider = _effective_provider_for_client(sync_client, "")
     if isinstance(sync_client, _AuxProbeClientStub):
         return sync_client, model
     if isinstance(sync_client, CodexAuxiliaryClient):
-        return AsyncCodexAuxiliaryClient(sync_client), model
+        wrapped = AsyncCodexAuxiliaryClient(sync_client)
+        _stamp_aux_effective_provider(wrapped, stamped_provider)
+        return wrapped, model
     if isinstance(sync_client, AnthropicAuxiliaryClient):
-        return AsyncAnthropicAuxiliaryClient(sync_client), model
+        wrapped = AsyncAnthropicAuxiliaryClient(sync_client)
+        _stamp_aux_effective_provider(wrapped, stamped_provider)
+        return wrapped, model
     if isinstance(sync_client, BedrockAuxiliaryClient):
-        return AsyncBedrockAuxiliaryClient(sync_client), model
+        wrapped = AsyncBedrockAuxiliaryClient(sync_client)
+        _stamp_aux_effective_provider(wrapped, stamped_provider)
+        return wrapped, model
     with contextlib.suppress(ImportError):
         from agent.gemini_native_adapter import GeminiNativeClient, AsyncGeminiNativeClient
         if isinstance(sync_client, GeminiNativeClient):
-            return AsyncGeminiNativeClient(sync_client), model
+            wrapped = AsyncGeminiNativeClient(sync_client)
+            _stamp_aux_effective_provider(wrapped, stamped_provider)
+            return wrapped, model
     # ACP shims (subprocess, not an HTTP pool) are already async-safe and opt out of the wrapper.
     if _client_declares(sync_client, "HERMES_SKIP_ASYNC_WRAP"):
         return sync_client, model
@@ -4735,7 +4870,9 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     # Hermes owns the auxiliary retry/timeout budget; disable SDK-internal retries.
     # See #54465.
     async_kwargs.setdefault("max_retries", 0)
-    return AsyncOpenAI(**async_kwargs), model
+    async_client = AsyncOpenAI(**async_kwargs)
+    _stamp_aux_effective_provider(async_client, stamped_provider)
+    return async_client, model
 
 
 def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optional[str]:
@@ -4939,11 +5076,16 @@ def _wrap_transport(req: _ResolveRequest, client_obj: Any, final_model_str: str,
         logger.debug("resolve_provider_client: wrapping client in CodexAuxiliaryClient "
                      "(api_mode=%s, model=%s, base_url=%s)",
                      req.api_mode or "auto-detected", final_model_str, base_url_str[:60] if base_url_str else "")
-        return CodexAuxiliaryClient(client_obj, final_model_str)
+        _stamp_aux_effective_provider(client_obj, req.provider)
+        wrapped = CodexAuxiliaryClient(client_obj, final_model_str)
+        _stamp_aux_effective_provider(wrapped, req.provider)
+        return wrapped
     # A profile that declares the Messages wire (commandcode-anthropic) is on it whatever the URL
     # looks like; the same declaration gates ``_reasoning_config`` in _build_call_kwargs.
     api_mode = req.api_mode or _profile_declared_messages_wire(req.provider)
-    return _maybe_wrap_anthropic(client_obj, final_model_str, api_key_str, base_url_str, api_mode)
+    wrapped = _maybe_wrap_anthropic(client_obj, final_model_str, api_key_str, base_url_str, api_mode)
+    _stamp_aux_effective_provider(wrapped, req.provider)
+    return wrapped
 
 
 def _profile_declared_messages_wire(provider: str) -> Optional[str]:
@@ -4982,11 +5124,7 @@ def _resolve_auto_branch(req: _ResolveRequest) -> _ResolveResult:
         model = None
     routed_client, routed_model = _route_client(req, client, model or resolved)
     if routed_client is not None and effective_provider:
-        try:
-            setattr(routed_client, "_hermes_aux_effective_provider", effective_provider)
-        except (AttributeError, TypeError):
-            logger.debug("Auxiliary client %s cannot retain effective provider %s",
-                         type(routed_client).__name__, effective_provider)
+        _stamp_aux_effective_provider(routed_client, effective_provider)
     return routed_client, routed_model
 
 
@@ -5204,16 +5342,24 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         except ImportError:
             logger.warning("Named custom provider %r declares api_mode=anthropic_messages but the anthropic SDK "
                            "is not installed — falling back to OpenAI-wire.", provider)
-            return _route_client(req, _named_custom_openai_wire_client(custom_base, custom_key, entry_headers), final_model)
-        return _route_client(
-            req, AnthropicAuxiliaryClient(real_client, final_model, custom_key, custom_base,
-                                          is_oauth=anthropic_route_is_oauth(custom_base, custom_key)), final_model)
+            fallback_wire = _named_custom_openai_wire_client(custom_base, custom_key, entry_headers)
+            _stamp_aux_effective_provider(fallback_wire, provider)
+            return _route_client(req, fallback_wire, final_model)
+        anth_client = AnthropicAuxiliaryClient(
+            real_client, final_model, custom_key, custom_base,
+            is_oauth=anthropic_route_is_oauth(custom_base, custom_key),
+        )
+        _stamp_aux_effective_provider(anth_client, provider)
+        return _route_client(req, anth_client, final_model)
     client = _named_custom_openai_wire_client(custom_base, custom_key, entry_headers)
+    _stamp_aux_effective_provider(client, provider)
     # codex_responses, or auto-detect via _wrap_transport (which reads the task-level api_mode).
     if entry_api_mode == "codex_responses":
         client = CodexAuxiliaryClient(client, final_model)
+        _stamp_aux_effective_provider(client, provider)
     else:
         client = _wrap_transport(req, client, final_model, custom_base, custom_key)
+        _stamp_aux_effective_provider(client, provider)
     return _route_client(req, client, final_model)
 
 
@@ -6013,10 +6159,10 @@ def _get_cached_client(
             loop_ok = not async_mode or (
                 cached_loop is not None and cached_loop is current_loop and not cached_loop.is_closed()
             )
-            if loop_ok:
+            if loop_ok and not _is_client_transport_poisoned(cached_client):
                 return cached_client, _compat_model(cached_client, model, cached_default)
-            # Stale async entry — evict. Only a closed owner loop may be awaited here; a live
-            # foreign loop stays force-neutered.
+            # Stale async entry or poisoned/closed transport — evict. Only a closed owner loop may be
+            # awaited here; a live foreign loop stays force-neutered.
             _close_cached_client(cached_client, close_async=cached_loop is not None and cached_loop.is_closed())
             del _client_cache[cache_key]
     # Build outside the lock. For pool-backed providers derive the key from the pool entry:
@@ -6040,7 +6186,10 @@ def _get_cached_client(
         return client, model or default_model
     if client is not None:
         with _client_cache_lock:
-            if cache_key not in _client_cache:
+            existing_entry = _client_cache.get(cache_key)
+            if existing_entry is None or _is_client_transport_poisoned(existing_entry[0]):
+                if existing_entry is not None:
+                    del _client_cache[cache_key]
                 # FIFO safety-belt eviction. Do NOT close evicted clients: another caller may be
                 # mid-request on one; refcount/GC handles it.
                 while len(_client_cache) >= _CLIENT_CACHE_MAX_SIZE:
@@ -6048,7 +6197,7 @@ def _get_cached_client(
                 _client_cache[cache_key] = (client, default_model, current_loop)
             else:
                 built_client = client
-                client, default_model, _ = _client_cache[cache_key]
+                client, default_model, _ = existing_entry
                 # Race loser was never exposed to a caller — safe to close now.
                 _close_cached_client(built_client, close_async=async_mode)
     return client, _compat_model(client, model, default_model)
@@ -6657,7 +6806,7 @@ def _project_provider_profile(
             body = profile.build_extra_body(model=model, base_url=effective_base, reasoning_config=reasoning_config) or {}
             reasoning_extra, top_level = profile.build_api_kwargs_extras(
                 reasoning_config=reasoning_config, supports_reasoning=reasoning_config is not None,
-                model=model, base_url=effective_base,
+                model=model, base_url=effective_base, provider=provider,
             )
             reasoning_extra = reasoning_extra or {}
             top_level = top_level or {}
@@ -7086,7 +7235,8 @@ def _create_with_progress_once(
         # Genuine provider failures aren't streaming's fault — surface unchanged so the
         # recovery chains see the same error as a plain call.
         if (force_stream or _is_transient_transport_error(exc) or _is_auth_error(exc)
-                or _is_payment_error(exc) or _is_rate_limit_error(exc)):
+                or _is_payment_error(exc) or _is_rate_limit_error(exc)
+                or _is_content_policy_error(exc)):
             raise
         # Possibly a streaming-specific rejection: retry non-streaming once; a genuinely bad
         # request reproduces the real error for the except-chains.
@@ -7313,7 +7463,8 @@ async def _acreate_with_progress(
         # failure mid-consumption below reaches the classified recovery ladder instead of silently
         # re-sending the whole prompt non-streaming.
         if (force_stream or _is_transient_transport_error(exc) or _is_auth_error(exc)
-                or _is_payment_error(exc) or _is_rate_limit_error(exc)):
+                or _is_payment_error(exc) or _is_rate_limit_error(exc)
+                or _is_content_policy_error(exc)):
             raise
         logger.debug("Auxiliary %s: streamed async request failed (%s); retrying non-streaming",
                      task or "call", exc)
@@ -7360,11 +7511,50 @@ def _resolve_call_client(
         if client is not None:
             resolved_provider = effective_provider or resolved_provider
     else:
-        client, final_model = _get_cached_client(
-            resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
-            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
-            task=task)
-        effective_provider = _effective_provider_for_client(client, resolved_provider)
+        _explicit_route = (resolved_provider or "").strip()
+        _task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
+        _primary_base = _custom_health_base_url(_explicit_route, resolved_base_url) if _explicit_route else ""
+        client, final_model = None, None
+        if (
+            _explicit_route
+            and _explicit_route.lower() not in {"auto", ""}
+            and isinstance(_task_chain, list)
+            and _task_chain
+            and _is_provider_unhealthy(_explicit_route, _primary_base)
+        ):
+            fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+                task,
+                _explicit_route,
+                reason="provider in cooldown",
+                failed_model=resolved_model,
+                failed_base_url=_primary_base or (resolved_base_url or ""),
+            )
+            if fb_client is None:
+                fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+                    _explicit_route,
+                    task,
+                    reason="provider in cooldown",
+                    failed_model=resolved_model,
+                    failed_base_url=_primary_base or (resolved_base_url or ""),
+                )
+            if fb_client is None:
+                raise AuxiliaryClientUnavailable(
+                    f"Auxiliary {task or 'call'}: configured primary route {_explicit_route} "
+                    "and all fallback_chain routes are temporarily in cooldown"
+                )
+            client, final_model = fb_client, fb_model
+            if async_mode:
+                client, final_model = _to_async_client(
+                    fb_client, fb_model or "", is_vision=(task == "vision")
+                )
+            resolved_provider = _fallback_provider_from_label(fb_label) or resolved_provider
+            effective_provider = fb_label or resolved_provider
+        if client is None:
+            client, final_model = _get_cached_client(
+                resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
+                api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
+                task=task)
+            effective_provider = _effective_provider_for_client(client, resolved_provider)
         if client is None:
             # Explicit provider with no credentials: honor the task fallback_chain before
             # raising (fallback entries may use OAuth / credential-pool auth).
@@ -7428,6 +7618,17 @@ def _prepare_aux_request(
         resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
     )
     effective_timeout = _effective_aux_timeout(task, timeout)
+    active_fb_entry = _fallback_chain_entry(task, effective_provider or "") if task else None
+    if active_fb_entry is not None:
+        fb_dest = _fallback_destination(task, client, final_model, effective_provider or "")
+        if not api_mode and fb_dest.api_mode:
+            resolved_api_mode = fb_dest.api_mode
+        if not base_url and fb_dest.base_url:
+            resolved_base_url = fb_dest.base_url
+        if timeout is None:
+            fb_timeout = _fallback_entry_timeout(task, effective_provider or "")
+            if fb_timeout is not None:
+                effective_timeout = fb_timeout
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
     # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
     no_progress_timeout = (
@@ -7439,7 +7640,9 @@ def _prepare_aux_request(
         compression_config = _get_auxiliary_task_config("compression") if task == "compression" else {}
         _, effective_extra_body = _compression_fast_lane_controls(
             task, actual_provider=request_provider, actual_model=final_model,
-            requested_provider=provider, requested_model=model, route_config=compression_config,
+            requested_provider=active_fb_entry.get("provider") if active_fb_entry else provider,
+            requested_model=active_fb_entry.get("model") if active_fb_entry else model,
+            route_config=active_fb_entry if active_fb_entry is not None else compression_config,
             leak_guard_config=compression_config, max_tokens=max_tokens,
             extra_body=effective_extra_body,
         )
@@ -7484,6 +7687,7 @@ class _LadderStep(NamedTuple):
 _FALLBACK_REASONS: Tuple[Tuple[Callable[[Exception], bool], str], ...] = (
     (_is_auth_error, "auth error"), (_is_payment_error, "payment error"),
     (_is_rate_limit_error, "rate limit"), (_is_model_incompatible_error, "model incompatible with route"),
+    (_is_content_policy_error, "content policy blocked"),
     (_is_invalid_aux_response_error, "invalid provider response"),
     # A status-less in-stream ``error`` event (SSE committed 200) is a route failure (#101538).
     (_is_statusless_structured_provider_error, "structured provider error"),
@@ -7529,13 +7733,22 @@ def _credential_rung_accepts(exc: Exception) -> bool:
 
 
 # Immutable route context shared by the recovery rungs.
-_LadderRoute = NamedTuple("_LadderRoute", [
-    ("client", Any), ("task", Optional[str]), ("tag", str), ("async_mode", bool), ("base_info", str),
-    ("resolved_provider", str), ("resolved_model", Optional[str]), ("resolved_base_url", Optional[str]),
-    ("resolved_api_key", Optional[str]), ("resolved_api_mode", Optional[str]),
-    ("final_model", Optional[str]), ("main_runtime", Optional[Dict[str, Any]]),
-    ("route_info", Optional[Dict[str, str]]), ("timeout", Optional[float]),
-])
+class _LadderRoute(NamedTuple):
+    client: Any
+    task: Optional[str]
+    tag: str
+    async_mode: bool
+    base_info: str
+    resolved_provider: str
+    resolved_model: Optional[str]
+    resolved_base_url: Optional[str]
+    resolved_api_key: Optional[str]
+    resolved_api_mode: Optional[str]
+    final_model: Optional[str]
+    main_runtime: Optional[Dict[str, Any]]
+    route_info: Optional[Dict[str, str]]
+    timeout: Optional[float]
+    request_provider: str = ""
 
 
 def _without_temperature(kwargs: dict) -> Optional[dict]:
@@ -7611,9 +7824,10 @@ def _ladder_parameter_rungs(
             _LadderStep("call", (client, retry_kwargs)), _param_rung_accepts)
         if first_err is None:
             if remember is not None:
-                # Same key _build_call_kwargs looks up (base_info or resolved_base_url), so the
-                # memory hits when the client exposes no base_url but the task resolved one.
-                remember(route.resolved_provider, route.base_info or route.resolved_base_url,
+                # Same key _build_call_kwargs looks up (request_provider + base_info/resolved_base_url), so the
+                # memory hits on the exact Studio scope route and profile without cross-contaminating siblings.
+                remember(route.request_provider or route.resolved_provider,
+                         route.base_info or route.resolved_base_url,
                          kwargs, rejection)
             return resp, None, retry_kwargs
         kwargs = retry_kwargs
@@ -7851,6 +8065,9 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
             task_chain_only=explicit_auth_with_task_chain)
     # All fallback layers exhausted — one user-visible warning, then re-raise.
+    primary_ttl = fallback_candidate_quarantine_ttl(reason)
+    if primary_ttl is not None and not is_auto:
+        _mark_provider_unhealthy(resolved_provider, ttl=primary_ttl, base_url=route.base_info, reason=reason)
     logger.warning("Auxiliary %s%s: %s on %s and all fallbacks exhausted "
                    # All fallback layers exhausted — emit a single user-visible warning so the operator
                    # knows aux task is about to fail. (#26882) The error itself is re-raised below.
@@ -7866,6 +8083,7 @@ def _aux_recovery_ladder(
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], final_model: Optional[str], max_tokens: Optional[int],
     main_runtime: Optional[Dict[str, Any]], route_info: Optional[Dict[str, str]],
+    request_provider: str = "",
 ):
     """Ordered recovery rungs after the primary request failed (generator): parameter
     strips → Nous heal/refresh → credential refresh/pool rotation → provider fallback.
@@ -7875,7 +8093,7 @@ def _aux_recovery_ladder(
     route = _LadderRoute(
         client, task, tag, async_mode, base_info, resolved_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
-        kwargs.get("timeout"))
+        kwargs.get("timeout"), request_provider or resolved_provider)
     resp, first_err, kwargs = yield from _ladder_parameter_rungs(first_err, route, kwargs, max_tokens)
     if first_err is None:
         return resp
@@ -8052,6 +8270,9 @@ def _should_retry_same_provider(task: Optional[str], exc: Exception, tag: str) -
     to fallback."""
     if not _is_transient_transport_error(exc):
         return False
+    # A task-level zero applies to both wires (the async path retries once without reading a count).
+    if _task_transient_retries(task) == 0:
+        return False
     if _should_skip_same_provider_retry(task, exc):
         logger.info("Auxiliary %s%s: timeout on the critical path; "
                     "skipping same-provider retry and falling back: %s", task, tag, exc)
@@ -8082,7 +8303,46 @@ def _start_recovery_ladder(
         resolved_model=req.resolved_model, resolved_base_url=req.resolved_base_url,
         resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
         final_model=req.final_model, max_tokens=retry_kwargs["max_tokens"],
-        main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
+        main_runtime=retry_kwargs["main_runtime"], route_info=route_info,
+        request_provider=req.request_provider)
+
+
+def _rebuild_poisoned_request(
+    req: _PreparedAuxRequest, retry_kwargs: Dict[str, Any], *, async_mode: bool,
+) -> _PreparedAuxRequest:
+    """驱逐已关闭/失效的缓存实例并按首发已选定的有效接入、端点、模型与任务配置重建连接（跨接入切换交由回退阶梯决定）。"""
+    _evict_cached_client_instance(req.client)
+    effective_concrete = _fallback_provider_from_label(req.request_provider)
+    target_provider = (
+        effective_concrete
+        if effective_concrete and effective_concrete.lower() not in {"", "auto", "main"}
+        else req.resolved_provider
+    )
+    pinned_retry_kwargs = dict(retry_kwargs)
+    if not pinned_retry_kwargs.get("resolved_base_url") and req.base_info and (
+        target_provider.lower() == "custom" or _routes_to_custom_endpoint(target_provider.lower())
+    ):
+        pinned_retry_kwargs["resolved_base_url"] = req.base_info
+    rebuilt_client, rebuilt_kwargs = _prepare_same_provider_retry(
+        resolved_provider=target_provider,
+        resolved_model=req.final_model or req.resolved_model,
+        async_mode=async_mode,
+        **pinned_retry_kwargs,
+    )
+    rebuilt_provider = _effective_provider_for_client(rebuilt_client, target_provider) or req.request_provider
+    rebuilt_base = (
+        str(getattr(rebuilt_client, "base_url", "") or "")
+        if async_mode
+        else str(getattr(rebuilt_client, "base_url", pinned_retry_kwargs.get("resolved_base_url")) or "")
+    )
+    rebuilt_model = str(rebuilt_kwargs.get("model") or "") or req.final_model
+    return req._replace(
+        client=rebuilt_client,
+        final_model=rebuilt_model,
+        kwargs=rebuilt_kwargs,
+        request_provider=rebuilt_provider,
+        base_info=rebuilt_base,
+    )
 
 
 def _call_llm_impl(
@@ -8150,7 +8410,8 @@ def _call_llm_impl(
         except Exception as transient_err:
             if not _should_retry_same_provider(task, transient_err, ""):
                 raise
-            _max_transient_retries = _transient_retry_count()
+            _task_retries = _task_transient_retries(task)
+            _max_transient_retries = _transient_retry_count() if _task_retries is None else _task_retries
             _last_transient = transient_err
             for _attempt in range(1, _max_transient_retries + 1):
                 _backoff = min(_TRANSIENT_RETRY_BACKOFF_BASE * (2.0 ** (_attempt - 1)), 8.0)
@@ -8159,13 +8420,19 @@ def _call_llm_impl(
                             task or "call", _attempt, _max_transient_retries, _backoff, _last_transient)
                 time.sleep(_backoff)
                 try:
-                    return _primary()
+                    if _is_client_transport_poisoned(client):
+                        req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=False)
+                        client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+                    return _primary(provider=request_provider, base_url=req.base_info)
                 except Exception as retry_transient:
                     if not _is_transient_transport_error(retry_transient):
                         raise
                     _last_transient = retry_transient
             raise _last_transient
     except Exception as first_err:
+        if _is_client_transport_poisoned(req.client):
+            with contextlib.suppress(Exception):
+                req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=False)
         def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
             if kind == "call":
@@ -8310,8 +8577,17 @@ async def _async_call_llm_impl(
                 raise
             logger.info("Auxiliary %s (async): transient transport error; retrying "
                         "once on the same provider before fallback: %s", task or "call", transient_err)
-            return await _primary()
+            if _is_client_transport_poisoned(client):
+                req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=True)
+                client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+                _force_stream_async = _provider_requires_stream(
+                    request_provider, req.base_info or req.resolved_base_url,
+                )
+            return await _primary(provider=request_provider, base_url=req.base_info)
     except Exception as first_err:
+        if _is_client_transport_poisoned(req.client):
+            with contextlib.suppress(Exception):
+                req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=True)
         async def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
             if kind == "call":

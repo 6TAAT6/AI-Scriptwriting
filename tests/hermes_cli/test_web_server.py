@@ -401,9 +401,15 @@ class TestWebServerEndpoints:
 
         legacy = sqlite3.connect(str(db_path))
         try:
-            # SQLite refuses DROP COLUMN while an index references the
-            # column; a pre-column legacy store has neither.
+            # SQLite refuses DROP COLUMN while an index or trigger references the
+            # column; a pre-column legacy store has none of them.
             legacy.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_list_order")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_pinned_list")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_active_open")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_raw_insert")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_ts_update")
+            legacy.execute("DROP TRIGGER IF EXISTS sessions_list_activity_raw_update")
             legacy.execute(f"ALTER TABLE sessions DROP COLUMN {missing_column}")
             legacy.commit()
         finally:
@@ -451,6 +457,12 @@ class TestWebServerEndpoints:
         legacy = sqlite3.connect(str(db_path))
         try:
             legacy.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_list_order")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_pinned_list")
+            legacy.execute("DROP INDEX IF EXISTS idx_sessions_active_open")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_raw_insert")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_ts_update")
+            legacy.execute("DROP TRIGGER IF EXISTS sessions_list_activity_raw_update")
             legacy.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
             legacy.commit()
         finally:
@@ -2776,6 +2788,8 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             "offset": 0,
             "order": "latest",
             "returned": 500,
+            "has_more": True,
+            "next_offset": 500,
         }
         assert len(payload["messages"]) == 500
         assert payload["messages"][0]["content"] == "msg 1"

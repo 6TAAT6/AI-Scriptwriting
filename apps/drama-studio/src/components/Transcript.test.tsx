@@ -82,7 +82,7 @@ test('上翻记录后主动发送会回到底部并跟随回复，再次上翻�
   act(() => workspace.conversation.set(reduceEvent(workspace.conversation.get(), {
     type: 'message.delta', session_id: 'runtime', payload: { text: '新的一幕正在展开。' }
   })))
-  expect(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight).toBe(0)
+  await waitFor(() => expect(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight).toBe(0))
   scroll.scrollTop = 180; fireEvent.scroll(scroll)
   height = 3600
   act(() => workspace.conversation.set(reduceEvent(workspace.conversation.get(), {
@@ -510,4 +510,77 @@ test('历史宿主核验尾注隐藏但角色台词和真实修改说明保留�
   expect(text).not.toContain('313')
   expect(text).not.toContain('正在修订')
   expect(text).not.toContain('已修改上方正文')
+})
+
+test('超长历史对话首屏仅挂载最近批次，支持中段滚动高亮、连续展开锚定及对话目录定位聚焦', () => {
+  const rafQueue: FrameRequestCallback[] = []
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { rafQueue.push(cb); return rafQueue.length })
+  vi.stubGlobal('cancelAnimationFrame', () => {})
+  const flushRaf = () => {
+    act(() => {
+      while (rafQueue.length) rafQueue.shift()!(performance.now())
+    })
+  }
+  try {
+    const messages = Array.from({ length: 80 }, (_, index) => ([
+      { row_id: index * 2 + 1, role: 'user' as const, content: `第${index + 1}轮创作请求锚点` },
+      { row_id: index * 2 + 2, role: 'assistant' as const, content: `第${index + 1}轮助手答复正文` }
+    ])).flat()
+    workspace.conversation.set({ runtimeId: 'long-runtime', running: false, error: '', entries: historyEntries(messages) })
+    const { container } = render(<Transcript />)
+    flushRaf()
+
+    // 首屏仅渲染最近 60 个块（即后 30 轮：第 51..80 轮），第 1 轮暂不挂载 DOM，顶部显示展开栏。
+    expect(visibleText()).toContain('第80轮助手答复正文')
+    expect(visibleText()).not.toContain('第1轮助手答复正文')
+    expect(screen.getByRole('region', { name: '更早的对话记录' })).toBeTruthy()
+
+    const scrollEl = container.querySelector('.transcript-scroll') as HTMLDivElement
+    expect(scrollEl).toBeTruthy()
+    const scrollToSpy = vi.fn(({ top }: { top: number }) => { scrollEl.scrollTop = top })
+    scrollEl.scrollTo = scrollToSpy as unknown as typeof scrollEl.scrollTo
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, value: 4000 })
+    scrollEl.scrollTop = 1200
+    scrollEl.getBoundingClientRect = () => ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) })
+
+    // 为已挂载的第 51..80 轮设置视口坐标，使第 60 轮位于阈值上方、第 61 轮位于阈值下方（且未滚动到底部）。
+    const bindAnchorLayout = (offsetShift = 0) => {
+      const anchors = Array.from(scrollEl.querySelectorAll<HTMLElement>('[data-conversation-anchor]'))
+      anchors.forEach(el => {
+        const idNum = Number(el.dataset.conversationAnchor)
+        const roundIndex = (idNum - 1) / 2 // 0..79 -> round 1..80
+        const top = 172 + (roundIndex - 59) * 120 + offsetShift
+        el.getBoundingClientRect = () => ({ top, bottom: top + 60, left: 0, right: 700, width: 700, height: 60, x: 0, y: top, toJSON: () => ({}) })
+      })
+    }
+    bindAnchorLayout()
+    fireEvent.scroll(scrollEl)
+    flushRaf()
+
+    const tick60 = screen.getByRole('button', { name: /跳转到第 60 轮/ })
+    const tick1 = screen.getByRole('button', { name: /跳转到第 1 轮/ })
+    expect(tick60.getAttribute('aria-current')).toBe('location')
+    expect(tick1.getAttribute('aria-current')).toBeNull()
+
+    // 连续点击「查看更早」展开前序批次：保持原可见首条消息的视口相对偏移，且重建锚点索引支持新挂载轮次高亮。
+    const earlierBtn = screen.getByRole('button', { name: /查看更早的/ })
+    fireEvent.click(earlierBtn)
+    bindAnchorLayout()
+    flushRaf()
+    const anchorsAfterFirstExpand = scrollEl.querySelectorAll('[data-conversation-anchor]')
+    expect(anchorsAfterFirstExpand.length).toBe(60) // 第 21..80 轮已挂载
+
+    // 点击尚未挂载的第 5 轮目录刻度：挂载后自动滚动定位、设置焦点并高亮第 5 轮。
+    const tick5 = screen.getByRole('button', { name: /跳转到第 5 轮/ })
+    fireEvent.click(tick5)
+    const round5Anchor = scrollEl.querySelector<HTMLElement>('[data-conversation-anchor="9"]')
+    expect(round5Anchor).toBeTruthy()
+    expect(visibleText()).toContain('第5轮助手答复正文')
+    expect(document.activeElement).toBe(round5Anchor)
+    expect(tick5.getAttribute('aria-current')).toBe('location')
+    expect(scrollToSpy).toHaveBeenCalled()
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

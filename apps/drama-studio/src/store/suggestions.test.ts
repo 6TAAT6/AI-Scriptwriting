@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from 'vitest'
+import { beforeEach, expect, test, vi } from 'vitest'
 import { Workspace, type WorkspaceApi } from './workspace'
 import { availableSuggestions } from '../lib/suggestions'
 import { CAPABILITIES } from '../lib/capabilities'
@@ -26,7 +26,7 @@ test('点击建议经普通消息链路只提交一次，正文保留完整建�
   }) as WorkspaceApi['rpc'])
   const choice = availableSuggestions(local.conversation.get())!.suggestions[0]
   const pending = local.sendSuggestedReply('reply', choice.prompt)
-  await Promise.resolve(); await Promise.resolve()
+  await vi.waitFor(() => expect(sent).toHaveLength(1))
   expect(await local.sendSuggestedReply('reply', choice.prompt)).toBe(false)
   expect(sent).toHaveLength(1)
   expect(sent[0].endsWith(choice.prompt)).toBe(true)

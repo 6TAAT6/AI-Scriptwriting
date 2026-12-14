@@ -30,6 +30,6 @@
 
 原始方法及MIT许可：
 
-- `upstream/autopunk-media-skills/skills/translation-localization/cultural-adaptation-brief/source-SKILL.md`
-- `upstream/autopunk-media-skills/skills/translation/localization/regional-variant-adapter/source-SKILL.md`
-- `upstream/autopunk-media-skills/LICENSE`
+- `references/upstream/autopunk-media-skills/skills/translation-localization/cultural-adaptation-brief/source-SKILL.md`
+- `references/upstream/autopunk-media-skills/skills/translation/localization/regional-variant-adapter/source-SKILL.md`
+- `references/upstream/autopunk-media-skills/LICENSE`

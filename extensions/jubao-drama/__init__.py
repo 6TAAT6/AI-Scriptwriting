@@ -18,12 +18,13 @@ from .capability_selection import pre_llm_selection, transform_clarify_result
 from .approvals import ApprovalBridge
 from .documents import export_outline, export_script, read_material
 from .material_pages import material_page
+from .document_evidence import EPISODE_OUTLINE_LENGTH, check_episode_outline_length, episode_outline_scope_error
 from .document_parameters import ReadParameterError, UnsupportedSheetError
 from .document_read_response import bounded_read_response
-from .security import llm_request, restricted, tool_execution
+from .security import OutsideAccountPath, llm_request, restricted, tool_execution
 from . import document_execution_control as execution_control
 from . import requirement_control
-from . import context_hygiene, market, reply_text
+from . import context_hygiene, fanqie_reference, market, reply_text, skill_paths
 from . import tool_scope
 from .bible_approvals import BibleApprovalBridge
 from .capsule import CreativeCapsule
@@ -85,6 +86,13 @@ def _business_error(tool_name: str, exc: BaseException, *, retryable: bool | Non
         reason = "file_not_found"
         action = "请根据实际上传回执或当前稿件目录选择已有文件；若尚未上传，请先上传资料。不要猜测文件路径。"
         # 模型可以改用回执中的实际路径；不可重试会让整轮停止，用户只看到“本次操作已暂停”。
+        retryable = True
+    elif isinstance(exc, OutsideAccountPath):
+        # 路径写错（抄错账号目录、读工具缓存等）：访问仍被拒绝，但让模型按回执改正路径，而不是整轮停止。
+        reason = "invalid_tool_arguments"
+        message += "资料路径必须位于本账号的 attachments/ 或 workspace/ 目录内。"
+        action = ("请按用户上传回执或稿件目录原样复制路径后重试，不要改写路径中的任何字符；"
+                  "工具缓存、技能文件和其他账号的文件不能用本工具读取。")
         retryable = True
     elif isinstance(exc, PermissionError):
         reason = "permission_boundary"
@@ -175,11 +183,35 @@ def _project_id(args):
     return project_id
 
 
+def _turn_id(kwargs) -> str:
+    value = str(kwargs.get("turn_id") or "").strip()
+    if value:
+        return value
+    try:
+        from tools.approval_context import _approval_turn_id
+        return str(_approval_turn_id.get() or "").strip()
+    except Exception:
+        return ""
+
+
 def _agent_document_handler(args, **kwargs):
     if not isinstance(args, dict):
         raise ValueError("稿件操作参数必须是对象")
     action = str(args.get("action") or "").strip()
     reviewer = kwargs.pop("_llm", None)
+    outline_length = None
+    if EPISODE_OUTLINE_LENGTH in args:
+        args = dict(args)
+        enabled = args.pop(EPISODE_OUTLINE_LENGTH)
+        if enabled is not False:
+            if (enabled is not True or action not in {"check", "save"} or args.get("kind") != "outline"
+                    or set(args) - {"action", "kind", "name", "content"} or active_agent(_session(kwargs)) != "novel-1-2"):
+                return _json(episode_outline_scope_error("此校验只适用于小说 Agent V1.2 生成的单集细纲。"))
+            outline_length = check_episode_outline_length(
+                args.get("content"), session_id=_session(kwargs), turn_id=_turn_id(kwargs)
+            )
+            if action == "check" or not outline_length["ok"]:
+                return _json(outline_length)
     if action == "check":
         document_id = None
         if args.get("document_id") and not args.get("content"):
@@ -220,8 +252,11 @@ def _agent_document_handler(args, **kwargs):
         )
         if looks_like_receipt:
             raise ReplayedReceiptError("content 看起来是上一次工具回执，不是稿件正文；请提供实际稿件内容和 name")
-    return _json(document_action(args, _session(kwargs), quality_checker=lambda document, session:
-        requirement_control.saved_quality(document, session, reviewer)))
+    result = document_action(args, _session(kwargs), quality_checker=lambda document, session:
+                             requirement_control.saved_quality(document, session, reviewer))
+    if outline_length is not None:
+        result.update({key: value for key, value in outline_length.items() if key.endswith("han_characters")})
+    return _json(result)
 
 
 def _submit_contract():
@@ -492,7 +527,7 @@ def creative_memory_snapshot(session_id, project_id=None):
     bind(session_id, project_id)
     scope = scope_for(session_id)
     return {"ok": True, "scope": scope, "pending_extraction": ledger.extraction_pending(scope),
-            "requirements": ledger.list_requirements(scope, include_inactive=True),
+            "requirements": ledger.list_requirements(scope, include_inactive=True, session_id=session_id),
             "bible": story_bible.list_entries(scope, include_retired=True),
             "categories": {"core": story_bible.CORE, "notes": story_bible.NOTES},
             "requirement_categories": list(ledger.CATEGORIES)}
@@ -558,7 +593,15 @@ def register(ctx):
     capsule = CreativeCapsule(ctx.llm)
     suggester = CoreSuggester(ctx.llm)
     register_skills(ctx)
+    # 静态创作规则在会话初始化时冻结写入系统提示词，避免每轮在用户消息中重复注入破坏前缀缓存。
+    ctx.register_system_prompt_section(
+        "jubao-drama.creative-rules",
+        capsule.system_prompt_rules,
+        position="after_memory",
+        max_chars=4000,
+    )
     ctx.register_hook("on_session_start", lambda **_kwargs: None)
+    ctx.register_hook("pre_api_request", reply_text.pre_api_request)
     ctx.register_hook("post_api_request", reply_text.post_api_request)
     ctx.register_hook("pre_llm_call", context_hygiene.prepare_replay)
     ctx.register_hook("transform_api_messages", context_hygiene.transform_api_messages)
@@ -583,6 +626,7 @@ def register(ctx):
     ctx.register_hook("on_session_end", on_session_end)
     ctx.register_hook("on_session_end", context_hygiene.on_session_end)
     ctx.register_hook("on_session_end", requirement_control.on_session_end)
+    ctx.register_hook("on_session_end", reply_text.on_session_end)
     ctx.register_hook("subagent_stop", on_subagent_stop)
     ctx.register_hook("pre_tool_call", bridge.pre_tool_call)
     ctx.register_hook("pre_tool_call", bible_bridge.pre_tool_call)
@@ -590,7 +634,9 @@ def register(ctx):
     ctx.register_hook("post_approval_response", bible_bridge.post_approval_response)
     ctx.register_middleware("tool_execution", reply_text.tool_execution)
     ctx.register_middleware("tool_execution", tool_execution)
+    ctx.register_middleware("tool_execution", skill_paths.tool_execution)
     ctx.register_middleware("tool_execution", market.tool_execution)
+    ctx.register_middleware("tool_execution", skill_paths.enforce_canonical_boundary)
     ctx.register_middleware("tool_execution", bridge.tool_execution)
     ctx.register_middleware("tool_execution", bible_bridge.tool_execution)
     ctx.register_middleware("llm_request", _execution_llm_request)
@@ -600,6 +646,8 @@ def register(ctx):
     ctx.register_tool("drama_requirements", "jubao_drama", REQUIREMENTS_SCHEMA,
                       _safe_business_result("drama_requirements", requirements_handler),
                       description="查看当前作品的要求清单。", emoji="📌")
+    ctx.register_tool(fanqie_reference.TOOL, "jubao_drama", fanqie_reference.SCHEMA, fanqie_reference.handle,
+                      description="查阅番茄小说公开榜单和书目简介。", emoji="📚")
     ctx.register_tool("drama_rules_read", "jubao_drama", {
         "name": "drama_rules_read", "description": "完整读取剧本创作规则；仅接受固定阶段，不接受文件路径。",
         "parameters": {"type": "object", "additionalProperties": False, "properties": {
@@ -611,7 +659,8 @@ def register(ctx):
             "action": {"type": "string", "enum": ["check", "save", "read", "list", "export"]},
             "kind": {"type": "string", "enum": ["script", "outline", "analysis", "novel", "document", "internal"], "description": "保存类型：剧本正文用 script，大纲用 outline，剧情分析用 analysis，小说用 novel，介绍/档案用 document（默认），内部笔记/状态快照用 internal；内部稿不自动导出。"},
             "name": {"type": "string", "minLength": 1, "description": "action=save 时必填的具体稿件名称"},
-            "from_reply": {"type": "boolean", "description": "action=save/check 时推荐：先在回复中完整写出稿件（用户实时看到），再传 true 保存刚写出的这段正文，不再填写 content。只取发出这次调用的同一条回复里、调用之前已写出的正文：只写一句进度说明就调用会被拒绝，也不会沿用之前回复里的稿件。check 只核验、不产生稿件；同一轮 check 过的正文可直接 save(from_reply=true) 保存，不必重写。"},
+            EPISODE_OUTLINE_LENGTH: {"type": "boolean", "description": "仅小说 Agent V1.2 自己生成的单集细纲设为 true。校验时传完整 content；保存时传 from_reply=true，复验刚写出的正文。首行写第3集 章名，仅统计后续正文，需450至600个汉字。手改稿、总纲、正文省略该项。"},
+            "from_reply": {"type": "boolean", "description": "action=save/check 时推荐：先在回复中完整写出稿件（用户实时看到），再传 true 保存刚写出的这段正文，不再填写 content。优先取同一次回复中写出的正文，也可承接同一轮刚流式展示但尚未保存的正文：只写一句进度说明就调用会被拒绝，也不会沿用已保存过的旧稿。check 只核验、不产生稿件；同一轮 check 过的正文可直接 save(from_reply=true) 保存，不必重写。"},
             "content": {"type": "string", "minLength": 1, "description": "仅用于 kind=internal 的内部记录或用户明确要求保存的已有文字；剧本、大纲、小说、分析等用户稿件一律先在回复中写出再用 from_reply=true，不要在这里重复正文。check按真实用户要求核验并保留草稿，不要求选Agent，也不会启用Agent或授予其他稿件操作权限。质量未通过时按缺项在回复中写出修订版再保存，最多两次。"},
             "document_id": {"type": "string", "minLength": 1, "description": "action=read/export 时必填的稿件编号"},
             "start_char": {"type": "integer", "minimum": 0, "description": "read 的起始字符，默认 0；后续读取使用上次返回的 next_start_char。"},

@@ -644,4 +644,149 @@ describe('JsonRpcGatewayClient event-seq tracking + replay resume', () => {
     expect(client.getSeqWatermarks()).toEqual({ s1: 3 })
     client.close()
   })
+
+  it('网络瞬断经由 socket 关闭触发 dropSocket 时保留水位与纪元，重连后正常续流', async () => {
+    const client = makeClient()
+    const observedEpochs: Array<string | undefined> = []
+    client.on('message.delta', event => observedEpochs.push(event.replayEpoch))
+
+    const first = client.connect('ws://x')
+    sockets[0].open()
+    await first
+
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'gateway.ready', payload: { replay_epoch: 'epoch-A' } }
+    })
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'message.delta', session_id: 'session-a', seq: 6 }
+    })
+    expect(client.getSeqWatermarks()).toEqual({ 'session-a': 6 })
+
+    // 模拟真实网络瞬断：底层 socket 触发 close -> dropSocket()，而非主动 close()。
+    sockets[0].close()
+    expect(client.connectionState).toBe('closed')
+    expect(client.getSeqWatermarks()).toEqual({ 'session-a': 6 })
+
+    const second = client.connect('ws://x')
+    sockets[1].open()
+    await second
+
+    await vi.waitFor(() => {
+      const req = sockets[1].lastRequest()
+      expect(req.method).toBe('session.events.since')
+      expect(req.params).toMatchObject({ session_id: 'session-a', last_seen: 6 })
+    })
+
+    const req = sockets[1].lastRequest()
+    sockets[1].serverFrame({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        epoch: 'epoch-A',
+        events: [{ type: 'message.delta', session_id: 'session-a', seq: 7 }],
+        latest_seq: 7,
+        truncated: false
+      }
+    })
+
+    await vi.waitFor(() => {
+      expect(client.getSeqWatermarks()).toEqual({ 'session-a': 7 })
+    })
+    expect(observedEpochs).toEqual(['epoch-A', 'epoch-A'])
+    client.close()
+  })
+
+  it('主动 close() 彻底清空 lastSeenSeq、replayEpoch 与在途重放，切号重连后不串发旧会话续流', async () => {
+    const client = makeClient()
+    const observed: Array<{ sid?: string; seq?: number; epoch?: string }> = []
+    client.on('message.delta', event => {
+      observed.push({ sid: event.session_id, seq: event.seq, epoch: event.replayEpoch })
+    })
+
+    const first = client.connect('ws://x')
+    sockets[0].open()
+    await first
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'gateway.ready', payload: { replay_epoch: 'epoch-A' } }
+    })
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'message.delta', session_id: 'account-a-session', seq: 12 }
+    })
+    expect(client.getSeqWatermarks()).toEqual({ 'account-a-session': 12 })
+
+    // 主动关闭（登出/切号）：必须立刻清空水位与纪元，不再保留旧会话屏障。
+    client.close()
+    expect(client.getSeqWatermarks()).toEqual({})
+    expect(client.sessionReplayBarrier('account-a-session')).toBeUndefined()
+
+    // 同进程切号重连：绝不发送上一账号的 session.events.since。
+    const second = client.connect('ws://x')
+    sockets[1].open()
+    await second
+    await Promise.resolve()
+    expect(sockets[1].sent).toHaveLength(0)
+
+    // 新连接尚未收到新 gateway.ready 前的事件不得携带旧账号 epoch-A。
+    sockets[1].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'message.delta', session_id: 'account-b-session', seq: 1 }
+    })
+    expect(observed.at(-1)).toEqual({ sid: 'account-b-session', seq: 1, epoch: undefined })
+
+    // 随后新账号后端下发 epoch-B 时，因旧 epoch 已清空，不得误判“后端重启”而清掉新账号水位。
+    sockets[1].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'gateway.ready', payload: { replay_epoch: 'epoch-B' } }
+    })
+    expect(client.getSeqWatermarks()).toEqual({ 'account-b-session': 1 })
+    sockets[1].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'message.delta', session_id: 'account-b-session', seq: 2 }
+    })
+    expect(observed.at(-1)).toEqual({ sid: 'account-b-session', seq: 2, epoch: 'epoch-B' })
+    client.close()
+  })
+
+  it('底层 socket 已先断线后再主动 close()，依然清空残留水位与纪元', async () => {
+    const client = makeClient()
+
+    const first = client.connect('ws://x')
+    sockets[0].open()
+    await first
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'gateway.ready', payload: { replay_epoch: 'epoch-A' } }
+    })
+    sockets[0].serverFrame({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { type: 'message.delta', session_id: 'stale-session', seq: 9 }
+    })
+
+    // 先发生网络断线（socket 置空，但瞬断保留水位），随后用户登出触发 close()。
+    sockets[0].close()
+    expect(client.getSeqWatermarks()).toEqual({ 'stale-session': 9 })
+
+    client.close()
+    expect(client.getSeqWatermarks()).toEqual({})
+
+    const second = client.connect('ws://x')
+    sockets[1].open()
+    await second
+    await Promise.resolve()
+    expect(sockets[1].sent).toHaveLength(0)
+    client.close()
+  })
 })

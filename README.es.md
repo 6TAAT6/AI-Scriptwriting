@@ -2,7 +2,7 @@
   <img src="assets/banner.png" alt="Hermes Agent" width="100%">
 </p>
 
-> 巨豹智能体正式版源码快照为 `20261123-agent22-length-formal`，工作区版本为 `2.6.4`。产品工作区说明和正式版能力请查看 [README.md](README.md)。
+> 巨豹智能体正式版源码快照为 `20261210-v2.8.3-r1-formal`，工作区版本为 `2.8.3`。产品工作区说明和正式版能力请查看 [README.md](README.md)。
 
 
 # Hermes Agent ☤

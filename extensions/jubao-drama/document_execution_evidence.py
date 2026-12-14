@@ -221,7 +221,8 @@ def record(plan, tool_name, args, result, status='ok'):
     if isinstance(result, str):
         try: result = json.loads(result)
         except ValueError: return plan
-    if not isinstance(args, dict) or not isinstance(result, dict) or result.get('ok') is not True:
+    # 导出失败时 ok 为 false，但正文已入库（saved），保存这一步的执行证据照常记录。
+    if not isinstance(args, dict) or not isinstance(result, dict) or result.get('ok') is not True and result.get('saved') is not True:
         return plan
     comparison=plan.get('comparison')
     if comparison and args.get('action')=='read' and args.get('document_id')==comparison['previous']['id']:

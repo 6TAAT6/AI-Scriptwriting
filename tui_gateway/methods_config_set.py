@@ -19,16 +19,17 @@ _profile_scoped = _registry.profile_scoped
 
 def _write_display_sections(*, sections=None, drop_sections=(), **display_fields) -> None:
     """Persist ``display.<field>`` + ``display.sections`` edits via the raw (uncached) write-back."""
-    cfg = _load_cfg_raw()
-    display = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
-    cur = display.get("sections") if isinstance(display.get("sections"), dict) else {}
-    display.update(display_fields)
-    cur.update(sections or {})
-    for name in drop_sections:
-        cur.pop(name, None)
-    display["sections"] = cur
-    cfg["display"] = display
-    _save_cfg(cfg)
+    with _profile_cfg_write_lock():
+        cfg = _load_cfg_raw()
+        display = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+        cur = display.get("sections") if isinstance(display.get("sections"), dict) else {}
+        display.update(display_fields)
+        cur.update(sections or {})
+        for name in drop_sections:
+            cur.pop(name, None)
+        display["sections"] = cur
+        cfg["display"] = display
+        _save_cfg(cfg)
 
 
 def _emit_session_info(sid: str, session: dict) -> None:
@@ -124,8 +125,15 @@ def _set_model(rid, params, key, value, session):
         # turn) on the old model: checkmark shows the pick, requests keep the old
         # model. The stash crosses the boundary in the turn frame and the child's
         # turn thread applies it (_apply_pending_model_switch).
-        if session.get("running") or session.get("_compute_host_active"):
-            return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
+        with session.setdefault("history_lock", threading.Lock()):
+            if session.get("_closing") or session.get("_finalized"):
+                return _err(rid, 4001, "session is no longer active; resume to continue")
+            if sid:
+                with _sessions_lock:
+                    if _sessions.get(sid) is not session:
+                        return _err(rid, 4001, "session is no longer active; resume to continue")
+            if session.get("running") or session.get("_compute_host_active"):
+                return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
         explicit_provider = parsed_flags.explicit_provider
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
@@ -137,15 +145,46 @@ def _set_model(rid, params, key, value, session):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        # 恢复记录或已启动的初始化仍持有旧模型，先完成构建再切换，避免覆盖新选择。
-        building_saved_runtime = session.get("resume_runtime_overrides") or session.get("agent_build_started")
-        if session.get("agent") is None and not failed_agent_init and (not explicit_provider.strip() or building_saved_runtime):
+        # 若后台初始化尚未启动且已明确指定目标供应商，取消旧预热并推进调度代次，避免已唤醒定时器挂接旧参数。
+        build_already_started = False
+        if session.get("agent") is None and not failed_agent_init:
+            with session.setdefault("agent_build_lock", threading.Lock()):
+                session["_prewarm_gen"] = int(session.get("_prewarm_gen") or 0) + 1
+                prewarm_timer = session.pop("_prewarm_timer", None)
+                if prewarm_timer is not None:
+                    prewarm_timer.cancel()
+                build_already_started = bool(session.get("agent_build_started"))
+        if session.get("agent") is None and not failed_agent_init and (
+            not explicit_provider.strip() or session.get("resume_runtime_overrides") or build_already_started
+        ):
             _start_agent_build(sid, session)
             if init_err := _cfgset_await_agent(session, rid):
                 return init_err
-        with _session_profile_runtime_scope(session):
-            result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
-                                         parsed_flags=parsed_flags)
+        for _attempt in range(2):
+            with _session_profile_runtime_scope(session):
+                result = _apply_model_switch(
+                    sid, session, value, confirm_expensive_model=confirmed,
+                    parsed_flags=parsed_flags, enforce_idle=True,
+                )
+            if result.get("_session_replaced"):
+                return _err(rid, 4001, "session is no longer active; resume to continue")
+            if result.get("_defer_to_pending"):
+                with session.setdefault("history_lock", threading.Lock()):
+                    if session.get("_closing") or session.get("_finalized"):
+                        return _err(rid, 4001, "session is no longer active; resume to continue")
+                    if sid:
+                        with _sessions_lock:
+                            if _sessions.get(sid) is not session:
+                                return _err(rid, 4001, "session is no longer active; resume to continue")
+                    return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
+            if result.get("_await_started_build"):
+                if init_err := _cfgset_await_agent(session, rid):
+                    return init_err
+                continue
+            break
+        if session.get("agent") is None and not failed_agent_init and not result.get("confirm_required"):
+            session.pop("model_selection_error", None)
+            _schedule_agent_build(sid)
         if failed_agent_init and not result.get("confirm_required"):
             _restart_completed_failed_agent_build(sid, session, failed_ready)
             if init_err := _cfgset_await_agent(session, rid):
@@ -169,8 +208,11 @@ def _set_model(rid, params, key, value, session):
     # 拒绝只有请求值的确认；此前这种确认会让选择器显示新模型，但工作进程仍使用旧模型。
     extra = {}
     if not result.get("confirm_required"):
-        with contextlib.suppress(Exception):
-            extra["info"] = _session_info(session.get("agent"), session)
+        if isinstance(result.get("_emitted_info"), dict):
+            extra["info"] = result["_emitted_info"]
+        else:
+            with contextlib.suppress(Exception):
+                extra["info"] = _session_info(session.get("agent"), session)
     return _kv(rid, key, result["value"], warning=result["warning"],
                confirm_required=result.get("confirm_required", False),
                confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"),
@@ -335,18 +377,36 @@ def _set_reasoning(rid, params, key, value, session):
     if scope == "global" or session is None:
         _write_config_key("agent.reasoning_effort", arg)
         if session is not None:
-            # /new is a full conversation boundary: session-scoped runtime overrides (/model, /reasoning,
-            # /fast) do NOT carry forward — the fresh agent re-derives model/provider, reasoning, and
-            # service tier from config.yaml (#48055, #23131). Session pins are cleared below so a rebuild
-            # can't resurrect them. (Global process state is still never touched — see the
-            # cross-session-contamination note in _apply_model_switch.)
-            session.pop("create_reasoning_override", None)
+            with session.setdefault("history_lock", threading.Lock()), session.setdefault("agent_build_lock", threading.Lock()):
+                if not (session.get("_closing") or session.get("_finalized")):
+                    session.pop("create_reasoning_override", None)
+                    if session.get("agent") is not None:
+                        session["agent"].reasoning_config = parsed
+                        _persist_live_session_runtime(session)
+                        _emit_session_info(params.get("session_id", ""), session)
     else:  # session-scoped like the gateway's `/reasoning <level>`; a menu pick must not rewrite the global
-        session["create_reasoning_override"] = parsed
-    if session and session.get("agent") is not None:
-        session["agent"].reasoning_config = parsed
-        _persist_live_session_runtime(session)
-        _emit_session_info(params.get("session_id", ""), session)
+        sid = params.get("session_id", "")
+        with session.setdefault("history_lock", threading.Lock()), session.setdefault("agent_build_lock", threading.Lock()):
+            if session.get("_closing") or session.get("_finalized"):
+                return _err(rid, 4001, "session is no longer active; resume to continue")
+            if sid:
+                with _sessions_lock:
+                    if _sessions.get(sid) is not session:
+                        return _err(rid, 4001, "session is no longer active; resume to continue")
+            session["create_reasoning_override"] = parsed
+            if isinstance(session.get("resume_runtime_overrides"), dict):
+                session["resume_runtime_overrides"] = {
+                    **session["resume_runtime_overrides"],
+                    "reasoning_config_override": parsed,
+                }
+            if session.get("agent") is not None:
+                session["agent"].reasoning_config = parsed
+                _persist_live_session_runtime(session)
+                _emit_session_info(sid, session)
+            elif session.get("model_override"):
+                _persist_deferred_session_runtime(session)
+                if sid:
+                    _emit("session.info", sid, _session_info(None, session))
     return _kv(rid, key, arg)
 
 
@@ -445,21 +505,23 @@ def _set_cwd(rid, params, key, value, session):
 
 @_cfgset_guarded
 def _set_prompt(rid, params, key, value, session):
-    cfg = _load_cfg_raw()  # write-back round-trip
-    if value == "clear":
-        cfg.pop("custom_prompt", None)
-    else:
-        cfg["custom_prompt"] = value
-    _save_cfg(cfg)
+    with _profile_cfg_write_lock():
+        cfg = _load_cfg_raw()  # write-back round-trip
+        if value == "clear":
+            cfg.pop("custom_prompt", None)
+        else:
+            cfg["custom_prompt"] = value
+        _save_cfg(cfg)
     return _kv(rid, key, "" if value == "clear" else value)
 
 
 @_cfgset_guarded
 def _set_personality(rid, params, key, value, session):
-    pname, new_prompt = _validate_personality(str(value or ""), _load_cfg_raw())
-    # Persists via hermes_cli.personality (single owner), never the user-owned system prompt.
-    from hermes_cli.personality import persist_personality
-    persist_personality(pname)
+    with _profile_cfg_write_lock():
+        pname, new_prompt = _validate_personality(str(value or ""), _load_cfg_raw())
+        # Persists via hermes_cli.personality (single owner), never the user-owned system prompt.
+        from hermes_cli.personality import persist_personality
+        persist_personality(pname)
     history_reset, info = _apply_personality_to_session(params.get("session_id", ""), session, new_prompt, pname)
     return _kv(rid, key, str(value or "none"), history_reset=history_reset,
                **({"info": info} if info is not None else {}))

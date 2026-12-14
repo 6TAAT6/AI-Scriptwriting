@@ -88,7 +88,15 @@ export function SelectMenu({ label, value, options, onChange, placeholder = '请
     return () => document.removeEventListener('pointerdown', outside)
   }, [open])
   useEffect(() => {
-    if (open) document.getElementById(`${id}-option-${activeIndex}`)?.scrollIntoView?.({ block: 'nearest' })
+    if (!open) return
+    const option = document.getElementById(`${id}-option-${activeIndex}`)
+    const list = document.getElementById(`${id}-list`)
+    if (!option || !list) return
+    // 仅滚动菜单内部列表容器，避免向视口或外层工作区冒泡滚动。
+    const listRect = list.getBoundingClientRect()
+    const optionRect = option.getBoundingClientRect()
+    if (optionRect.top < listRect.top) list.scrollTop -= listRect.top - optionRect.top
+    else if (optionRect.bottom > listRect.bottom) list.scrollTop += optionRect.bottom - listRect.bottom
   }, [open, activeIndex, id])
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -110,7 +118,7 @@ export function SelectMenu({ label, value, options, onChange, placeholder = '请
       onKeyDown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (!open) show() } }}>
       {leading}<span key={value} className="select-menu-value">{selected?.label || placeholder}</span>{selected?.badge && <small className="select-menu-badge" aria-hidden="true">{selected.badge}</small>}<ChevronDown className="select-menu-chevron" size={13} />
     </button>
-    {createPortal(<div ref={panel} hidden={!open} inert={!open} aria-hidden={!open} className={`select-menu-panel ${searchLabel ? 'is-searchable' : ''}`} style={position} onKeyDown={onKeyDown}>
+    {open && createPortal(<div ref={panel} className={`select-menu-panel ${searchLabel ? 'is-searchable' : ''}`} style={position} onKeyDown={onKeyDown}>
       <div className="select-menu-heading"><strong>{label}</strong><span>{filtered.length} 项</span></div>
       {searchLabel && <div className="select-menu-search"><Search size={15} /><input ref={search} type="search" aria-label={searchLabel} placeholder="搜索模型或服务…" value={query}
         aria-controls={`${id}-list`} aria-activedescendant={activeIndex >= 0 ? `${id}-option-${activeIndex}` : undefined}

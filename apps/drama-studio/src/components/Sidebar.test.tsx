@@ -364,18 +364,21 @@ test('当前创作与所属项目显示运行圆圈，切走后仍显示并在�
   workspace.activity.bind('live-first', 'first', true)
   display()
   const runningProject = screen.getByRole('button', { name: '选择项目我的剧本' })
-  fireEvent.click(runningProject)
-  fireEvent.click(runningProject)
+  // 展开态运行状态显示在子对话；折叠态卸载子项 DOM 并在项目行聚合显示运行态。
   expect(screen.getByLabelText('剧本创作工作区正在创作')).toBeTruthy()
+  fireEvent.click(runningProject)
+  fireEvent.click(runningProject)
+  expect(screen.queryByLabelText('剧本创作工作区正在创作')).toBeNull()
   expect(screen.getByLabelText('我的剧本中有创作正在进行')).toBeTruthy()
   act(() => workspace.receive({ type: 'message.start', session_id: 'live-first', payload: {} }))
   act(() => workspace.newConversation(null))
-  expect(screen.getByLabelText('剧本创作工作区正在创作')).toBeTruthy()
+  expect(screen.getByLabelText('我的剧本中有创作正在进行')).toBeTruthy()
   act(() => workspace.receive({ type: 'message.complete', session_id: 'live-first', payload: { status: 'complete', text: '完成' } }))
-  await waitFor(() => expect(screen.queryByLabelText('剧本创作工作区正在创作')).toBeNull())
-  expect(screen.queryByLabelText('我的剧本中有创作正在进行')).toBeNull()
-  expect(screen.getByLabelText('剧本创作工作区有新回复')).toBeTruthy()
+  await waitFor(() => expect(screen.queryByLabelText('我的剧本中有创作正在进行')).toBeNull())
   expect(screen.getByLabelText('我的剧本中有新回复')).toBeTruthy()
+  // 重新展开项目后按需挂载子对话并显示未读标记。
+  fireEvent.click(runningProject)
+  expect(screen.getByLabelText('剧本创作工作区有新回复')).toBeTruthy()
 })
 
 test('项目行保留文件夹图标，运行状态单独显示，项目新建对话移入更多菜单', () => {
@@ -442,4 +445,125 @@ test('项目行本身展开收起，不再有单独的小箭头，未读点击�
   fireEvent.click(screen.getByTitle('剧本创作工作区'))
   await waitFor(() => expect(screen.queryByLabelText('剧本创作工作区有新回复')).toBeNull())
   expect(screen.queryByLabelText('我的剧本中有新回复')).toBeNull()
+})
+
+test('后续分页仍在加载时，对话位于 100 条之后的旧项目显示正在读取而非空状态文案', async () => {
+  const olderProject = { id: 'stitch', title: '史迪仔', pinned: false, hidden: false }
+  data.projects = [data.projects[0], olderProject]
+  data.sessions = [
+    ...Array.from({ length: 100 }, (_, i) => ({ id: `recent-${i + 1}`, projectId: 'default' })),
+    { id: 'stitch-188', projectId: 'stitch' }
+  ]
+  $sidebar.set({ ...data, loaded: true, busy: false, error: '' })
+
+  let releasePageTwo!: () => void
+  vi.spyOn(workspace.api, 'rpc').mockImplementation((async (method, params) => {
+    if (method === 'session.active_list') return { sessions: [] }
+    if (method === 'session.list') {
+      const { offset = 0 } = (params ?? {}) as { offset?: number }
+      if (offset === 0) {
+        return {
+          sessions: Array.from({ length: 100 }, (_, i) => ({
+            id: `recent-${i + 1}`,
+            title: `新对话-${i + 1}`,
+            started_at: 1_700_000_000 - i
+          }))
+        }
+      }
+      await new Promise<void>(resolve => { releasePageTwo = resolve })
+      return { sessions: [{ id: 'stitch-188', title: '史迪仔第一集', started_at: 1_699_000_000 }] }
+    }
+    throw new Error('此测试不触发生成')
+  }) as WorkspaceApi['rpc'])
+
+  display()
+  await act(async () => { await workspace.refresh({ background: true }) })
+  const stitchRegion = screen.getByRole('region', { name: '史迪仔' })
+  expect(within(stitchRegion).getByText('正在读取创作记录…')).toBeTruthy()
+  expect(within(stitchRegion).queryByText(/从一段新对话开始/)).toBeNull()
+
+  const recentRegion = screen.getByRole('region', { name: '最近' })
+  expect(within(recentRegion).getByText('正在读取最近对话…')).toBeTruthy()
+
+  // 后续页读取期间输入搜索词：只存在于尾页的对话显示正在读取，而非误报“没有找到匹配的对话”
+  const searchBox = screen.getByRole('textbox', { name: '搜索创作对话' })
+  fireEvent.change(searchBox, { target: { value: '史迪仔第一集' } })
+  expect(within(stitchRegion).getByText('正在读取创作记录…')).toBeTruthy()
+  expect(within(stitchRegion).queryByText('没有找到匹配的对话')).toBeNull()
+  fireEvent.change(searchBox, { target: { value: '' } })
+
+  await waitFor(() => expect(releasePageTwo).toBeTypeOf('function'))
+  await act(async () => { releasePageTwo() })
+  await waitFor(() => expect(within(stitchRegion).getByTitle('史迪仔第一集')).toBeTruthy())
+  expect(within(stitchRegion).queryByText('正在读取创作记录…')).toBeNull()
+})
+
+test('首次完整分页失败时侧栏提示未完全读取，不误报空项目或无匹配，恢复成功后恢复正常空态', async () => {
+  const olderProject = { id: 'stitch', title: '史迪仔', pinned: false, hidden: false }
+  const emptyProject = { id: 'empty-proj', title: '空白新项目', pinned: false, hidden: false }
+  data.projects = [data.projects[0], olderProject, emptyProject]
+  data.sessions = [
+    ...Array.from({ length: 100 }, (_, i) => ({ id: `recent-${i + 1}`, projectId: 'default' })),
+    { id: 'stitch-188', projectId: 'stitch' }
+  ]
+  $sidebar.set({ ...data, loaded: true, busy: false, error: '' })
+
+  let failTail = true
+  vi.spyOn(workspace.api, 'rpc').mockImplementation((async (method, params) => {
+    if (method === 'session.active_list') return { sessions: [] }
+    if (method === 'session.list') {
+      const { offset = 0 } = (params ?? {}) as { offset?: number }
+      if (offset === 0) {
+        return {
+          sessions: Array.from({ length: 100 }, (_, i) => ({
+            id: `recent-${i + 1}`,
+            title: `新对话-${i + 1}`,
+            started_at: 1_700_000_000 - i
+          }))
+        }
+      }
+      if (failTail) throw new Error('尾页读取超时')
+      return { sessions: [{ id: 'stitch-188', title: '史迪仔第一集', started_at: 1_699_000_000 }] }
+    }
+    throw new Error('此测试不触发生成')
+  }) as WorkspaceApi['rpc'])
+
+  display()
+  await act(async () => { await workspace.refresh({ background: true }) })
+  const stitchRegion = screen.getByRole('region', { name: '史迪仔' })
+  const searchBox = screen.getByRole('textbox', { name: '搜索创作对话' })
+  await waitFor(() => expect(within(stitchRegion).getByText('历史记录暂未完全读取，请稍后重试。')).toBeTruthy(), { timeout: 2500 })
+  expect(within(stitchRegion).queryByText(/从一段新对话开始/)).toBeNull()
+
+  fireEvent.change(searchBox, { target: { value: '史迪仔' } })
+  expect(within(stitchRegion).getByText('历史记录暂未完全读取，请稍后重试。')).toBeTruthy()
+  expect(within(stitchRegion).queryByText('没有找到匹配的对话')).toBeNull()
+  fireEvent.change(searchBox, { target: { value: '' } })
+
+  failTail = false
+  await act(async () => { await workspace.refresh() })
+  expect(within(stitchRegion).getByTitle('史迪仔第一集')).toBeTruthy()
+  const emptyRegion = screen.getByRole('region', { name: '空白新项目' })
+  expect(within(emptyRegion).getByText(/从一段新对话开始/)).toBeTruthy()
+  fireEvent.change(searchBox, { target: { value: '完全不存在的标题' } })
+  expect(within(emptyRegion).getByText('没有找到匹配的对话')).toBeTruthy()
+})
+
+test('侧边栏折叠项目不挂载子会话 DOM，展开时按需挂载', () => {
+  data.sessions = [{ id: 'first', projectId: 'default' }, { id: 'second', projectId: 'default' }]
+  $sidebar.set({ ...data, loaded: true, busy: false, error: '' })
+  const { container } = display()
+  const projectBtn = screen.getByRole('button', { name: '选择项目我的剧本' })
+  expect(container.querySelectorAll('.sidebar-project .session-row')).toHaveLength(2)
+
+  // 点击两次收起项目：折叠态彻底卸载子项 DOM，降低长会话侧栏 DOM 节点数量。
+  fireEvent.click(projectBtn)
+  fireEvent.click(projectBtn)
+  expect(projectBtn.getAttribute('aria-expanded')).toBe('false')
+  expect(container.querySelectorAll('.sidebar-project .session-row')).toHaveLength(0)
+
+  // 再次展开按需恢复挂载。
+  fireEvent.click(projectBtn)
+  expect(projectBtn.getAttribute('aria-expanded')).toBe('true')
+  expect(container.querySelectorAll('.sidebar-project .session-row')).toHaveLength(2)
 })

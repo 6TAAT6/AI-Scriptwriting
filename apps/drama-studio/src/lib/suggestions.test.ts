@@ -9,6 +9,25 @@ const choices = [
 ]
 const block = '\n\n```studio-suggestions\n' + JSON.stringify(choices) + '\n```'
 
+test('仅容忍建议卡独立围栏标记末尾多出的一个大于号', () => {
+  const prose = '已整理改编方向。'
+  const source = block.replace('studio-suggestions\n', 'studio-suggestions>\n')
+  const quote = source.trimStart().split('\n').map(line => '> ' + line).join('\n')
+  expect({
+    completed: splitSuggestions(prose + source),
+    streaming: splitSuggestions(prose + source, true),
+    quote: splitSuggestions(quote),
+    repeated: splitSuggestions(prose + source.replace('>\n', '>>\n')).suggestions,
+    malformed: splitSuggestions(prose + source.replace(JSON.stringify(choices), 'NOT_JSON')).suggestions,
+    unclosed: splitSuggestions(prose + source.slice(0, -1)).suggestions
+  }).toEqual({
+    completed: { text: prose, suggestions: choices },
+    streaming: { text: prose, suggestions: [] },
+    quote: { text: quote, suggestions: [] },
+    repeated: [], malformed: [], unclosed: []
+  })
+})
+
 test('新站省略代码围栏的卡片标记仍可展示并解析数字选择', () => {
   const prose = '第4-6集剧本正文已按您的要求更新。'
   const options = [{ label: '写第7—9集剧本正文', prompt: '请继续写第7—9集剧本正文。' },
@@ -163,6 +182,18 @@ test('协议格式轻微偏差与无效单项不会丢掉其他建议，流式�
   expect(splitSuggestions(tolerant).suggestions).toEqual(valid)
   const punctuation = [{ label: '保留原始标点', prompt: '请保留文中的 ,} 和 ,] 标点，不要改动。' }]
   expect(splitSuggestions('正文。\n```studio-suggestions\n' + JSON.stringify(punctuation) + '\n```').suggestions).toEqual(punctuation)
+  const leakedKinds = [
+    { label: '保存 outline 稿件', prompt: '把第1—3章章纲扩充为逐章细纲，保存为新的 outline 稿件。', recommended: true },
+    { label: '写第1章 novel 正文', prompt: '按已批准的第1章章纲写正文，写完后保存为 novel 稿件（from_reply=true）。' },
+    { label: '补齐全书设定（kind=document）', prompt: '为《零点站台》整理开书设定档案（kind=document）：世界观规则与人物卡，保存为 kind="outline" 稿件。' },
+    { label: '导入原书 TXT 并对标 V1', prompt: '请分析我上传的小说 TXT，导出 Word，后续再做去 AI 味。' }
+  ]
+  expect(splitSuggestions('正文。\n```studio-suggestions\n' + JSON.stringify(leakedKinds) + '\n```').suggestions).toEqual([
+    { label: '保存大纲稿件', prompt: '把第1—3章章纲扩充为逐章细纲，保存为新的大纲稿件。', recommended: true },
+    { label: '写第1章章节正文', prompt: '按已批准的第1章章纲写正文，写完后保存为章节正文。' },
+    { label: '补齐全书设定', prompt: '为《零点站台》整理开书设定档案：世界观规则与人物卡，保存为大纲稿件。' },
+    { label: '导入原书 TXT 并对标 V1', prompt: '请分析我上传的小说 TXT，导出 Word，后续再做去 AI 味。' }
+  ])
 })
 
 test('纯文字行动建议生成可操作卡片；回复里没有建议时不补通用卡片', () => {

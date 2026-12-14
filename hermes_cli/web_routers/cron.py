@@ -698,17 +698,20 @@ async def get_cron_delivery_targets(profile: Optional[str] = None):
     inside the profile scope, exactly like the sibling cron routes — otherwise
     the poll raises ``UnscopedSecretError`` on every tick and the dropdown
     silently loses every configured platform."""
-    targets = [{"id": "local", "name": "Local (save only)", "home_target_set": True, "home_env_var": None}]
-    try:
-        from cron.scheduler_delivery import cron_delivery_targets
+    def _load_targets():
+        targets = [{"id": "local", "name": "Local (save only)", "home_target_set": True, "home_env_var": None}]
+        try:
+            from cron.scheduler_delivery import cron_delivery_targets
 
-        with _config_profile_scope(profile):
-            targets.extend(cron_delivery_targets())
-    except HTTPException:
-        raise  # an unknown ?profile= is the scope's 404, not a missing platform list
-    except Exception:
-        _log.exception("GET /api/cron/delivery-targets failed")
-    return {"targets": targets}
+            with _config_profile_scope(profile):
+                targets.extend(cron_delivery_targets())
+        except HTTPException:
+            raise  # an unknown ?profile= is the scope's 404, not a missing platform list
+        except Exception:
+            _log.exception("GET /api/cron/delivery-targets failed")
+        return {"targets": targets}
+
+    return await asyncio.to_thread(_load_targets)
 
 
 @router.put("/api/cron/jobs/{job_id}")
@@ -753,11 +756,13 @@ async def cron_fire_webhook(request: Request):
     token = auth[7:].strip() if auth.startswith("Bearer ") else ""
 
     cfg = await asyncio.to_thread(load_config)
-    claims = get_fire_verifier()(
-        token=token,
-        expected_audience=cfg_get(cfg, "cron", "chronos", "expected_audience", default=""),
-        jwks_or_key=cfg_get(cfg, "cron", "chronos", "nas_jwks_url", default="") or None,
-        issuer=cfg_get(cfg, "cron", "chronos", "portal_url", default="") or None,
+    claims = await asyncio.to_thread(
+        lambda: get_fire_verifier()(
+            token=token,
+            expected_audience=cfg_get(cfg, "cron", "chronos", "expected_audience", default=""),
+            jwks_or_key=cfg_get(cfg, "cron", "chronos", "nas_jwks_url", default="") or None,
+            issuer=cfg_get(cfg, "cron", "chronos", "portal_url", default="") or None,
+        )
     )
     if claims is None:
         return JSONResponse({"error": "invalid fire token"}, status_code=401)
@@ -831,35 +836,38 @@ async def cron_fire_webhook(request: Request):
 async def list_cron_blueprints(profile: Optional[str] = None):
     """Blueprint catalog as form schemas; the ``deliver`` slot's options are
     rewritten from the actually configured gateway platforms."""
-    try:
-        from cron.blueprint_catalog import CATALOG, blueprint_catalog_entry
-
-        deliver_options = None
+    def _load_blueprints():
         try:
-            from cron.scheduler_delivery import cron_delivery_targets
+            from cron.blueprint_catalog import CATALOG, blueprint_catalog_entry
 
-            with _config_profile_scope(profile):
-                platforms = [t["id"] for t in cron_delivery_targets() if t.get("id")]
-            deliver_options = ["origin", "local", *platforms]
+            deliver_options = None
+            try:
+                from cron.scheduler_delivery import cron_delivery_targets
+
+                with _config_profile_scope(profile):
+                    platforms = [t["id"] for t in cron_delivery_targets() if t.get("id")]
+                deliver_options = ["origin", "local", *platforms]
+            except HTTPException:
+                raise  # an unknown ?profile= is the scope's 404, not a reason for static options
+            except Exception:
+                _log.debug("cron_delivery_targets unavailable; using static deliver options", exc_info=True)
+
+            entries = []
+            for r in CATALOG:
+                entry = blueprint_catalog_entry(r)
+                if deliver_options:
+                    for f in entry.get("fields", []):
+                        if f.get("name") == "deliver":
+                            f["options"] = deliver_options
+                entries.append(entry)
+            return {"blueprints": entries}
         except HTTPException:
-            raise  # an unknown ?profile= is the scope's 404, not a reason for static options
-        except Exception:
-            _log.debug("cron_delivery_targets unavailable; using static deliver options", exc_info=True)
+            raise
+        except Exception as e:
+            _log.exception("GET /api/cron/blueprints failed")
+            raise HTTPException(status_code=500, detail=str(e))
 
-        entries = []
-        for r in CATALOG:
-            entry = blueprint_catalog_entry(r)
-            if deliver_options:
-                for f in entry.get("fields", []):
-                    if f.get("name") == "deliver":
-                        f["options"] = deliver_options
-            entries.append(entry)
-        return {"blueprints": entries}
-    except HTTPException:
-        raise
-    except Exception as e:
-        _log.exception("GET /api/cron/blueprints failed")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await asyncio.to_thread(_load_blueprints)
 
 
 @router.post("/api/cron/blueprints/instantiate")

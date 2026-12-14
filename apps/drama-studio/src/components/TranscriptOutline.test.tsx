@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { workspace } from '../store/workspace'
 import type { Entry } from '../lib/transcript'
@@ -33,7 +33,7 @@ test('一轮和超过百轮都保留完整目录，摘要、键盘与切换对�
   expect(screen.queryByRole('tooltip')).toBeNull()
 })
 
-test('从底部平滑定位旧消息时，滚动事件和流式更新均不能抢回底部，主动提交仍恢复跟随', () => {
+test('从底部平滑定位旧消息时，滚动事件和流式更新均不能抢回底部，主动提交仍恢复跟随', async () => {
   const entries: Entry[] = [
     { id: 'first', role: 'user', text: '最初的要求', calls: [] },
     { id: 'answer', role: 'assistant', text: '正在生成正文', pending: true, calls: [] },
@@ -68,7 +68,7 @@ test('从底部平滑定位旧消息时，滚动事件和流式更新均不能�
   act(() => workspace.conversation.set({ ...workspace.conversation.get(), entries: [...workspace.conversation.get().entries,
     { id: 'after-drag', role: 'assistant', text: '拖动滚动条回到底部后继续跟随', pending: true, calls: [] }
   ] }))
-  expect(top).toBe(height - 600)
+  await waitFor(() => expect(top).toBe(height - 600))
   top = 120
   fireEvent.scroll(scroll)
   act(() => workspace.lastSubmissionId.set('new-submission'))

@@ -1142,6 +1142,133 @@ def _merge_user_content(prev_content: Any, cur_content: Any) -> Any:
 _UNMERGEABLE = object()
 
 
+def _merge_wire_assistant_pair(prev: Dict[str, Any], msg: Dict[str, Any]) -> Dict[str, Any]:
+    """在发送副本上合并两条相邻 assistant 消息，绝不修改输入 dict，保留工具调用与思考签名。"""
+    merged = dict(prev)
+    prev_content = prev.get("content")
+    new_content = msg.get("content")
+    if isinstance(prev_content, str) and isinstance(new_content, str):
+        joined = "\n".join(part for part in (prev_content.strip(), new_content.strip()) if part)
+        merged["content"] = joined
+    elif isinstance(prev_content, list) and isinstance(new_content, list):
+        merged["content"] = [*prev_content, *new_content]
+    elif isinstance(prev_content, list) and isinstance(new_content, str) and new_content.strip():
+        merged["content"] = [*prev_content, {"type": "text", "text": new_content}]
+    elif isinstance(prev_content, str) and prev_content.strip() and isinstance(new_content, list):
+        merged["content"] = [{"type": "text", "text": prev_content}, *new_content]
+    elif (not prev_content or (isinstance(prev_content, str) and not prev_content.strip())) and new_content is not None:
+        merged["content"] = list(new_content) if isinstance(new_content, list) else new_content
+
+    prev_calls = prev.get("tool_calls") if isinstance(prev.get("tool_calls"), list) else []
+    new_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+    if prev_calls or new_calls:
+        merged["tool_calls"] = [*prev_calls, *new_calls]
+    else:
+        merged.pop("tool_calls", None)
+
+    # 思考字段优先补齐后一条（尤其当后一条携带 tool_calls 与签名时）。
+    for field in ("reasoning_content", "reasoning"):
+        prev_val = prev.get(field)
+        new_val = msg.get(field)
+        if not prev_val and new_val:
+            merged[field] = new_val
+        elif isinstance(prev_val, str) and isinstance(new_val, str) and prev_val.strip() and new_val.strip() and new_val != prev_val:
+            merged[field] = prev_val + "\n" + new_val
+
+    prev_details = prev.get("reasoning_details")
+    new_details = msg.get("reasoning_details")
+    if isinstance(prev_details, list) and isinstance(new_details, list):
+        merged["reasoning_details"] = [*prev_details, *new_details]
+    elif not prev_details and new_details is not None:
+        merged["reasoning_details"] = list(new_details) if isinstance(new_details, list) else new_details
+
+    # 补充前一条缺失的扩展字段，同时保留后一条可能携带的 finish_reason / provider 元数据。
+    for key, value in msg.items():
+        if key not in merged and value is not None:
+            merged[key] = value
+    return merged
+
+
+def normalize_chat_turn_order(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """保证发往 Chat Completions 网关的轮次顺序合法（仅作用于 Chat Completions 发送副本，正常序列零拷贝返回）。
+
+    修复会触发 Gemini 400（function call turn must come immediately after a user turn or after a function response turn）的三类边界：
+    1) 物理相邻 assistant -> assistant（合并为单条 assistant，保留 tool_calls 与思考签名）；
+    2) 中段 system/developer 隔开的两条 assistant（包括 assistant -> system -> assistant文本 -> assistant调用）：
+       绝不改写 system/developer 的角色或更早前缀，仅在后续 assistant 之前插入占位 user，既保持指令优先级和
+       prompt cache 前缀一致，也保证中转抽离 system 后不会留下连续 model 轮次；
+    3) 前导 system/developer 后的首条非系统消息就是带 tool_calls 的 assistant：在其前插入占位 user。
+    """
+    if not messages:
+        return messages
+
+    # 快路径：若不存在物理相邻 assistant、中段 system 隔开的 assistant，或裸开头 assistant(tool_calls)，原样返回。
+    needs_fix = False
+    prev_role: Optional[str] = None
+    last_chat_role: Optional[str] = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            prev_role = None
+            continue
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            prev_role = role
+            continue
+        if role == "assistant":
+            if prev_role == "assistant" or last_chat_role == "assistant":
+                needs_fix = True
+                break
+            if last_chat_role is None and msg.get("tool_calls"):
+                needs_fix = True
+                break
+        last_chat_role = role
+        prev_role = role
+
+    if not needs_fix:
+        return messages
+
+    # 第一步：先折叠物理相邻的 assistant 消息（copy-on-write，不改输入 dict），
+    # 确保 assistant -> system -> assistant(文本) -> assistant(tool_calls) 在单次遍历中一次收拢。
+    collapsed: List[Dict[str, Any]] = []
+    for msg in messages:
+        if (
+            collapsed
+            and isinstance(collapsed[-1], dict)
+            and isinstance(msg, dict)
+            and collapsed[-1].get("role") == "assistant"
+            and msg.get("role") == "assistant"
+        ):
+            collapsed[-1] = _merge_wire_assistant_pair(collapsed[-1], msg)
+            continue
+        collapsed.append(msg)
+
+    # 第二步：按最终出站序列检查非 system/developer 的逻辑轮次；绝不改写已有 system/developer 角色或更早消息，
+    # 仅在即将形成连续 assistant 或裸开头 assistant(tool_calls) 处前插占位 user。
+    normalized: List[Dict[str, Any]] = []
+    out_chat_role: Optional[str] = None
+    for msg in collapsed:
+        if not isinstance(msg, dict):
+            normalized.append(msg)
+            continue
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            normalized.append(msg)
+            continue
+        if role == "assistant" and (
+            out_chat_role == "assistant" or (out_chat_role is None and msg.get("tool_calls"))
+        ):
+            normalized.append({"role": "user", "content": "[Conversation continues]"})
+            out_chat_role = "user"
+        normalized.append(msg)
+        out_chat_role = role
+
+    _ra().logger.debug(
+        "Pre-call sanitizer: normalized chat turn order on wire copy (%d -> %d messages)",
+        len(messages), len(normalized),
+    )
+    return normalized
+
+
 def drop_thinking_only_and_merge_users(
     messages: List[Dict[str, Any]], *, drop_codex_reasoning_items: bool = True,
     drop_nudge_marker: Optional[str] = None,
@@ -1176,13 +1303,16 @@ def drop_thinking_only_and_merge_users(
         else:
             merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated
             merges += 1
-    if dropped == 0 and merges == 0:
-        return messages
-    _ra().logger.debug(
-        "Pre-call sanitizer: dropped %d thinking-only assistant turn(s), "
-        "merged %d adjacent user message(s)", dropped, merges,
-    )
-    return merged
+    result = merged if (dropped or merges) else messages
+    if dropped or merges:
+        _ra().logger.debug(
+            "Pre-call sanitizer: dropped %d thinking-only assistant turn(s), "
+            "merged %d adjacent user message(s)", dropped, merges,
+        )
+    # 共享清理层绝不合并 assistant（Anthropic 原生重放块只认单条 anthropic_content_blocks，
+    # 合并会丢弃前段正文）；Chat Completions 轮次归一化严格收口在 ChatCompletionsTransport.build_kwargs
+    # 与 auxiliary_wire.prepare_chat_messages 发送端执行。
+    return result
 
 
 def _primary_reset_gate_blocks(agent, rt, primary_provider, primary_runtime_base_url, matches_primary, load_primary_pool):

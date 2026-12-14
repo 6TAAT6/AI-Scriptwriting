@@ -61,7 +61,7 @@ export function UserEditor({ actor, mode, onCancel, onSaved }: UserEditorProps) 
           {(mode.kind === 'create' ? authorizedOrganizations(actor).filter(value => value !== 'hangzhou') : subject?.auth_source === 'company' ? companyOrganizations : organizationIds).map(value => <option key={value} value={value}>{ORGANIZATIONS[value]}</option>)}
         </select>{mode.kind === 'create' && <small id={organizationId + '-hint'}>横店员工通过公司账号首次登录建立工作区。</small>}</div>}
         <fieldset className="account-role-field"><legend>角色</legend><div className="account-role-options">
-          <label className={role === 'employee' ? 'is-selected' : ''}><input type="radio" name="role" value="employee" checked={role === 'employee'} onChange={() => setRole('employee')} aria-label="员工" /><UserRound size={18} /><span><strong>员工</strong><small>使用个人创作工作区</small></span></label>
+          <label className={role === 'employee' ? 'is-selected' : ''}><input type="radio" name="role" value="employee" checked={role === 'employee'} onChange={() => setRole('employee')} aria-label="编剧" /><UserRound size={18} /><span><strong>编剧</strong><small>使用个人创作工作区</small></span></label>
           {actor.role === 'super_admin' && <label className={role === 'admin' ? 'is-selected' : ''}><input type="radio" name="role" value="admin" checked={role === 'admin'} onChange={() => setRole('admin')} aria-label="管理员" /><ShieldCheck size={18} /><span><strong>管理员</strong><small>创作并管理员工账号</small></span></label>}
         </div></fieldset>
       </>}

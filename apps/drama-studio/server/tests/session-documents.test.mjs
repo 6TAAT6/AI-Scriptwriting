@@ -24,7 +24,8 @@ test('当前账号稿件目录保留回复关联与下载句柄，拒绝跨账�
     if (url.pathname === '/api/studio/session-documents') {
       let body = ''; for await (const part of req) body += part
       const request = JSON.parse(body)
-      assert.deepEqual(request, { session_id: profile + '-stored' })
+      assert.deepEqual(Object.keys(request), ['session_id'])
+      if (request.session_id !== profile + '-stored') { res.statusCode = 404; return res.end('{}') }
       reconciled.push(profile)
       const artifact = { id: 'batch-a', name: '本批剧本', kind: 'script', content: '第04集\n林岚：证据在这里。',
         source_message_id: '71', source_response_sha256: 'a'.repeat(64), export_status: 'ready', private_field: 'private-canary' }

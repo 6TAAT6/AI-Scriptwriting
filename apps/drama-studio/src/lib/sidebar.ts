@@ -15,11 +15,14 @@ export const $selectedSidebarProjectId = atom<string | null>(null)
 let accountKey = ''
 let revision = 0
 let requestRevision = 0
+let loadedAt = 0
+const SIDEBAR_FRESH_MS = 5_000
+let inflightLoad: { revision: number; request: number; promise: Promise<void> } | null = null
 $currentUser.subscribe(user => {
   // 旧版自动写入默认项目；新选择记录只保存明确选择过的项目或“最近”。
   const next = user ? `drama-studio:${user.id}:${user.profile}:project-context` : ''
   if (accountKey === next) return
-  accountKey = next; revision++; $sidebar.set(empty()); $selectedSidebarProjectId.set(null)
+  accountKey = next; revision++; loadedAt = 0; inflightLoad = null; $sidebar.set(empty()); $selectedSidebarProjectId.set(null)
 })
 
 export function selectSidebarProject(id: string | null) {
@@ -36,6 +39,7 @@ export function sidebarSessionProjectId(id: string, data = $sidebar.get()) {
 
 function applyData(data: SidebarData) {
   const selected = !$sidebar.get().loaded && accountKey ? localStorage.getItem(accountKey) || null : $selectedSidebarProjectId.get()
+  loadedAt = Date.now()
   $sidebar.set({ ...data, projects: data.projects ?? [{ id: 'default', ...data.project }], loaded: true, error: '', busy: false })
   selectSidebarProject(selected)
 }
@@ -43,20 +47,32 @@ function applyData(data: SidebarData) {
 export function sidebarSessionTitle(id: string, title?: string, data = $sidebar.get()) {
   return data.sessions.find(row => row.id === id)?.title || (!title || title === 'Bot Chat' ? '剧本创作工作区' : title)
 }
-export async function loadSidebar() {
-  if ($sidebar.get().busy) return
+export async function loadSidebar({ force = false }: { force?: boolean } = {}) {
+  const state = $sidebar.get()
+  if (state.busy) return
+  if (inflightLoad && inflightLoad.revision === revision && inflightLoad.request === requestRevision) return inflightLoad.promise
+  // 首屏 Sidebar 挂载与 workspace.initialize 会紧邻调用两次 loadSidebar；短时复用刚成功拉取的同账号结果。
+  if (!force && state.loaded && !state.error && loadedAt > 0 && Date.now() - loadedAt < SIDEBAR_FRESH_MS) return
   const current = revision, request = ++requestRevision
-  try {
-    const data = await studioRequest<SidebarData>('/sidebar')
-    if (current === revision && request === requestRevision) applyData(data)
-  } catch (reason) {
-    if (current === revision && request === requestRevision) $sidebar.set({ ...$sidebar.get(), error: publicError(reason instanceof Error ? reason.message : '', '侧栏暂未加载，请重试。') })
-  }
+  const task = (async () => {
+    try {
+      const data = await studioRequest<SidebarData>('/sidebar')
+      if (current === revision && request === requestRevision) applyData(data)
+    } catch (reason) {
+      if (current === revision && request === requestRevision) $sidebar.set({ ...$sidebar.get(), error: publicError(reason instanceof Error ? reason.message : '', '侧栏暂未加载，请重试。') })
+    } finally {
+      if (inflightLoad?.request === request) inflightLoad = null
+    }
+  })()
+  inflightLoad = { revision: current, request, promise: task }
+  return task
 }
 async function mutate<T extends SidebarData = SidebarData>(route: string, method: string, patch: unknown): Promise<T | null> {
   if ($sidebar.get().busy) return null
   const current = revision
   requestRevision++
+  loadedAt = 0
+  inflightLoad = null
   $sidebar.set({ ...$sidebar.get(), busy: true, error: '' })
   try {
     const data = await studioRequest<T>(route, method, patch)

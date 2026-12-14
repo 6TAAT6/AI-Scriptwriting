@@ -1,8 +1,6 @@
-/* 曜夜：深色玻璃面板 + 品牌蓝青光晕；创作进行中输入框边缘有一圈光带。
+/* 曜夜：深色半透明面板 + 品牌蓝青光晕；创作进行中输入框边缘有纯合成器发光边框。
    默认暗色（底色 #16181e 一档，不用纯黑，开灯的办公室里看着不刺眼），明亮主题同样适配。
    只改外观，不改信息结构；每组文字色在对应底色上 ≥ 4.5:1。 */
-
-@property --yy-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 
 /* 品牌暗色版标识与登录页图标：默认隐藏，只在曜夜暗色下替换。 */
 .studio-brand-mark-dark, .login-icon .login-icon-dark { display: none; }
@@ -19,7 +17,7 @@
   --backdrop: #1e233c40;
   --yy-a1: #8c9bff; --yy-a2: #3cc9b0; --yy-on-accent: #12151b;
   --yy-bg: #f2f3f6; --yy-bg2: #fafafc;
-  --yy-glass: rgba(255, 255, 255, .72); --yy-glass-b: rgba(20, 24, 40, .08); --yy-pop: rgba(255, 255, 255, .95);
+  --yy-glass: rgba(255, 255, 255, .72); --yy-panel: rgba(250, 251, 254, .92); --yy-glass-b: rgba(20, 24, 40, .08); --yy-pop: rgba(255, 255, 255, .95);
   --yy-card: rgba(255, 255, 255, .78); --yy-comp: #ffffff;
   --yy-panel-sh: 0 10px 30px rgba(30, 35, 60, .06);
   --yy-comp-sh: 0 18px 44px rgba(30, 35, 60, .10);
@@ -44,7 +42,7 @@
   --shadow-popover: 0 22px 56px #00000080, 0 0 0 1px #ffffff0d;
   --backdrop: #0a0b0fb3;
   --yy-bg: #16181e; --yy-bg2: #1c1f27;
-  --yy-glass: rgba(31, 34, 42, .66); --yy-glass-b: rgba(255, 255, 255, .075); --yy-pop: rgba(31, 34, 42, .96);
+  --yy-glass: rgba(31, 34, 42, .66); --yy-panel: rgba(28, 31, 39, .92); --yy-glass-b: rgba(255, 255, 255, .075); --yy-pop: rgba(31, 34, 42, .96);
   --yy-card: rgba(255, 255, 255, .035); --yy-comp: #1f222a;
   --yy-panel-sh: 0 0 0 rgba(0, 0, 0, 0);
   --yy-comp-sh: 0 20px 50px rgba(0, 0, 0, .30);
@@ -60,18 +58,16 @@
   background: var(--yy-bg); color: var(--text);
 }
 
-/* —— 整体背景：缓慢漂移的蓝、青两团柔光 —— */
+/* —— 整体背景：静态蓝青环境柔光渐变（零持续漂移 GPU 开销） —— */
 :root[data-skin='yaoye'] .studio-app { position: relative; isolation: isolate; background: linear-gradient(180deg, var(--yy-bg2) 0%, var(--yy-bg) 100%); }
 :root[data-skin='yaoye'] :is(.studio-app, .studio-login)::before,
 :root[data-skin='yaoye'] :is(.studio-app, .studio-login)::after { content: ''; position: absolute; z-index: -1; border-radius: 50%; pointer-events: none; }
-:root[data-skin='yaoye'] :is(.studio-app, .studio-login)::before { left: -240px; top: -320px; width: 860px; height: 860px; background: radial-gradient(circle, var(--yy-orb-b) 0%, transparent 62%); animation: yy-drift-a 28s ease-in-out infinite alternate; }
-:root[data-skin='yaoye'] :is(.studio-app, .studio-login)::after { right: -280px; bottom: -360px; width: 900px; height: 900px; background: radial-gradient(circle, var(--yy-orb-t) 0%, transparent 62%), radial-gradient(circle at 10% 10%, var(--yy-orb-v) 0%, transparent 40%); animation: yy-drift-b 34s ease-in-out infinite alternate; }
-@keyframes yy-drift-a { to { transform: translate(140px, 90px) scale(1.12); } }
-@keyframes yy-drift-b { to { transform: translate(-160px, -70px) scale(1.08); } }
+:root[data-skin='yaoye'] :is(.studio-app, .studio-login)::before { left: -240px; top: -320px; width: 860px; height: 860px; background: radial-gradient(circle, var(--yy-orb-b) 0%, transparent 62%); }
+:root[data-skin='yaoye'] :is(.studio-app, .studio-login)::after { right: -280px; bottom: -360px; width: 900px; height: 900px; background: radial-gradient(circle, var(--yy-orb-t) 0%, transparent 62%), radial-gradient(circle at 10% 10%, var(--yy-orb-v) 0%, transparent 40%); }
 :root[data-skin='yaoye'] .employee-viewer { background: transparent; }
 
-/* —— 侧栏与创作资料：玻璃面板，桌面端悬浮成圆角卡片 —— */
-:root[data-skin='yaoye'] :is(.sidebar, .inspector) { background: var(--yy-glass); border-color: var(--yy-glass-b); -webkit-backdrop-filter: blur(24px) saturate(125%); backdrop-filter: blur(24px) saturate(125%); }
+/* —— 侧栏与创作资料：等效半透明底色（全高面板去除大半径 backdrop-filter 降低低配机 GPU 负载） —— */
+:root[data-skin='yaoye'] :is(.sidebar, .inspector) { background: var(--yy-panel); border-color: var(--yy-glass-b); }
 @media (min-width: 761px) {
   :root[data-skin='yaoye'] .sidebar-panel:not([aria-hidden='true']) { padding: 10px 0 10px 10px; }
   :root[data-skin='yaoye'] .sidebar-panel > .sidebar { width: 100%; border: 1px solid var(--yy-glass-b); border-radius: 16px; box-shadow: var(--yy-panel-sh); }
@@ -113,17 +109,16 @@
 :root[data-skin='yaoye'] .welcome-mark img { box-shadow: none; }
 :root[data-skin='yaoye'] .welcome h1 { letter-spacing: -.5px; }
 
-/* —— 输入框：静止时细渐变描边，聚焦更亮，创作进行中一圈光带沿边框旋转并向外晕开 —— */
+/* —— 输入框：静止时细渐变描边，聚焦更亮，创作进行中采用纯合成器呼吸发光边框 —— */
 :root[data-skin='yaoye'] .conversation-dock { position: relative; z-index: 0; padding-top: 14px; }
 :root[data-skin='yaoye'] .composer-box { border: 1px solid transparent; border-radius: 20px; background: var(--yy-comp); box-shadow: var(--yy-comp-sh); }
 :root[data-skin='yaoye'] .composer-box::before { content: ''; position: absolute; inset: -1px; z-index: 1; padding: 1px; border-radius: inherit; background: var(--yy-cbord); pointer-events: none;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
 :root[data-skin='yaoye'] .composer-box:focus-within { border-color: transparent; box-shadow: 0 0 0 4px var(--yy-focus-ring), var(--yy-comp-sh); }
 :root[data-skin='yaoye'] .composer-box:focus-within::before { background: var(--yy-cfocus); }
-:root[data-skin='yaoye'] .composer-box.is-running::before { background: conic-gradient(from var(--yy-angle), var(--yy-ring-rest) 0deg, var(--yy-ring-rest) 230deg, var(--yy-a1) 295deg, var(--yy-a2) 345deg, var(--yy-ring-rest) 360deg); animation: yy-ring 3.2s linear infinite; }
-:root[data-skin='yaoye'] .composer-box.is-running::after { content: ''; position: absolute; inset: -2px; z-index: -1; border-radius: inherit; pointer-events: none; opacity: var(--yy-glow); filter: blur(18px);
-  background: conic-gradient(from var(--yy-angle), transparent 0deg, transparent 230deg, var(--yy-a1) 295deg, var(--yy-a2) 345deg, transparent 360deg); animation: yy-ring 3.2s linear infinite; }
-@keyframes yy-ring { to { --yy-angle: 360deg; } }
+:root[data-skin='yaoye'] .composer-box.is-running { box-shadow: 0 0 0 2px var(--yy-ring-rest), 0 0 24px -6px rgba(110, 130, 255, .42), var(--yy-comp-sh); }
+:root[data-skin='yaoye'] .composer-box.is-running::before { background: linear-gradient(135deg, var(--yy-a1), var(--yy-a2), var(--yy-a1)); animation: yy-composer-pulse 2.4s ease-in-out infinite; }
+@keyframes yy-composer-pulse { 0%, 100% { opacity: .68; } 50% { opacity: 1; } }
 :root[data-skin='yaoye'] .send-button:not(:disabled) { background: linear-gradient(135deg, var(--yy-a1), var(--yy-a2)); color: var(--yy-on-accent); box-shadow: 0 6px 18px rgba(110, 130, 255, .30); }
 :root[data-skin='yaoye'] .send-button:not(:disabled):hover { filter: brightness(1.06); box-shadow: 0 8px 22px rgba(110, 130, 255, .40); }
 :root[data-skin='yaoye'] .capability-add { border-radius: 8px; }
@@ -201,7 +196,7 @@
 :root[data-skin='yaoye'] .file-drop-overlay { border-radius: 20px; background: color-mix(in srgb, var(--surface) 88%, transparent); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
 
 /* —— 登录页：同一套背景光晕与玻璃卡片 —— */
-:root[data-skin='yaoye'] .studio-login { overflow: hidden; background: linear-gradient(180deg, var(--yy-bg2) 0%, var(--yy-bg) 100%); }
+:root[data-skin='yaoye'] .studio-login { overflow: hidden; overflow: clip; background: linear-gradient(180deg, var(--yy-bg2) 0%, var(--yy-bg) 100%); }
 :root[data-skin='yaoye'] .studio-login::before, :root[data-skin='yaoye'] .studio-login::after { z-index: 0; }
 :root[data-skin='yaoye'] .studio-login .login-backdrop { --login-dot: var(--yy-dot); }
 :root[data-skin='yaoye'] .login-card { border-color: var(--yy-glass-b); border-radius: 20px; background: var(--yy-glass); box-shadow: var(--yy-comp-sh); }
@@ -213,15 +208,14 @@
 :root[data-skin='yaoye'] .developer-login-link:is(:hover, :focus-visible) { color: var(--purple); }
 
 @media (prefers-reduced-motion: reduce) {
-  :root[data-skin='yaoye'] :is(.studio-app, .studio-login)::before, :root[data-skin='yaoye'] :is(.studio-app, .studio-login)::after,
-  :root[data-skin='yaoye'] .composer-box.is-running::before, :root[data-skin='yaoye'] .composer-box.is-running::after { animation: none; }
+  :root[data-skin='yaoye'] .composer-box.is-running::before { animation: none; }
 }
 
 /* ======== 第四轮：按高保真稿（画布 YaoyeHiFi）补足科技感 ======== */
-/* 更深的底色与玻璃（暗色）。 */
+/* 更深的底色与等效半透明面板（暗色）。 */
 :root[data-skin='yaoye'][data-theme='dark'] {
   --surface: #171a22; --sidebar: #12141a; --panel: #151820; --hover: #222632; --border: #262a34;
-  --yy-bg: #0d0f14; --yy-bg2: #12151c; --yy-glass: rgba(22, 25, 33, .74); --yy-pop: rgba(23, 26, 34, .96); --yy-comp: #171a22;
+  --yy-bg: #0d0f14; --yy-bg2: #12151c; --yy-glass: rgba(22, 25, 33, .74); --yy-panel: rgba(20, 23, 31, .94); --yy-pop: rgba(23, 26, 34, .96); --yy-comp: #171a22;
   --yy-card: rgba(255, 255, 255, .03); --yy-hl: inset 0 1px 0 rgba(255, 255, 255, .05);
   --yy-grid: rgba(255, 255, 255, .028); --yy-kbd-b: rgba(255, 255, 255, .14);
 }
@@ -245,14 +239,16 @@
 :root[data-skin='yaoye'][data-theme='dark'] .welcome-mark .studio-brand { border-color: rgba(140, 155, 255, .45); box-shadow: 0 0 0 1px rgba(60, 201, 176, .12), 0 18px 50px -14px rgba(60, 201, 176, .55), inset 0 1px 0 rgba(255, 255, 255, .08); }
 :root[data-skin='yaoye'][data-theme='dark'] .welcome-mark .studio-brand-mark-dark { padding: 0; border: 0; background: none; box-shadow: none; }
 
-/* 执行进度卡：回复者标识与光环、分段进度、步骤日志。 */
+/* 执行进度卡：回复者标识与纯合成器旋转光环、分段进度、步骤日志。 */
 .execution-avatar, .execution-segments { display: none; }
 :root[data-skin='yaoye'] .execution-heading { align-items: center; }
-:root[data-skin='yaoye'] .execution-avatar { position: relative; display: inline-block; width: 26px; height: 26px; flex-shrink: 0; border-radius: 50%; background: conic-gradient(from var(--yy-angle), #8c9bff, #3cc9b0, #b9a4ff, #8c9bff); }
-:root[data-skin='yaoye'] .execution-avatar > span { position: absolute; inset: 2px; border-radius: 50%; background: var(--surface) var(--yy-mark-light) center / 64% no-repeat; }
+:root[data-skin='yaoye'] .execution-avatar { position: relative; display: inline-block; width: 26px; height: 26px; flex-shrink: 0; border-radius: 50%; overflow: hidden; }
+:root[data-skin='yaoye'] .execution-avatar::before { content: ''; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(#8c9bff, #3cc9b0, #b9a4ff, #8c9bff); }
+:root[data-skin='yaoye'] .execution-avatar > span { position: absolute; inset: 2px; z-index: 1; border-radius: 50%; background: var(--surface) var(--yy-mark-light) center / 64% no-repeat; }
 :root[data-skin='yaoye'][data-theme='dark'] .execution-avatar > span { background-image: var(--yy-mark-dark); background-size: 70%; }
-:root[data-skin='yaoye'] .execution-progress:is([data-state='running'], [data-state='waiting']) .execution-avatar { animation: yy-ring 1.8s linear infinite; }
-:root[data-skin='yaoye'] .execution-progress:not([data-state='running'], [data-state='waiting']) .execution-avatar { background: linear-gradient(135deg, var(--yy-a1), var(--yy-a2)); }
+:root[data-skin='yaoye'] .execution-progress:is([data-state='running'], [data-state='waiting']) .execution-avatar::before { animation: yy-spin 1.8s linear infinite; }
+:root[data-skin='yaoye'] .execution-progress:not([data-state='running'], [data-state='waiting']) .execution-avatar::before { background: linear-gradient(135deg, var(--yy-a1), var(--yy-a2)); }
+@keyframes yy-spin { to { transform: rotate(360deg); } }
 :root[data-skin='yaoye'] .execution-status { font-weight: 500; }
 :root[data-skin='yaoye'] .execution-segments { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; margin: 10px 0 2px; }
 :root[data-skin='yaoye'] .execution-segments > span { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--yy-a1), var(--yy-a2)); }
@@ -266,12 +262,12 @@
 :root[data-skin='yaoye'] .execution-steps li[data-state='running'] > span { color: var(--text); }
 :root[data-skin='yaoye'] .execution-timing-note { font-size: 12px; }
 
-/* 稿件交付卡：渐变图标块、核对标记、周期扫光、渐变下载按钮。 */
+/* 稿件交付卡：渐变图标块、核对标记、单次入场扫光、渐变下载按钮。 */
 .manuscript-delivery-icon { display: none; }
 :root[data-skin='yaoye'] .manuscript-delivery { position: relative; overflow: hidden; }
-:root[data-skin='yaoye'] .manuscript-delivery:not(.is-superseded)::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 45%; pointer-events: none; transform: translateX(-120%);
-  background: linear-gradient(105deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, .07), rgba(255, 255, 255, 0)); animation: yy-sheen 6s cubic-bezier(.4, 0, .2, 1) infinite; }
-@keyframes yy-sheen { 0%, 60% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
+:root[data-skin='yaoye'] .manuscript-delivery:not(.is-superseded)::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 45%; pointer-events: none; transform: translateX(-120%); opacity: 0;
+  background: linear-gradient(105deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, .09), rgba(255, 255, 255, 0)); animation: yy-sheen 1.4s cubic-bezier(.4, 0, .2, 1) 1 forwards; }
+@keyframes yy-sheen { 0% { transform: translateX(-120%); opacity: 0; } 15% { opacity: 1; } 100% { transform: translateX(320%); opacity: 0; } }
 :root[data-skin='yaoye'] .manuscript-delivery-heading { align-items: center; }
 :root[data-skin='yaoye'] .manuscript-delivery-icon { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex-shrink: 0; border-radius: 11px; background: linear-gradient(135deg, var(--yy-a1), var(--yy-a2)); color: var(--yy-on-accent); box-shadow: 0 8px 22px -8px rgba(110, 130, 255, .6); }
 :root[data-skin='yaoye'] .manuscript-delivery-verification { display: inline-flex; align-items: center; gap: 4px; width: fit-content; padding: 0 8px; border-radius: 7px; background: color-mix(in srgb, var(--teal) 13%, transparent); color: var(--teal); }
@@ -290,12 +286,13 @@
 :root[data-skin='yaoye'] .file-icon { border: 0; border-radius: 10px; background: color-mix(in srgb, var(--purple) 14%, transparent); color: var(--purple-ink); }
 :root[data-skin='yaoye'] .file-icon.source { background: var(--hover); color: var(--muted); }
 
-/* 连接状态点：轻微呼吸光（只在暗色）。 */
-:root[data-skin='yaoye'][data-theme='dark'] .status-dot { box-shadow: 0 0 0 0 rgba(60, 201, 176, .5); animation: yy-live 2.4s ease-out infinite; }
-@keyframes yy-live { 0% { box-shadow: 0 0 0 0 rgba(60, 201, 176, .5); } 100% { box-shadow: 0 0 0 6px rgba(60, 201, 176, 0); } }
+/* 连接状态点：纯 transform/opacity 合成器呼吸光环（只在暗色，消除 box-shadow 重绘）。 */
+:root[data-skin='yaoye'][data-theme='dark'] .status-dot { position: relative; }
+:root[data-skin='yaoye'][data-theme='dark'] .status-dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: rgba(60, 201, 176, .55); pointer-events: none; animation: yy-live 2.4s ease-out infinite; }
+@keyframes yy-live { 0% { transform: scale(1); opacity: .75; } 100% { transform: scale(2.4); opacity: 0; } }
 
 @media (prefers-reduced-motion: reduce) {
-  :root[data-skin='yaoye'] :is(.execution-avatar, .execution-segments > span, .manuscript-delivery::after, .status-dot) { animation: none; }
+  :root[data-skin='yaoye'] :is(.execution-avatar::before, .execution-segments > span, .manuscript-delivery::after, .status-dot::after, .connection-pill > span::after) { animation: none; }
 }
 
 /* ======== 第五轮：连接状态、发送涟漪、会话行悬停与细节 ======== */
@@ -307,7 +304,8 @@
 .connection-pill:is([data-state='closed'], [data-state='error']) { color: var(--status-warn); }
 .connection-pill:is([data-state='closed'], [data-state='error']) > span { background: var(--status-warn); }
 :root[data-skin='yaoye'] .connection-pill { border-color: var(--yy-glass-b); background: var(--yy-glass); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
-:root[data-skin='yaoye'][data-theme='dark'] .connection-pill[data-state='open'] > span { box-shadow: 0 0 0 0 rgba(60, 201, 176, .5); animation: yy-live 2.4s ease-out infinite; }
+:root[data-skin='yaoye'][data-theme='dark'] .connection-pill[data-state='open'] > span { position: relative; }
+:root[data-skin='yaoye'][data-theme='dark'] .connection-pill[data-state='open'] > span::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: rgba(60, 201, 176, .55); pointer-events: none; animation: yy-live 2.4s ease-out infinite; }
 @media (max-width: 760px) { .connection-pill { display: none; } }
 
 /* 发送：按下扩散一圈涟漪；发送键与停止键互换时图标弹出。 */

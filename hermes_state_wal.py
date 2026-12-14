@@ -114,6 +114,12 @@ def _apply_macos_checkpoint_barrier(conn: sqlite3.Connection) -> None:
     _darwin_pragma(conn, "PRAGMA checkpoint_fullfsync=1")
 
 
+def _enforce_synchronous_full(conn: sqlite3.Connection) -> None:
+    """在所有平台启用 WAL 时默认将 ``PRAGMA synchronous`` 置为 ``FULL``，防止编译期默认 NORMAL 引发断电丢稿。"""
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute("PRAGMA synchronous=FULL")
+
+
 def _enforce_macos_synchronous_full(conn: sqlite3.Connection) -> None:
     """Enforce ``PRAGMA synchronous=FULL`` on macOS: with NORMAL a WAL checkpoint
     racing process termination leaves half-written btree pages (``btreeInitPage
@@ -122,9 +128,10 @@ def _enforce_macos_synchronous_full(conn: sqlite3.Connection) -> None:
 
 
 def _apply_wal_companions(conn: sqlite3.Connection) -> None:
-    """The settings every WAL activation carries: size limit + macOS barriers."""
+    """The settings every WAL activation carries: size limit + durability barriers."""
     _apply_wal_size_limit(conn)
     _apply_macos_checkpoint_barrier(conn)
+    _enforce_synchronous_full(conn)
     _enforce_macos_synchronous_full(conn)
 
 

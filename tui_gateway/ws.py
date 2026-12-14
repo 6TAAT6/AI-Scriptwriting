@@ -57,9 +57,10 @@ def _sanitize_ws_text(text: str) -> str:
     return _sanitize_surrogates(text) if text else text
 
 
-# Max seconds a pool-dispatched handler blocks waiting for the loop to flush a WS frame before we
-# give up waiting (the transport is NOT marked dead).
+# 保留旧常量名以兼容既有测试引用；WSTransport.write 已改为非阻塞入队，不再在工作线程上阻塞等待 10s。
 _WS_WRITE_TIMEOUT_S = 10.0
+# 每连接有界异步发送队列上限（批次数）；慢客户端积压超过上限时按 1011 主动断连，防止内存膨胀与工作线程卡死。
+_WS_SEND_QUEUE_MAX = 512
 # Max seconds one send_text may await the socket once it is actually running on the loop. A healthy
 # socket returns from send_text without waiting (the frame lands in the transport buffer); only kernel
 # backpressure parks it, so a GIL/loop stall cannot start this clock. Deliberately 3x the worker wait
@@ -90,9 +91,11 @@ except ImportError:  # pragma: no cover - starlette is a required install path
 
 
 class WSTransport:
-    """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
-    socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
-    deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
+    """每连接 WebSocket 传输器：采用有界异步队列 + 单 writer task 保序发送。
+
+    工作线程调用 ``write()`` 仅做非阻塞入队，不再阻塞 ``_pool`` 工作线程；
+    事件循环线程需要等待落线确认时使用 ``write_async()``（复用同一条 FIFO 发送队列保证严格有序）。
+    当慢客户端积压触发有界队列满时，主动以状态码 1011 断连并唤醒挂起等待者。"""
 
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
                  auth_identity: dict | None = None) -> None:
@@ -110,8 +113,13 @@ class WSTransport:
         self._pending_tokens: list[str] = []
         self._token_flush_handle: asyncio.TimerHandle | None = None
         self._token_flush_armed = False
-        # Socket writes need an async boundary: several batches can queue on the loop during a stall.
+        # 延迟在所属事件循环线程上创建有界队列与单 writer task，兼容测试在启动循环前构造 WSTransport。
+        self._send_queue: asyncio.Queue[tuple[list[str], asyncio.Future[bool] | None] | None] | None = None
+        self._writer_task: asyncio.Task[None] | None = None
+        # Socket writes need an async boundary: direct _safe_send_many callers still serialize on this lock.
         self._send_lock = asyncio.Lock()
+        # 独立锁守卫一次性断连标志，避免在已持有 _token_lock 的循环线程路径中触发 QueueFull 时重入死锁。
+        self._abort_lock = threading.Lock()
         self._abort_requested = False
 
     def _on_loop(self) -> bool:
@@ -119,6 +127,94 @@ class WSTransport:
             return asyncio.get_running_loop() is self._loop
         except RuntimeError:
             return False
+
+    def _ensure_writer_started(self) -> None:  # loop thread
+        """按需在所属事件循环线程上初始化有界发送队列和唯一 writer task。"""
+        if self._send_queue is None:
+            self._send_queue = asyncio.Queue(maxsize=max(1, int(_WS_SEND_QUEUE_MAX)))
+        if self._writer_task is None or self._writer_task.done():
+            self._writer_task = self._loop.create_task(self._writer_loop())
+
+    def _drain_queue_as_failed(self) -> None:  # loop thread
+        """连接关闭或溢出时清空队列并立即通知所有挂起的 write_async / flush_async 调用方返回 False。"""
+        q = self._send_queue
+        if q is None:
+            return
+        while True:
+            try:
+                item = q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                _batch, done_future = item
+                if done_future is not None and not done_future.done():
+                    done_future.set_result(False)
+
+    def _request_close_socket(self, code: int, reason: str) -> None:
+        """一次性触发底层 socket 关闭，确保 1011 断连在溢出/超时/abort 并发时只执行一次。"""
+        with self._abort_lock:
+            if self._abort_requested:
+                return
+            self._abort_requested = True
+        if self._on_loop():
+            self._loop.create_task(self._close_socket(code, reason))
+            return
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(lambda: self._loop.create_task(self._close_socket(code, reason)))
+
+    def _enqueue_batch_on_loop(
+        self, batch: list[str], done_future: asyncio.Future[bool] | None = None
+    ) -> None:  # loop thread
+        """在事件循环线程上以非阻塞方式把一批帧压入有界发送队列；队列满时主动按 1011 断连慢客户端。"""
+        if self._closed:
+            if done_future is not None and not done_future.done():
+                done_future.set_result(False)
+            return
+        self._ensure_writer_started()
+        assert self._send_queue is not None
+        try:
+            self._send_queue.put_nowait((batch, done_future))
+        except asyncio.QueueFull:
+            self._closed = True
+            _log.warning(
+                "ws send queue overflow (maxsize=%d) peer=%s — closing slow client with 1011",
+                self._send_queue.maxsize,
+                self._peer,
+            )
+            if done_future is not None and not done_future.done():
+                done_future.set_result(False)
+            self._drain_queue_as_failed()
+            if self._token_flush_handle is not None:
+                self._token_flush_handle.cancel()
+                self._token_flush_handle = None
+            if self._writer_task is not None and not self._writer_task.done():
+                self._writer_task.cancel()
+            self._request_close_socket(1011, "send queue overflow")
+
+    async def _writer_loop(self) -> None:
+        """每连接唯一的异步发送协程：严格按 FIFO 顺序串行落线，遇到错误或关闭立即退出并释放等待者。"""
+        assert self._send_queue is not None
+        try:
+            while True:
+                item = await self._send_queue.get()
+                if item is None:
+                    break
+                batch, done_future = item
+                if self._closed:
+                    if done_future is not None and not done_future.done():
+                        done_future.set_result(False)
+                    break
+                if batch:
+                    await self._safe_send_many(batch)
+                ok = not self._closed
+                if done_future is not None and not done_future.done():
+                    done_future.set_result(ok)
+                if not ok:
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._drain_queue_as_failed()
 
     def write(self, obj: dict) -> bool:
         if self._closed:
@@ -130,38 +226,32 @@ class WSTransport:
         params = obj.get("params") if isinstance(obj, dict) else None
         if isinstance(params, dict) and params.get("type") in _STREAMING_EVENT_TYPES:
             with self._token_lock:
+                if self._closed:
+                    return False
                 self._pending_tokens.append(line)
                 if not self._token_flush_armed:
                     self._token_flush_armed = True
-                    self._loop.call_soon_threadsafe(self._arm_token_flush)
+                    try:
+                        self._loop.call_soon_threadsafe(self._arm_token_flush)
+                    except RuntimeError:
+                        self._closed = True
+                        return False
             return not self._closed
-        # Non-streaming frame: append behind any buffered tokens and flush the whole batch NOW so it
-        # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
-        # order even if the coalesce timer fires on the loop at the same moment.
-        from agent.async_utils import safe_schedule_threadsafe
+        # 非流式帧：与已缓冲的流式 token 合并为一个不可分割批次，在锁内按到达顺序投递至事件循环发送队列（绝不阻塞工作线程）。
         with self._token_lock:
+            if self._closed:
+                return False
             self._pending_tokens.append(line)
             batch, self._pending_tokens = self._pending_tokens, []
             if on_loop:
-                self._loop.create_task(self._safe_send_many(batch))
-                return True
-            fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
-            if fut is None:
-                self._closed = True
-                return False
-        try:
-            fut.result(timeout=_WS_WRITE_TIMEOUT_S)
-            return not self._closed
-        except concurrent.futures.TimeoutError:  # builtin TimeoutError on 3.11+
-            # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
-            # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
-            # live windows after one slow write; _safe_send_many latches on a real error.
-            _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
-            return not self._closed
-        except Exception as exc:
-            self._closed = True
-            _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
-            return False
+                self._enqueue_batch_on_loop(batch)
+            else:
+                try:
+                    self._loop.call_soon_threadsafe(self._enqueue_batch_on_loop, batch)
+                except RuntimeError:
+                    self._closed = True
+                    return False
+        return not self._closed
 
     def _arm_token_flush(self) -> None:  # loop thread
         if not self._closed:
@@ -175,7 +265,7 @@ class WSTransport:
             self._token_flush_armed = False
             batch, self._pending_tokens = self._pending_tokens, []
             if batch and not self._closed:
-                self._loop.create_task(self._safe_send_many(batch))
+                self._enqueue_batch_on_loop(batch)
 
     @property
     def closed(self) -> bool:
@@ -183,14 +273,40 @@ class WSTransport:
 
     async def write_async(self, obj: dict) -> bool:
         """Send from the owning loop; awaits until the frame is on the wire. Buffered tokens are flushed
-        ahead of it in the SAME batch so nothing slips between."""
+        ahead of it in the SAME batch via the shared FIFO queue so nothing slips between."""
         if self._closed:
             return False
+        line = serialize_frame(obj, self._peer, _log)
+        done_future: asyncio.Future[bool] = self._loop.create_future()
         with self._token_lock:
+            if self._closed:
+                return False
             batch, self._pending_tokens = self._pending_tokens, []
-            batch.append(serialize_frame(obj, self._peer, _log))
-        await self._safe_send_many(batch)
-        return not self._closed
+            batch.append(line)
+            self._enqueue_batch_on_loop(batch, done_future)
+        return await done_future
+
+    async def flush_async(self) -> bool:
+        """等待在此之前已入队的全部帧完成发送（用于有序停机或测试屏障）。"""
+        if self._closed:
+            return False
+        done_future: asyncio.Future[bool] = self._loop.create_future()
+        with self._token_lock:
+            if self._closed:
+                return False
+            batch, self._pending_tokens = self._pending_tokens, []
+            self._enqueue_batch_on_loop(batch, done_future)
+        return await done_future
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """从非事件循环线程同步等待当前已入队帧全部发送完毕。"""
+        if self._closed or self._on_loop():
+            return not self._closed
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self.flush_async(), self._loop)
+            return bool(fut.result(timeout=timeout))
+        except Exception:
+            return False
 
     async def _safe_send_many(self, lines: list[str]) -> None:
         """Send one indivisible batch of pre-serialized frames in wire order."""
@@ -211,7 +327,7 @@ class WSTransport:
                     self._closed = True
                     _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
                                  self._peer, _WS_SEND_DEADLINE_S)
-                    self._loop.create_task(self._close_socket(1011, "send deadline"))
+                    self._request_close_socket(1011, "send deadline")
                     return
                 except UnicodeEncodeError as exc:
                     # A single illegal UTF-8 frame (lone surrogate) must not tear down the socket.
@@ -228,12 +344,16 @@ class WSTransport:
         if self._token_flush_handle is not None:
             self._token_flush_handle.cancel()
             self._token_flush_handle = None
+        if self._on_loop():
+            self._drain_queue_as_failed()
+            if self._writer_task is not None and not self._writer_task.done():
+                self._writer_task.cancel()
 
     def abort(self) -> None:
         """Close from any thread and drop the socket with 1011 so the client reconnects and replays
         (fanout overflow). One-shot: N mirrored sessions overflowing on this socket schedule one close."""
         self._closed = True
-        with self._token_lock:
+        with self._abort_lock:
             if self._abort_requested:
                 return
             self._abort_requested = True
@@ -388,7 +508,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1
-            _log.error("ws ready frame send failed peer=%s", peer)
+            _log.warning("ws ready frame send failed peer=%s", peer)
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())

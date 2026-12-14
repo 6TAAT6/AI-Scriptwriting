@@ -16,11 +16,37 @@ from seatbelt import _SOURCE_DIRS
 from worker_relay import SocketRelay
 
 
+DEFAULT_CONTAINER_MEMORY = "1g"
+DEFAULT_CONTAINER_CPUS = "2"
+_MEMORY_LIMIT_RE = re.compile(r"^[1-9][0-9]{0,5}[kmgKMG]?$")
+_CPU_LIMIT_RE = re.compile(r"^(?:[1-9][0-9]?|[0-9]+\.[0-9]{1,2})$")
+
+
+def _parse_memory_limit(raw, default=DEFAULT_CONTAINER_MEMORY):
+    value = default if raw in (None, "") else str(raw).strip()
+    if not _MEMORY_LIMIT_RE.fullmatch(value):
+        raise ValueError("员工容器内存配额格式不正确。")
+    return value
+
+
+def _parse_cpu_limit(raw, default=DEFAULT_CONTAINER_CPUS):
+    value = default if raw in (None, "") else str(raw).strip()
+    if not _CPU_LIMIT_RE.fullmatch(value):
+        raise ValueError("员工容器 CPU 配额格式不正确。")
+    parsed = float(value)
+    if parsed < 0.1 or parsed > 64.0:
+        raise ValueError("员工容器 CPU 配额超出安全范围。")
+    return value
+
+
 def container_command(options, ipc, name, port, env):
     """只把代码、解释器和当前账号资料映射入容器；宿主配置目录始终不可见。"""
     image = options.get("linuxWorkerImage", "")
     if not re.fullmatch(r"(?:sha256:|[^\s]+@sha256:)[a-f0-9]{64}", image):
         raise ValueError("Linux 员工镜像必须使用固定 sha256 标识。")
+    memory = _parse_memory_limit(options.get("linuxWorkerMemory"), DEFAULT_CONTAINER_MEMORY)
+    memory_swap = _parse_memory_limit(options.get("linuxWorkerMemorySwap"), memory)
+    cpus = _parse_cpu_limit(options.get("linuxWorkerCpus"), DEFAULT_CONTAINER_CPUS)
     repo = Path(options["repoRoot"]).resolve(strict=True)
     home = Path(options["home"]).resolve(strict=True)
     if repo == home or repo in home.parents or home in repo.parents:
@@ -36,6 +62,11 @@ def container_command(options, ipc, name, port, env):
         raise ValueError("账号可信配置不能缺失或使用符号链接。")
     command = ["run", "--rm", "--init", "--name", name, "--network", "none", "--read-only",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
+               # 硬性内存与 CPU 配额（memory-swap 与 memory 对齐禁止失控换页），防止单容器异常拖垮宿主机。
+               "--memory", memory, "--memory-swap", memory_swap, "--cpus", cpus,
+               # 覆盖基础镜像残留的 VOLUME /var/lib/postgresql/data 声明，阻断启动阶段自动创建匿名卷；
+               # 挂载为只读、禁执行、禁设备的微小型 tmpfs，保持 --read-only 根文件系统隔离不变量。
+               "--tmpfs", "/var/lib/postgresql/data:ro,size=1m,noexec,nosuid,nodev",
                "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", str(home / "workspace")]
     def mount(source, target=None, readonly=True):
         source = Path(source)
@@ -86,8 +117,8 @@ def launch(options, listener, env):
             return child.wait()
         finally:
             relay.close()
-            # docker run 的客户端可能先退出；显式回收独立容器及其全部后代。
-            subprocess.run([*docker.command, "rm", "--force", name], stdin=subprocess.DEVNULL,
+            # docker run 的客户端可能先退出；显式回收独立容器、关联匿名卷及全部后代，阻断后续匿名卷泄漏。
+            subprocess.run([*docker.command, "rm", "--force", "-v", name], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
                            start_new_session=True)
             for sig, handler in previous.items():

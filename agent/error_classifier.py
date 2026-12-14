@@ -365,7 +365,8 @@ _CONTENT_POLICY_BLOCKED_PATTERNS = (
     "violates our usage policies", "violates openai's usage policies", "your request was flagged by",
     "prompt was flagged by our safety", "responses cannot be generated due to safety",
     "content_filter", "responsibleaipolicyviolation", "new_sensitive",
-    "content exists risk",
+    "content exists risk", "inappropriate content", "data_inspection_failed",
+    "provider_content_filtered",
 )
 
 # Auth patterns (non-status-code signals).
@@ -542,6 +543,8 @@ def is_reasoning_required_rejection(error_msg: str) -> bool:
     reaction is to step the effort up to the lowest level rather than drop the field (a dropped field
     also works, but tells the caller nothing about the next call)."""
     msg = (error_msg or "").lower()
+    if "provider_reasoning_required" in msg:
+        return True
     token = _REASONING_FIELD_TOKEN.search(msg)
     if token is None:
         return False
@@ -564,6 +567,8 @@ def is_reasoning_field_rejection(error_msg: str) -> bool:
     rule separates it from the forward wordings. Cost is one dropped-disable retry before the
     spent path takes the fallback chain; the auxiliary ladder already treated it this way."""
     msg = (error_msg or "").lower()
+    if "provider_reasoning_rejected" in msg:
+        return True
     if _REASONING_PARAM_REJECTION.search(msg):
         return True
     token = _REASONING_FIELD_TOKEN.search(msg)
@@ -648,6 +653,9 @@ _ERROR_CODE_VERDICTS: Dict[str, Verdict] = {
     **dict.fromkeys(("context_length_exceeded", "max_tokens_exceeded"), _V_CONTEXT_OVERFLOW),
     **dict.fromkeys(_MEMORY_CEILING_ERROR_CODES, _V_OVERLOADED),
     "invalid_encrypted_content": _V_INVALID_ENCRYPTED,
+    "provider_reasoning_required": {**_V_REASONING_MANDATORY, "error_context": {"reasoning_floor_required": True}},
+    "provider_reasoning_rejected": _V_REASONING_MANDATORY,
+    "provider_content_filtered": _V_CONTENT_BLOCKED,
 }
 
 # Provider-native status codes that arrive as a bare ``{"error": {"code": …}}`` body
@@ -1136,6 +1144,47 @@ def _oversized_message_content_rejection(body: Any) -> bool:
     return False
 
 
+_EXACT_REASONING_DETAIL_LOC = re.compile(
+    r"^(?:reasoning(?:\.(?:effort|enabled|summary|max_tokens))?|reasoning_effort"
+    r"|thinking(?:\.(?:type|budget_tokens))?|thinking_config|thinking_budget|enable_thinking|think)$",
+    re.IGNORECASE,
+)
+
+
+def _reasoning_rejection_verdict(c: _Ctx) -> Optional[Verdict]:
+    """识别 400/422 下的思考参数拒绝（含 Studio 结构化错误码与 Pydantic 422 detail[].loc），返回主循环恢复判定。"""
+    code, msg = c.code, c.msg
+    if code == "provider_reasoning_required":
+        return {**_V_REASONING_MANDATORY, "error_context": {"reasoning_floor_required": True}}
+    if code in {"provider_reasoning_rejected", "invalid_reasoning_effort"}:
+        return _V_REASONING_MANDATORY
+    if _REASONING_MANDATORY_PATTERN in msg or is_reasoning_required_rejection(msg):
+        return {**_V_REASONING_MANDATORY, "error_context": {"reasoning_floor_required": True}}
+    if is_reasoning_field_rejection(msg):
+        return _V_REASONING_MANDATORY
+    details = c.body.get("detail") if isinstance(c.body, dict) else None
+    for item in details if isinstance(details, list) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("loc"), list):
+            continue
+        loc_parts = [str(part) for idx, part in enumerate(item["loc"]) if not (idx == 0 and str(part) in {"body", "payload"})]
+        loc_str = ".".join(loc_parts)
+        if not _EXACT_REASONING_DETAIL_LOC.match(loc_str):
+            continue
+        item_type = str(item.get("type") or "").strip().lower()
+        item_msg = str(item.get("msg") or "").strip().lower()
+        item_input = str(item.get("input") or "").strip().lower()
+        is_unknown_field = item_type in {"extra_forbidden", "unrecognized_field"} or "extra inputs are not permitted" in item_msg
+        if not is_unknown_field and (
+            item_type in {"enum", "literal_error"} or item_type.startswith("value_error")
+            or any(m in item_msg for m in _REASONING_REQUIRED_MARKERS)
+        ) and (item_input in {"none", "off", "disabled", "false", "0"} or "none" in item_msg or any(
+            lvl in item_msg for lvl in ("minimal", "low", "medium", "high", "xhigh")
+        )):
+            return {**_V_REASONING_MANDATORY, "error_context": {"reasoning_floor_required": True}}
+        return _V_REASONING_MANDATORY
+    return None
+
+
 def _classify_400(c: _Ctx) -> Verdict:
     """400 Bad Request — image/tool shapes, request-shape rejections, overflow, or generic."""
     msg, code = c.msg, c.code
@@ -1169,8 +1218,9 @@ def _classify_400(c: _Ctx) -> Verdict:
     # OpenRouter) or a chat-only relay that does not accept ``reasoning_effort: none`` at all
     # (#114460). Deterministic for the request shape, but the only bad field is the disable — the
     # loop drops it and retries once. Must precede request-validation, which would abort as format_error.
-    if _REASONING_MANDATORY_PATTERN in msg or is_reasoning_field_rejection(msg):
-        return _V_REASONING_MANDATORY
+    reasoning_verdict = _reasoning_rejection_verdict(c)
+    if reasoning_verdict is not None:
+        return reasoning_verdict
     # 400 blaming a field this route never sent (Codex OAuth injects then rejects
     # prompt_cache_retention ~20% of the time): transient, retry identical request.
     if _is_server_injected_param_rejection(msg, c.provider_slug):
@@ -1209,10 +1259,16 @@ def _classify_400(c: _Ctx) -> Verdict:
 
 
 def _classify_image_tool_422(c: _Ctx) -> Verdict:
-    """422: pydantic relays report the same content-field shapes as 400 (#104731, #112473)."""
+    """422: pydantic relays report the same content-field and reasoning shapes as 400 (#104731, #112473)."""
     if _oversized_message_content_rejection(c.body):
         return _V_IMAGE_TOO_LARGE
-    return _first_match(c.msg, _IMAGE_TOOL_RULES) or _V_FORMAT_ERROR
+    verdict = _first_match(c.msg, _IMAGE_TOOL_RULES)
+    if verdict is not None:
+        return verdict
+    reasoning_verdict = _reasoning_rejection_verdict(c)
+    if reasoning_verdict is not None:
+        return reasoning_verdict
+    return _V_FORMAT_ERROR
 
 
 # 401 not retryable on its own: rotation/refresh run before the retryability

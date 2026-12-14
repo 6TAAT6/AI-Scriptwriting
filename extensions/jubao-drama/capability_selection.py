@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 
 from hermes_constants import get_hermes_home
@@ -38,11 +39,16 @@ def capability_for_skill(name):
     return value if value in CAPABILITIES else _REGISTERED_NAMES.get(value)
 
 
-def _table(conn):
+def _init_skill_table(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS drama_skill_sessions (session_id TEXT PRIMARY KEY, skills TEXT NOT NULL)")
     # 启用时间供收尾自动交付判断哪些回复属于独立技能；旧记录没有时间，只影响启用前的历史补存。
     if "activated_at" not in {row[1] for row in conn.execute("PRAGMA table_info(drama_skill_sessions)")}:
         conn.execute("ALTER TABLE drama_skill_sessions ADD COLUMN activated_at REAL")
+
+
+def _table(conn):
+    from .creative_scope import ensure_plugin_schema
+    ensure_plugin_schema(conn, "drama_skill_sessions", _init_skill_table)
 
 
 def skills_activated_at(session_id):
@@ -56,52 +62,41 @@ def active_skills(session_id):
     """子任务沿用父会话的选择，账号路径由现有 profile 作用域绑定。"""
     if not isinstance(session_id, str) or not session_id:
         return []
-    state = get_hermes_home() / "state.db"
-    parents = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) if state.is_file() else None
-    try:
-        with closing(plugin_db("jubao-drama")) as conn:
-            _table(conn)
-            seen = set()
-            while session_id and session_id not in seen and len(seen) < 100:
-                seen.add(session_id)
-                row = conn.execute("SELECT skills FROM drama_skill_sessions WHERE session_id=?", (session_id,)).fetchone()
-                if row:
-                    return json.loads(row[0])
-                if parents is None:
-                    break
-                parent = parents.execute("SELECT parent_session_id FROM sessions WHERE id=?", (session_id,)).fetchone()
-                session_id = parent[0] if parent else ""
-    finally:
-        if parents is not None:
-            parents.close()
+    from .creative_scope import lookup_parent_session_id
+    with closing(plugin_db("jubao-drama")) as conn:
+        _table(conn)
+        seen = set()
+        while session_id and session_id not in seen and len(seen) < 100:
+            seen.add(session_id)
+            row = conn.execute("SELECT skills FROM drama_skill_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row:
+                return json.loads(row[0])
+            session_id = lookup_parent_session_id(session_id)
     return []
 
 
 def _creative_table(conn):
-    conn.execute("CREATE TABLE IF NOT EXISTS drama_creative_requests (session_id TEXT PRIMARY KEY, marked_at REAL NOT NULL)")
+    from .creative_scope import ensure_plugin_schema
+    ensure_plugin_schema(
+        conn,
+        "drama_creative_requests",
+        lambda c: c.execute("CREATE TABLE IF NOT EXISTS drama_creative_requests (session_id TEXT PRIMARY KEY, marked_at REAL NOT NULL)"),
+    )
 
 
 def requested_creative(session_id):
     """本对话（含压缩前的父会话）是否在未选 Agent/技能时要过稿件。"""
     if not isinstance(session_id, str) or not session_id:
         return False
-    state = get_hermes_home() / "state.db"
-    parents = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) if state.is_file() else None
-    try:
-        with closing(plugin_db("jubao-drama")) as conn:
-            _creative_table(conn)
-            seen = set()
-            while session_id and session_id not in seen and len(seen) < 100:
-                seen.add(session_id)
-                if conn.execute("SELECT 1 FROM drama_creative_requests WHERE session_id=?", (session_id,)).fetchone():
-                    return True
-                if parents is None:
-                    break
-                parent = parents.execute("SELECT parent_session_id FROM sessions WHERE id=?", (session_id,)).fetchone()
-                session_id = parent[0] if parent else ""
-    finally:
-        if parents is not None:
-            parents.close()
+    from .creative_scope import lookup_parent_session_id
+    with closing(plugin_db("jubao-drama")) as conn:
+        _creative_table(conn)
+        seen = set()
+        while session_id and session_id not in seen and len(seen) < 100:
+            seen.add(session_id)
+            if conn.execute("SELECT 1 FROM drama_creative_requests WHERE session_id=?", (session_id,)).fetchone():
+                return True
+            session_id = lookup_parent_session_id(session_id)
     return False
 
 
@@ -198,11 +193,9 @@ def _restore_selection(messages, session_id, missing):
 
 
 def pre_llm_selection(*, user_message=None, session_id="", **_kwargs):
-    """在模型切换通知与用户消息合并前绑定；旧会话仅回放原始用户授权。"""
+    """在模型切换通知与用户消息合并前绑定；仅按当前有效压缩谱系读取用户行，跳过工具与助手大字段且实时感知原地更新。"""
     from agent.delegation_context import is_delegated_child_context
 
-    # 超级管理员沿用的运营 profile 不受工具限制，但同样需要记录用户选择：稿件归属、要求清单与设定库
-    # 都按已选 Agent/技能判断。此前只在受限账号记录，超级管理员选择 Agent 后无法保存稿件。
     if not session_id or is_delegated_child_context():
         return
     existing = _selection_record_kinds(session_id)
@@ -211,17 +204,17 @@ def pre_llm_selection(*, user_message=None, session_id="", **_kwargs):
         if state.is_file():
             from hermes_state import SessionDB
 
-            # 原始用户行保留选择控制区；模型请求中的合并行已失去这个边界。
-            # 显示历史包含压缩前原文，但排除撤回行；摘要和内部通知另行过滤。
             with closing(SessionDB(state, read_only=True)) as database:
                 lineage = database._resume_lineage_ids(session_id)
-                # 已有的绑定和停用记录优先；独立技能的状态不能阻止主 Agent 恢复。
                 for parent in lineage:
                     if parent != session_id:
                         existing.update(_selection_record_kinds(parent))
                 if "agent" not in existing:
-                    history = database.get_messages(
-                        session_id, include_compacted=True, include_ancestors=True)
+                    if hasattr(database, "get_lineage_user_messages"):
+                        history = database.get_lineage_user_messages(session_id)
+                    else:
+                        history = database.get_messages(
+                            session_id, include_compacted=True, include_ancestors=True)
                     _restore_selection(history, session_id, {"agent", "skill"} - existing)
     content = latest_user_content({"messages": [{"role": "user", "content": user_message}]})
     _apply_commands(invocation_commands(content), session_id)

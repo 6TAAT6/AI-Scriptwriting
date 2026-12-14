@@ -314,3 +314,336 @@ test('上游流缺少完成回执时返回明确错误，两种协议的正常�
     assert.ok(!normal.text.includes('event: error'), '原生完成回执无需额外伪造 [DONE]')
   }
 })
+
+test('员工私有通道只转发番茄官方公开书目且不泄露账号凭证', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'studio-fanqie-'))
+  const unixSocket = path.join(root, 'broker.sock')
+  const broker = await createInferenceBroker({ unixSocket, baseUrl: 'http://127.0.0.1:1/v1', apiKey: CANARY,
+    models: ['fixture-model'], defaultModel: 'fixture-model', apiMode: 'chat_completions' })
+  t.after(async () => { await broker.close(); await rm(root, { recursive: true, force: true }) })
+  const a = broker.scope('fanqie-a'), b = broker.scope('fanqie-b')
+  const called = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    called.push([String(url), options])
+    if (String(url).endsWith('/page/7676486220452482072'))
+      return new Response('', { status: 302, headers: { location: 'http://127.0.0.1:1/' + CANARY } })
+    return new Response('<html>公开书目</html>', { headers: { 'content-type': 'text/html', 'set-cookie': CANARY } })
+  })
+  const call = (route, { token = a.token, method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = httpRequest({ socketPath: unixSocket, path: new URL(a.base_url).pathname + route,
+      method, headers: { authorization: 'Bearer ' + token, ...headers } }, res => {
+      const chunks = []; res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }))
+    }); req.once('error', reject); req.end()
+  })
+  const endpoint = '/reference/fanqie'
+  assert.equal((await call(endpoint + '/rank', { token: b.token })).status, 401)
+  assert.equal((await call(endpoint + '/rank', { method: 'POST' })).status, 405)
+  assert.equal((await call(endpoint + '/rank', { headers: { origin: 'http://localhost' } })).status, 403)
+  assert.equal((await call(endpoint + '/rank?url=https://example.invalid')).status, 404)
+  assert.equal((await call(endpoint + '/page/https://example.invalid')).status, 404)
+  assert.equal(called.length, 0)
+  const rank = await call(endpoint + '/rank/0_2_1139', { headers: { cookie: CANARY, 'x-employee-data': CANARY } })
+  assert.equal(rank.status, 200)
+  assert.equal(rank.text, '<html>公开书目</html>')
+  assert.equal(rank.headers['set-cookie'], undefined)
+  assert.equal(called[0][0], 'https://fanqienovel.com/rank/0_2_1139')
+  assert.equal(called[0][1].redirect, 'error')
+  assert.ok(!JSON.stringify(called[0][1]).includes(CANARY) && !JSON.stringify(called[0][1]).includes(a.token))
+  const redirect = await call(endpoint + '/page/7676486220452482072')
+  assert.equal(redirect.status, 502)
+  assert.ok(!redirect.text.includes(CANARY))
+  assert.equal(redirect.headers.location, undefined)
+  broker.revoke('fanqie-a')
+  assert.equal((await call(endpoint + '/rank')).status, 401)
+  assert.equal(called.length, 2)
+})
+
+test('上游拒绝结构化格式时按请求实际携带格式精确分类，不误判普通 400 或内容过滤', async t => {
+  const { upstreamFailure } = await import('../inference-errors.mjs')
+  for (const data of [
+    { error: { message: 'Invalid json_schema: additionalProperties is not supported', type: 'invalid_request_error' } },
+    { error: { param: 'json_schema', message: 'rejected' } },
+    { error: { message: 'Unknown name "additionalProperties" at response_schema' } },
+    { error: { message: 'json_object is not supported by this model', type: 'invalid_request_error' } },
+    { error: { message: 'JSON mode is not enabled for this model' } },
+    { error: { message: "Function calling with a response mime type: 'application/json' is unsupported" } },
+    { error: { message: 'compile_grammar_error: grammar token limit exceeded for response_format' } },
+    { error: { message: 'Unknown parameter: text.format' } },
+    { error: { param: 'guided_grammar', message: 'grammar compilation failed' } },
+  ]) {
+    const err = upstreamFailure(400, data, { structuredFormat: true })
+    assert.equal(err.code, 'provider_response_schema_rejected', JSON.stringify(data))
+    assert.equal(err.status, 400)
+  }
+  // 明确的上下文超限枚举即使同时提及 json_schema，也必须保留 context_length_exceeded，避免重发超长请求。
+  assert.equal(
+    upstreamFailure(400, {
+      error: { code: 'context_length_exceeded', message: 'Invalid request: maximum context length exceeded during json_schema generation' }
+    }, { structuredFormat: true }).code,
+    'context_length_exceeded'
+  )
+  // 请求未携带结构化格式时，即使上游错误消息包含 json_schema / json_object，也不能误判为格式拒绝。
+  assert.equal(
+    upstreamFailure(400, { error: { message: 'Invalid json_schema in prompt example' } }, { structuredFormat: false }).code,
+    'provider_request_rejected'
+  )
+  // 请求虽携带结构化格式，但上游明确指出是其他参数（如 messages.0.content）报错，保持普通请求拒绝。
+  assert.equal(
+    upstreamFailure(400, { error: { param: 'messages.0.content', message: 'Invalid content mentioning json_schema' } }, { structuredFormat: true }).code,
+    'provider_request_rejected'
+  )
+  // 内容过滤（含嵌套与顶层 ResponseErrorEvent SSE 结构）映射为专门的 provider_content_filtered；明确上下文超限和普通参数错误中出现 content_filter 字段名不得误分。
+  assert.equal(
+    upstreamFailure(400, { error: { code: 'content_filter', message: 'response_format blocked by safety' } }, { structuredFormat: true }).code,
+    'provider_content_filtered'
+  )
+  assert.equal(
+    upstreamFailure(400, { error: { code: 'data_inspection_failed', message: 'Output data may contain inappropriate content. ' + CANARY } }).code,
+    'provider_content_filtered'
+  )
+  assert.equal(
+    upstreamFailure(200, { type: 'error', error: { message: 'Output data may contain inappropriate content. ' + CANARY } }).code,
+    'provider_content_filtered'
+  )
+  assert.equal(
+    upstreamFailure(200, { type: 'error', code: 'data_inspection_failed', message: 'Output data may contain inappropriate content. ' + CANARY }).code,
+    'provider_content_filtered'
+  )
+  assert.equal(
+    upstreamFailure(400, { error: { code: 'context_length_exceeded', message: 'Prompt exceeds maximum tokens (content_filter skipped) ' + CANARY } }).code,
+    'context_length_exceeded'
+  )
+  assert.equal(
+    upstreamFailure(400, { error: { code: 'invalid_request_error', param: 'content_filter', message: 'Invalid value for content_filter ' + CANARY } }).code,
+    'provider_request_rejected'
+  )
+  assert.equal(
+    upstreamFailure(400, { error: { code: 'invalid_request_error', message: 'Unrecognized request argument supplied: content_filter ' + CANARY } }).code,
+    'provider_request_rejected'
+  )
+
+  // 真实 HTTP 代理联测：首次带 json_object 被拒返回 provider_response_schema_rejected，员工剥离格式重试即返回裸 JSON。
+  const seen = []
+  const upstream = createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+    seen.push(body)
+    res.setHeader('content-type', 'application/json')
+    if (body.metadata?.rejectContentParam) {
+      res.writeHead(400)
+      return res.end(JSON.stringify({ error: { param: 'messages.0.content', message: 'bad json_schema text ' + CANARY } }))
+    }
+    if (body.metadata?.reasoningCase === 'unknown_param_with_none') {
+      res.writeHead(400)
+      return res.end(JSON.stringify({
+        error: { code: 'unknown_parameter', param: 'reasoning_effort', message: "Unknown parameter: 'reasoning_effort' " + CANARY }
+      }))
+    }
+    if (body.metadata?.reasoningCase === 'pydantic_422_extra_forbidden') {
+      res.writeHead(422)
+      return res.end(JSON.stringify({
+        detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Extra inputs are not permitted ' + CANARY, type: 'extra_forbidden' }]
+      }))
+    }
+    if (body.metadata?.reasoningCase === 'pydantic_422_disable_rejected') {
+      res.writeHead(422)
+      return res.end(JSON.stringify({
+        detail: [{ loc: ['body', 'reasoning', 'effort'], msg: "Input should be 'low', 'medium' or 'high' " + CANARY, type: 'literal_error', input: 'none' }]
+      }))
+    }
+    if (body.metadata?.reasoningCase === 'pydantic_422_mixed_temperature_extra_and_disable_rejected') {
+      res.writeHead(422)
+      return res.end(JSON.stringify({
+        detail: [
+          { loc: ['body', 'temperature'], msg: 'Extra inputs are not permitted ' + CANARY, type: 'extra_forbidden' },
+          { loc: ['body', 'reasoning', 'effort'], msg: "Input should be 'low', 'medium' or 'high' " + CANARY, type: 'literal_error', input: 'none' },
+        ]
+      }))
+    }
+    if (body.metadata?.reasoningCase === 'enabled_effort_enum_mentions_none') {
+      res.writeHead(400)
+      return res.end(JSON.stringify({
+        error: { param: 'reasoning_effort', code: 'invalid_value', message: "Invalid value: 'xhigh'. Supported values are: 'none', 'low', 'medium', 'high'. " + CANARY }
+      }))
+    }
+    if (body.metadata?.reasoningCase === 'mention_without_reasoning_param') {
+      res.writeHead(400)
+      return res.end(JSON.stringify({
+        error: { message: 'Prompt mentions reasoning_effort unsupported in example ' + CANARY, type: 'invalid_request_error' }
+      }))
+    }
+    if (body.response_format) {
+      res.writeHead(400)
+      return res.end(JSON.stringify({ error: { message: 'json_object is not supported by this model ' + CANARY, type: 'invalid_request_error' } }))
+    }
+    res.writeHead(200)
+    res.end(JSON.stringify({ id: 'ok-plain', model: body.model, choices: [{ message: { content: '{"operations":[]}' } }] }))
+  })
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening')
+  const diagnostics = []
+  const broker = await createInferenceBroker({
+    baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: CANARY,
+    models: ['model-a'], defaultModel: 'model-a', apiMode: 'chat_completions',
+    onDiagnostic: entry => diagnostics.push(entry),
+  })
+  t.after(async () => { await broker.close(); await new Promise(resolve => upstream.close(resolve)) })
+  const scope = broker.scope('aux-fallback')
+  const post = body => fetch(scope.base_url + '/chat/completions', {
+    method: 'POST', headers: { authorization: 'Bearer ' + scope.token, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+  const first = await post({ model: 'model-a', messages: [{ role: 'user', content: '提取要求' }], response_format: { type: 'json_object' } })
+  const firstText = await first.text()
+  assert.equal(first.status, 400)
+  assert.equal(JSON.parse(firstText).error.code, 'provider_response_schema_rejected')
+  assert.ok(!firstText.includes(CANARY))
+
+  const second = await post({ model: 'model-a', messages: [{ role: 'user', content: '提取要求' }] })
+  assert.equal(second.status, 200)
+  assert.equal(JSON.parse(await second.text()).choices[0].message.content, '{"operations":[]}')
+  assert.equal(seen.length, 2)
+  assert.deepEqual(seen[0].response_format, { type: 'json_object' })
+  assert.equal(seen[1].response_format, undefined)
+
+  const nonFormat400 = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '异常参数' }],
+    response_format: { type: 'json_object' }, metadata: { rejectContentParam: true },
+  })
+  assert.equal(nonFormat400.status, 400)
+  assert.equal(JSON.parse(await nonFormat400.text()).error.code, 'provider_request_rejected')
+  assert.ok(!JSON.stringify(diagnostics).includes(CANARY))
+
+  // 思考参数分类校验：明确拒绝关闭时返回 provider_reasoning_required，未知思考字段（即使携带 none）及 422 extra_forbidden 返回 provider_reasoning_rejected，无思考参数请求保持 provider_request_rejected，且不泄露上游原文。
+  assert.equal(
+    upstreamFailure(400, {
+      error: { param: 'reasoning.effort', message: "Invalid value: 'none'. Supported values are: 'low', 'medium', and 'high'. " + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_required'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { message: 'Reasoning is mandatory for this endpoint and cannot be disabled ' + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_required'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { code: 'unknown_parameter', param: 'reasoning_effort', message: "Unknown parameter: 'reasoning_effort' " + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_rejected'
+  )
+  assert.equal(
+    upstreamFailure(422, {
+      detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Extra inputs are not permitted ' + CANARY, type: 'extra_forbidden' }]
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_rejected'
+  )
+  assert.equal(
+    upstreamFailure(422, {
+      detail: [{ loc: ['body', 'reasoning', 'effort'], msg: "Input should be 'low', 'medium' or 'high' " + CANARY, type: 'literal_error' }]
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_required'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { message: 'Unknown name "reasoning": Cannot find field. ' + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_reasoning_rejected'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { param: 'reasoning_effort', message: "Unsupported reasoning_effort 'xhigh' " + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: false }).code,
+    'provider_reasoning_rejected'
+  )
+  // 已启用思考档位（如 xhigh）触发枚举拒绝时，即使上游支持的枚举文本包含 none，也不得误判为 provider_reasoning_required。
+  assert.equal(
+    upstreamFailure(400, {
+      error: { param: 'reasoning_effort', code: 'invalid_value', message: "Invalid value: 'xhigh'. Supported values are: 'none', 'low', 'medium', 'high'. " + CANARY }
+    }, { reasoningRequested: true, reasoningDisabled: false }).code,
+    'provider_reasoning_rejected'
+  )
+  assert.equal(
+    upstreamFailure(422, {
+      detail: [{ loc: ['body', 'reasoning', 'effort'], msg: "Input should be 'none', 'low', 'medium' or 'high' " + CANARY, type: 'literal_error', input: 'xhigh' }]
+    }, { reasoningRequested: true, reasoningDisabled: false }).code,
+    'provider_reasoning_rejected'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { param: 'reasoning_effort', message: "Unsupported reasoning_effort 'none' " + CANARY }
+    }, { reasoningRequested: false, reasoningDisabled: false }).code,
+    'provider_request_rejected'
+  )
+  assert.equal(
+    upstreamFailure(400, {
+      error: { param: 'messages.0.content', message: 'Invalid content mentioning reasoning_effort' }
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_request_rejected'
+  )
+  assert.equal(
+    upstreamFailure(422, {
+      detail: [{ loc: ['body', 'messages', 0, 'content'], msg: 'Invalid content mentioning reasoning_effort ' + CANARY, type: 'string_type' }]
+    }, { reasoningRequested: true, reasoningDisabled: true }).code,
+    'provider_request_rejected'
+  )
+
+  // 真实 HTTP 代理入口校验：覆盖 unknown_parameter+none、422 detail[].loc、无思考参数对照及完整脱敏。
+  const rUnknownNone = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '标题生成' }],
+    reasoning_effort: 'none', metadata: { reasoningCase: 'unknown_param_with_none' },
+  })
+  const rUnknownNoneText = await rUnknownNone.text()
+  assert.equal(rUnknownNone.status, 400)
+  assert.equal(JSON.parse(rUnknownNoneText).error.code, 'provider_reasoning_rejected')
+  assert.ok(!rUnknownNoneText.includes(CANARY))
+
+  const r422Extra = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '标题生成' }],
+    reasoning_effort: 'none', metadata: { reasoningCase: 'pydantic_422_extra_forbidden' },
+  })
+  const r422ExtraText = await r422Extra.text()
+  assert.equal(r422Extra.status, 422)
+  assert.equal(JSON.parse(r422ExtraText).error.code, 'provider_reasoning_rejected')
+  assert.ok(!r422ExtraText.includes(CANARY))
+
+  const r422Required = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '标题生成' }],
+    reasoning: { effort: 'none' }, metadata: { reasoningCase: 'pydantic_422_disable_rejected' },
+  })
+  const r422RequiredText = await r422Required.text()
+  assert.equal(r422Required.status, 422)
+  assert.equal(JSON.parse(r422RequiredText).error.code, 'provider_reasoning_required')
+  assert.ok(!r422RequiredText.includes(CANARY))
+
+  const r422Mixed = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '标题生成' }],
+    temperature: 0.2, reasoning: { effort: 'none' },
+    metadata: { reasoningCase: 'pydantic_422_mixed_temperature_extra_and_disable_rejected' },
+  })
+  const r422MixedText = await r422Mixed.text()
+  assert.equal(r422Mixed.status, 422)
+  assert.equal(JSON.parse(r422MixedText).error.code, 'provider_reasoning_required')
+  assert.ok(!r422MixedText.includes(CANARY))
+
+  const rEnabledEnum = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '正文生成' }],
+    reasoning_effort: 'xhigh', metadata: { reasoningCase: 'enabled_effort_enum_mentions_none' },
+  })
+  const rEnabledEnumText = await rEnabledEnum.text()
+  assert.equal(rEnabledEnum.status, 400)
+  assert.equal(JSON.parse(rEnabledEnumText).error.code, 'provider_reasoning_rejected')
+  assert.ok(!rEnabledEnumText.includes(CANARY))
+
+  const rNoReasoning = await post({
+    model: 'model-a', messages: [{ role: 'user', content: '普通对话' }],
+    metadata: { reasoningCase: 'mention_without_reasoning_param' },
+  })
+  const rNoReasoningText = await rNoReasoning.text()
+  assert.equal(rNoReasoning.status, 400)
+  assert.equal(JSON.parse(rNoReasoningText).error.code, 'provider_request_rejected')
+  assert.ok(!rNoReasoningText.includes(CANARY))
+  assert.ok(!JSON.stringify(diagnostics).includes(CANARY))
+})

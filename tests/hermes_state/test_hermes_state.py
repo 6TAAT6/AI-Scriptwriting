@@ -3823,11 +3823,14 @@ class TestOptimizeFts:
             db.append_message(session_id="s1", role="user", content=f"needle {i}")
         assert calls == []  # Four successful writes are below the boundary.
         db.append_message(session_id="s1", role="user", content="needle 3")
+        assert db.flush_maintenance(timeout=5.0) is True
         assert calls == [500]  # The fifth write gets the production page budget.
         for i in range(4, 8):
             db.append_message(session_id="s1", role="user", content=f"needle {i}")
+        assert db.flush_maintenance(timeout=5.0) is True
         assert calls == [500]
         db.append_message(session_id="s1", role="user", content="needle 8")
+        assert db.flush_maintenance(timeout=5.0) is True
         assert calls == [500, 500]  # The tenth write is the next boundary.
         assert len(db.search_messages("needle")) == 9
 
@@ -6344,24 +6347,28 @@ class TestPerformancePragmasEndToEnd:
             ro.close()
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
-        """No database: keys in config.yaml → SQLite defaults untouched."""
+        """未在 config.yaml 写 database 覆盖项时，应一致下发 DEFAULT_CONFIG 中的纯读提速 PRAGMA。"""
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
         from hermes_state import SessionDB
 
-        defaults = self._sqlite_defaults(tmp_path)
+        expected = {
+            name: DEFAULT_CONFIG["database"][name]
+            for name in ("cache_size", "mmap_size", "temp_store")
+        }
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)
         db_path = home / "state.db"
         db = SessionDB(db_path=db_path)
         try:
-            assert self._read(db._conn) == defaults
+            assert self._read(db._conn) == expected
             rconn = db._get_read_conn()
             if rconn is not None:
-                assert self._read(rconn) == defaults
+                assert self._read(rconn) == expected
         finally:
             db.close()
 
         ro = SessionDB(db_path=db_path, read_only=True)
         try:
-            assert self._read(ro._conn) == defaults
+            assert self._read(ro._conn) == expected
         finally:
             ro.close()
 

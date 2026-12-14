@@ -15,6 +15,8 @@ _ACTIONS = {
     "drama_requirements": {"list": {"include_inactive"}},
 }
 _READ_TOOLS = frozenset({"skills_list", "skill_view", "drama_rules_read", "session_search", *_ACTIONS})
+_BLIND_COLDREAD_TOOLS = frozenset({"skills_list", "skill_view"})
+BLIND_COLDREAD_MARKER = "【宿主盲测冷读隔离：仅凭本任务提供的文本作答，禁止读取父会话、设定库或历史稿件】"
 _HISTORY_FIELDS = {"query", "limit", "session_id"}
 _DESCRIPTIONS = {
     "drama_agent_document": "只读父创作会话的同 Agent 稿件。list 查询目录；read 按 document_id 读取正文，按 next_start_char 与 content_sha256 续读。不得保存、核验或导出。",
@@ -30,13 +32,41 @@ def _function(tool):
     return tool.get("function") if isinstance(tool.get("function"), dict) else tool
 
 
-def project_tools(request):
+def _request_has_blind_marker(request) -> bool:
+    if not isinstance(request, dict):
+        return False
+    if BLIND_COLDREAD_MARKER in str(request.get("instructions") or ""):
+        return True
+    for key in ("messages", "input"):
+        for item in request.get(key) or ():
+            if BLIND_COLDREAD_MARKER in json.dumps(item, ensure_ascii=False):
+                return True
+    return False
+
+
+def _session_has_blind_marker(session_id: str) -> bool:
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+    state = get_hermes_home() / "state.db"
+    if not state.is_file():
+        return False
+    try:
+        with closing(SessionDB(state, read_only=True)) as database:
+            rows = database.get_messages(session_id, include_ancestors=False, include_compacted=True)
+    except Exception:
+        return False
+    return any(BLIND_COLDREAD_MARKER in str(row.get("content") or "") for row in rows[:6])
+
+
+def project_tools(request, *, session_id: str = ""):
+    blind = _request_has_blind_marker(request) or _session_has_blind_marker(session_id)
+    permitted = _BLIND_COLDREAD_TOOLS if blind else _READ_TOOLS
     changed = deepcopy(request)
     projected = []
     for tool in changed.get("tools") or []:
         function = _function(tool)
         name = function.get("name")
-        if name not in _READ_TOOLS:
+        if name not in permitted:
             continue
         schema_key = "input_schema" if "input_schema" in function else "parameters"
         schema = function.get(schema_key) or {}
@@ -72,7 +102,9 @@ def project_tools(request):
     return changed
 
 
-def allowed(tool_name, args):
+def allowed(tool_name, args, *, session_id: str = ""):
+    if _session_has_blind_marker(session_id) and tool_name not in _BLIND_COLDREAD_TOOLS:
+        return False
     if tool_name not in _READ_TOOLS or not isinstance(args, dict):
         return False
     if tool_name in _ACTIONS:
@@ -153,6 +185,8 @@ def _history(args, parent):
 
 
 def read_parent_basis(tool_name, args, session_id):
+    if _session_has_blind_marker(session_id):
+        raise PermissionError("盲测冷读子代理仅凭当前提供的文本作答，不能读取父会话设定、历史或稿件")
     parent = parent_session(session_id)
     if tool_name == "drama_agent_document":
         result = _document(args, parent)

@@ -84,6 +84,12 @@ function collection(user: StudioUser): DraftCopy {
   } catch { return { data: null, status: 'unconfirmed' } }
 }
 
+/** 是否有任何账号的维护草稿只保存在本页内存（浏览器存储写满或不可用）：这时整页刷新会丢掉它们。 */
+export function hasUnsavedMaintenanceDrafts(): boolean {
+  return [...memory.values()].some(copy => copy.status !== 'saved' && Boolean(copy.data?.drafts.some(({ composer }) =>
+    composer.text.trim() || composer.attachments.length || composer.capabilityCommands.length)))
+}
+
 export function hasMaintenanceDrafts(user: StudioUser): boolean {
   return sameUser(user) && Boolean(collection(user).data?.drafts.some(record => parse(record, user)))
 }

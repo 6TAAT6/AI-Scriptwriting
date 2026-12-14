@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { Composer } from './Composer'
 import { workspace, type WorkspaceApi } from '../store/workspace'
@@ -39,7 +39,7 @@ test('独立合规技能叠加主Agent并随发送生效，取消后下一轮停
   const body = '只审核当前稿件。\n逐项给出依据，不改写正文。'
   fireEvent.change(screen.getByRole('textbox', { name: '给巨豹智能体发送消息' }), { target: { value: body } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送消息' })) })
-  expect(submitted).toHaveLength(1)
+  await waitFor(() => expect(submitted).toHaveLength(1))
   const first = String(submitted[0].text)
   expect(submitted[0].session_id).toBe('live-a')
   expect(field(first, '本轮能力操作')).toEqual([{ id: SKILL_ID, action: 'enable' }])

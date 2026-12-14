@@ -18,12 +18,37 @@ function versionLabel(file: Artifact): string {
   return version > 1 ? ` · 第 ${version} 版（最新）` : ''
 }
 
+/** 提取稿件用于远程预览刷新的稳定版本签名，避免仅对象引用变化就重复下载解压。 */
+function previewVersionKey(file: Artifact | null): string {
+  if (!file) return ''
+  return JSON.stringify([
+    file.contentSha256 ?? '',
+    file.sourceResponseSha256 ?? '',
+    file.previousDocumentId ?? '',
+    file.previousContentSha256 ?? '',
+    file.versions ?? '',
+    file.downloadName ?? '',
+    file.downloadPath ?? '',
+    file.downloadStatus ?? '',
+    file.sourceMessageId ?? '',
+    file.textStatistics?.hanCharacters ?? '',
+    file.textStatistics?.nonWhitespaceCharacters ?? ''
+  ])
+}
+
+/** 判断错误是否为切换文件或组件卸载触发的主动中止异常。 */
+function isAbortError(reason: unknown): boolean {
+  return (reason instanceof Error || (typeof reason === 'object' && reason !== null && 'name' in reason))
+    && (reason as { name?: unknown }).name === 'AbortError'
+}
+
 interface InspectorProps { selected: Artifact | null; onSelect: (artifact: Artifact | null) => void; onClose: () => void }
 
 export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
   const project = useStore(workspace.project)
-  const session = useStore(workspace.session)
-  const composer = useStore(workspace.composer)
+  const storedSessionId = useStore(workspace.sessionStoredId)
+  // 仅订阅待发送附件引用，避免输入框每敲一个字都触发稿件面板整棵重渲染。
+  const draftAttachments = useStore(workspace.composerAttachments)
   const sources = useStore(workspace.sources)
   const materialError = useStore(workspace.materialError)
   const [refreshing, setRefreshing] = useState(false)
@@ -36,33 +61,60 @@ export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
   // 补齐 Word 路径和状态，避免用户需要关闭再重新打开稿件。
   const activeSelected = useMemo(() => {
     if (!selected) return null
-    const latest = project?.artifacts.find(artifact => artifact.id === selected.id)
+    const artifacts = project?.artifacts ?? []
+    const latest = artifacts.find(artifact => artifact.id === selected.id)
+      ?? (selected.path ? artifacts.find(artifact => artifact.path && artifact.path === selected.path) : undefined)
+      ?? (selected.path ? artifacts.find(artifact => artifact.downloadPath && artifact.downloadPath === selected.path) : undefined)
     return latest ? { ...selected, ...latest } : selected
   }, [project, selected])
+  const previewPath = activeSelected?.path ?? ''
+  const hasInlineContent = Boolean(activeSelected?.content)
+  const previewVersion = previewVersionKey(activeSelected)
   useEffect(() => {
     let cancelled = false
     setLoaded(''); setError(''); setPreviewBusy(false); setTruncated(false)
-    if (activeSelected?.content || !activeSelected?.path || !isDocumentFile(activeSelected.path) || /\.(xls|pdf)$/i.test(activeSelected.path)) return
+    if (hasInlineContent || !previewPath || !isDocumentFile(previewPath) || /\.(xls|pdf)$/i.test(previewPath)) return
+    const controller = new AbortController()
     setPreviewBusy(true)
-    const extension = activeSelected.path.split('.').pop()?.toLowerCase()
+    const extension = previewPath.split('.').pop()?.toLowerCase()
     const office = extension === 'docx' || extension === 'xlsx' || extension === 'xlsm'
-    void gateway.file(activeSelected.path, session.storedId, !office).then(async response => {
+    void gateway.file(previewPath, storedSessionId, !office, controller.signal).then(async response => {
+      if (cancelled || controller.signal.aborted) {
+        void response.body?.cancel?.().catch(() => {})
+        return null
+      }
       if (!office) return response.json()
       const { readOfficeResponse } = await import('../lib/office-preview')
-      return { text: await readOfficeResponse(response, extension === 'docx' ? 'docx' : 'xlsx'), binary: false, truncated: false }
+      if (cancelled || controller.signal.aborted) {
+        void response.body?.cancel?.().catch(() => {})
+        return null
+      }
+      return { text: await readOfficeResponse(response, extension === 'docx' ? 'docx' : 'xlsx', controller.signal), binary: false, truncated: false }
     }).then(data => {
-      if (!cancelled) { setLoaded(data.binary ? '' : String(data.text ?? '')); setTruncated(Boolean(data.truncated)) }
-    }).catch(() => { if (!cancelled) setError('文件预览暂时不可用，仍可尝试下载。') }).finally(() => { if (!cancelled) setPreviewBusy(false) })
-    return () => { cancelled = true }
-  }, [activeSelected, session.storedId])
+      if (!cancelled && !controller.signal.aborted && data) {
+        setLoaded(data.binary ? '' : String(data.text ?? ''))
+        setTruncated(Boolean(data.truncated))
+      }
+    }).catch(reason => {
+      // 切换文件或卸载主动取消在途下载时静默忽略，不误报预览错误。
+      if (cancelled || controller.signal.aborted || isAbortError(reason)) return
+      setError('文件预览暂时不可用，仍可尝试下载。')
+    }).finally(() => {
+      if (!cancelled && !controller.signal.aborted) setPreviewBusy(false)
+    })
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [previewPath, hasInlineContent, previewVersion, storedSessionId])
   const download = async () => {
     if (!activeSelected) return
-    const accountEpoch = workspace.accountEpoch, sessionId = session.storedId
+    const accountEpoch = workspace.accountEpoch, sessionId = storedSessionId
     setDownloading(true); setError('')
     try {
       const path = activeSelected.downloadPath || activeSelected.path
       const name = activeSelected.downloadName || activeSelected.name
-      if (path && !session.storedId) throw new Error('当前会话尚未准备好下载，请稍后重试。')
+      if (path && !storedSessionId) throw new Error('当前会话尚未准备好下载，请稍后重试。')
       const blob = path ? await (await gateway.file(path, sessionId)).blob() : new Blob([activeSelected.content || ''], { type: 'text/markdown;charset=utf-8' })
       if (path && (workspace.accountEpoch !== accountEpoch || workspace.session.get().storedId !== sessionId)) return
       await saveBlob(blob, path ? name : `${name}.md`)
@@ -76,7 +128,7 @@ export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
     try { await workspace.loadMaterials() }
     finally { setRefreshing(false) }
   }
-  const allFiles: Artifact[] = [...(project?.artifacts ?? []), ...sources, ...composer.attachments.map(file => ({ id: file.path, name: file.name, path: file.path, kind: 'source' as const }))]
+  const allFiles: Artifact[] = [...(project?.artifacts ?? []), ...sources, ...draftAttachments.map(file => ({ id: file.path, name: file.name, path: file.path, kind: 'source' as const }))]
   const linkedExports = new Set(allFiles.filter(file => file.kind !== 'document' && file.downloadPath).map(file => file.downloadPath))
   // 已列出阶段稿件的导出 Word 不再单独列为“已导出文件”；仅按授权的文件路径识别。
   const unique = [...new Map(allFiles.filter(file => file.kind !== 'document' || !linkedExports.has(file.path))
@@ -97,7 +149,7 @@ export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
       </div>
     </> : <>
       <div className="inspector-body">
-          <div className="file-section-title">原稿与成果<span>{files.length}</span><span className="inspector-action-tooltip" data-tooltip={!session.storedId ? '连接创作服务后才能刷新资料。' : refreshing ? '正在刷新创作资料…' : '刷新创作资料'}><button className="icon-button" disabled={!session.storedId || refreshing} aria-label="刷新创作资料" aria-busy={refreshing} onClick={() => void refresh()}><RefreshCw size={13} className={refreshing ? 'spin' : undefined} /></button></span></div>
+          <div className="file-section-title">原稿与成果<span>{files.length}</span><span className="inspector-action-tooltip" data-tooltip={!storedSessionId ? '连接创作服务后才能刷新资料。' : refreshing ? '正在刷新创作资料…' : '刷新创作资料'}><button className="icon-button" disabled={!storedSessionId || refreshing} aria-label="刷新创作资料" aria-busy={refreshing} onClick={() => void refresh()}><RefreshCw size={13} className={refreshing ? 'spin' : undefined} /></button></span></div>
           {materialError && <p className="inline-error" role="alert">{materialError}</p>}
           {files.length ? files.map(file => <button key={file.id} className="file-row" onClick={() => onSelect(file)}><span className={`file-icon ${file.kind}`}><FileText size={17} /></span><span><strong>{file.name}</strong><small>{file.kind === 'source' ? '原始资料' : file.kind === 'document' ? '已导出文件' : file.downloadPath ? `阶段稿件 · 可下载 ${file.downloadFormat?.toUpperCase() || '文件'}` : '阶段稿件'}{file.kind === 'result' ? versionLabel(file) : ''}</small></span></button>) :
             <div className="files-empty inspector-files-empty"><span className="inspector-empty-illustration" aria-hidden="true"><BookOpen size={32} /><Sparkles size={15} className="inspector-empty-sparkle" /></span><p>上传资料，开始创作</p></div>}

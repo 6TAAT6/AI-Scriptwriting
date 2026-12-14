@@ -1,11 +1,17 @@
 """将固定 TCP 入口接到指定 Unix 通道，保持 WebSocket 与 SSE 的原始字节流。"""
 from __future__ import annotations
 
-import select
-import socket
-import threading
 import os
+import selectors
+import socket
 import stat
+import threading
+
+
+def _create_selector():
+    """优先使用 PollSelector 突破 Linux select() 的 1024 FD 上限；不支持 poll 的平台回退默认选择器。"""
+    selector_cls = getattr(selectors, "PollSelector", None) or selectors.DefaultSelector
+    return selector_cls()
 
 
 def connect_unix(destination: str, *, pin=False) -> socket.socket:
@@ -85,26 +91,60 @@ class SocketRelay:
             ended, shut = set(), set()
             for connection in sockets:
                 connection.setblocking(False)
-            while not self.closed.is_set():
-                for connection in ended:
-                    target = peer[connection]
-                    if target not in shut and not pending[target]:
-                        target.shutdown(socket.SHUT_WR)
-                        shut.add(target)
-                if len(shut) == 2:
-                    break
-                readable = [s for s in sockets if s not in ended and len(pending[peer[s]]) < 262144]
-                writable = [s for s in sockets if pending[s]]
-                reads, writes, _ = select.select(readable, writable, [], 0.25)
-                for connection in reads:
-                    data = connection.recv(65536)
-                    if data:
-                        pending[peer[connection]].extend(data)
-                    else:
-                        ended.add(connection)
-                for connection in writes:
-                    sent = connection.send(pending[connection])
-                    del pending[connection][:sent]
+            registered: dict[socket.socket, int] = {}
+            with _create_selector() as selector:
+                while not self.closed.is_set():
+                    for connection in ended:
+                        target = peer[connection]
+                        if target not in shut and not pending[target]:
+                            target.shutdown(socket.SHUT_WR)
+                            shut.add(target)
+                    if len(shut) == 2:
+                        break
+                    has_interest = False
+                    for connection in sockets:
+                        events = 0
+                        if connection not in ended and len(pending[peer[connection]]) < 262144:
+                            events |= selectors.EVENT_READ
+                        if pending[connection]:
+                            events |= selectors.EVENT_WRITE
+                        current = registered.get(connection, 0)
+                        if events != current:
+                            if events == 0:
+                                selector.unregister(connection)
+                                registered.pop(connection, None)
+                            elif current == 0:
+                                selector.register(connection, events)
+                                registered[connection] = events
+                            else:
+                                selector.modify(connection, events)
+                                registered[connection] = events
+                        if events:
+                            has_interest = True
+                    if not has_interest:
+                        self.closed.wait(0.25)
+                        continue
+                    for key, mask in selector.select(0.25):
+                        connection = key.fileobj
+                        interest = registered.get(connection, 0)
+                        # PollSelector 在 POLLHUP/POLLERR 时会同时返回 READ/WRITE；仅按当前注册事件分派读写，
+                        # 避免对已半关闭或背压暂停的套接字误调 recv()。
+                        if (mask & selectors.EVENT_READ) and (interest & selectors.EVENT_READ):
+                            try:
+                                data = connection.recv(65536)
+                            except BlockingIOError:
+                                data = None
+                            if data:
+                                pending[peer[connection]].extend(data)
+                            elif data == b"":
+                                ended.add(connection)
+                        if (mask & selectors.EVENT_WRITE) and (interest & selectors.EVENT_WRITE) and pending[connection]:
+                            try:
+                                sent = connection.send(pending[connection])
+                            except BlockingIOError:
+                                sent = 0
+                            if sent:
+                                del pending[connection][:sent]
         except (OSError, ValueError):
             # 客户端断连、容器退出和服务撤销都终止同一条字节通道。
             pass

@@ -31,6 +31,7 @@ export function createStudioEdge(options: {
   repoRoot: string
   hermesHome?: string
   publicOrigin?: string
+  allowedOrigins?: string[]
   cookieName?: string
   identity?: { enabled: boolean; company?: { serverUrl: string; callbackUrl: string; appId: string; secret: string } }
   provisionProfile?: (profile: string) => Promise<unknown>

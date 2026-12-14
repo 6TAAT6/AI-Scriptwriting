@@ -846,7 +846,11 @@ class MemoryManager:
         if not self._memory_tool_result_succeeded(tool_result):
             return
         result = json.loads(tool_result) if isinstance(tool_result, str) else tool_result
-        target = str(tool_args.get("target") or "memory")
+        result_target = result.get("target") if isinstance(result, dict) else None
+        resolved_result_target = result_target.strip() if isinstance(result_target, str) else ""
+        raw_arg_target = tool_args.get("target")
+        arg_target = raw_arg_target.strip() if isinstance(raw_arg_target, str) else ""
+        target = resolved_result_target or arg_target or "memory"
         operations = tool_args.get("operations")
         batched = isinstance(operations, list) and bool(operations)
         for index, op in enumerate(operations if batched else [tool_args], start=1):

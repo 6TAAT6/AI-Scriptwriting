@@ -752,19 +752,23 @@ async def _vision_analyze_native(
 
 def _aux_call_kwargs(messages: list, model: Optional[str], default_timeout: float, *,
                      min_timeout: Optional[float] = None) -> dict:
-    """``async_call_llm`` kwargs with ``auxiliary.vision.timeout`` / ``.temperature`` from config.
+    """``async_call_llm`` kwargs with ``auxiliary.vision.timeout`` / ``.temperature`` / ``.max_tokens`` from config.
     Local vision models (llama.cpp, ollama) can take well over 30s, hence generous defaults
     (temperature 0.1); ``min_timeout`` lets video enforce a floor."""
-    timeout, temperature = default_timeout, 0.1
+    timeout, temperature, max_tokens = default_timeout, 0.1, None
     try:
         _vision_cfg = _cfg_auxiliary("vision", default={}) or {}
         if _vision_cfg.get("timeout") is not None:
             timeout = max(float(_vision_cfg["timeout"]), float("-inf") if min_timeout is None else min_timeout)
         if _vision_cfg.get("temperature") is not None:
             temperature = float(_vision_cfg["temperature"])
+        raw_max = _vision_cfg.get("max_tokens")
+        if raw_max is not None and not isinstance(raw_max, bool) and int(raw_max) > 0:
+            max_tokens = int(raw_max)
     except Exception:
         pass
     return {"task": "vision", "messages": messages, "temperature": temperature, "timeout": timeout,
+            **({"max_tokens": max_tokens} if max_tokens is not None else {}),
             **({"model": model} if model else {})}
 
 

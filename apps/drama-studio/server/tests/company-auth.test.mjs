@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { randomBytes, randomUUID, scryptSync, createHash } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { CompanySso } from '../company-sso.mjs'
@@ -145,7 +146,10 @@ test('公司身份、原本地创建/激活/改密、管理员全员可见和原
   assert.equal((await f.request(`/admin/users/${managerId}`, { method: 'PATCH', session: root, body: { managed_organizations: ['hangzhou'] } })).status, 200)
   assert.equal((await f.request('/bootstrap', { session: manager })).status, 200)
   assert.equal((await f.request('/employee-conversations', { session: manager })).data.groups.length, 2)
-  assert.equal(JSON.parse(await readFile(path.join(f.directory, 'employee-conversation-access.json'), 'utf8')).assignments.length, 2)
+  const accessDb = new DatabaseSync(path.join(f.directory, 'employee-access.sqlite'))
+  try {
+    assert.equal(accessDb.prepare('SELECT COUNT(*) AS count FROM employee_access_assignments').get().count, 2)
+  } finally { accessDb.close() }
   const ws = new WebSocket(f.origin.replace('http:', 'ws:') + '/api/ws', { headers: { Origin: f.origin, Cookie: manager.cookie } })
   await once(ws, 'open')
   const replies = []

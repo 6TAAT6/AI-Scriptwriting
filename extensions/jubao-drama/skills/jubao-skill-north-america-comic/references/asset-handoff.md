@@ -16,14 +16,14 @@
 
 图片提示词与分镜可以依据同一视觉设定分别制作。动态漫画需要运动说明时再做视频提示词；静态漫剧采用关键帧切换与配音方案时可以跳过。提示词不是图片、参考图槽位不是实际图片、镜头表不是已生成视频。没有真实媒体时写“计划／待提供”，不编造文件路径或生成回执。
 
-已接入参考：
+已接入参考（`skill_view` 的 `file_path` 均使用以下完整路径）：
 
-- `upstream/drama-skills/docs/comic-drama-workflow.md`
-- `upstream/drama-skills/skills/short-drama-assets/source-SKILL.md`
-- `upstream/drama-skills/skills/short-drama-assets/references/identity-vs-variant.md`
-- `upstream/drama-skills/skills/short-drama-assets/references/continuity-lock.md`
-- `upstream/drama-skills/skills/short-drama-storyboard/source-SKILL.md`
-- `upstream/drama-skills/skills/short-drama-storyboard/references/shot-craft.md`
-- `upstream/drama-skills/skills/short-drama-storyboard/references/comic-keyframe-lexicon.md`
+- `references/upstream/drama-skills/docs/comic-drama-workflow.md`
+- `references/upstream/drama-skills/skills/short-drama-assets/source-SKILL.md`
+- `references/upstream/drama-skills/skills/short-drama-assets/references/identity-vs-variant.md`
+- `references/upstream/drama-skills/skills/short-drama-assets/references/continuity-lock.md`
+- `references/upstream/drama-skills/skills/short-drama-storyboard/source-SKILL.md`
+- `references/upstream/drama-skills/skills/short-drama-storyboard/references/shot-craft.md`
+- `references/upstream/drama-skills/skills/short-drama-storyboard/references/comic-keyframe-lexicon.md`
 
-上述相对路径均从本技能 `references/` 起算。参考中的 CLI、图片／视频生产、TTS、剪辑和外部adapter没有随本技能接入，不能执行或宣称成功。
+参考中的 CLI、图片／视频生产、TTS、剪辑和外部adapter没有随本技能接入，不能执行或宣称成功。

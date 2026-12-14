@@ -40,3 +40,22 @@ test('项目选择按账号恢复，隐藏或不属于当前账号的历史选�
   $currentUser.set(null); $currentUser.set(writer('b')); await loadSidebar()
   expect($selectedSidebarProjectId.get()).toBeNull()
 })
+
+test('首屏短时间内连续调用 loadSidebar 复用结果不重复发第 2 次 GET /studio/sidebar，切号或强制刷新重新拉取', async () => {
+  let requests = 0
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    requests += 1
+    return new Response(JSON.stringify(accountData($currentUser.get()!.id)), { status: 200 })
+  }))
+  $currentUser.set(writer('a'))
+  await loadSidebar()
+  await loadSidebar()
+  expect(requests).toBe(1)
+
+  await loadSidebar({ force: true })
+  expect(requests).toBe(2)
+
+  $currentUser.set(writer('b'))
+  await loadSidebar()
+  expect(requests).toBe(3)
+})

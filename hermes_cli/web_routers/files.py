@@ -331,23 +331,26 @@ async def get_media(path: str):
     """Return a gateway-local image as a base64 data URL for remote clients
     that can't read this machine's disk. Auth-gated; restricted to the image
     allowlist, a size cap AND the resolved (symlink-safe) media roots."""
-    try:
-        target = Path(path).expanduser().resolve()
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=400, detail="Invalid path")
+    def _run():
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=400, detail="Invalid path")
 
-    if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    roots = _media_serve_roots()
-    if not any(target == root or root in target.parents for root in roots):
-        raise HTTPException(status_code=403, detail="Path outside media roots")
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    if target.stat().st_size > _MEDIA_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
+        if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
+            raise HTTPException(status_code=415, detail="Unsupported media type")
+        roots = _media_serve_roots()
+        if not any(target == root or root in target.parents for root in roots):
+            raise HTTPException(status_code=403, detail="Path outside media roots")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        if target.stat().st_size > _MEDIA_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
 
-    encoded = await asyncio.to_thread(_read_base64_file, target)
-    return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+        encoded = _read_base64_file(target)
+        return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+
+    return await asyncio.to_thread(_run)
 
 
 # Remote image URLs an authenticated proxy may fetch for a client that cannot
@@ -503,25 +506,28 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
 
 @router.get("/api/files")
 async def list_managed_files(request: Request, path: Optional[str] = None):
-    policy, target, display_path = _resolve_managed_path(path, request)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
-    if not target.is_dir():
-        raise HTTPException(status_code=400, detail="Path is not a directory")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(path, request)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="Path is not a directory")
 
-    with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
-        entries = [
-            _managed_file_entry(policy, Path(entry.path))
-            for entry in scan
-            if not _is_sensitive_path(Path(entry.path))
-        ]
+        with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
+            entries = [
+                _managed_file_entry(policy, Path(entry.path))
+                for entry in scan
+                if not _is_sensitive_path(Path(entry.path))
+            ]
 
-    entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
-    locked_root = policy.locked_root
-    parent = None
-    if target.parent != target and (locked_root is None or target != locked_root):
-        parent = str(target.parent)
-    return {"path": display_path, "parent": parent, "entries": entries, **_managed_response_meta(policy)}
+        entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
+        locked_root = policy.locked_root
+        parent = None
+        if target.parent != target and (locked_root is None or target != locked_root):
+            parent = str(target.parent)
+        return {"path": display_path, "parent": parent, "entries": entries, **_managed_response_meta(policy)}
+
+    return await asyncio.to_thread(_run)
 
 
 def _managed_readable_file(request: Request, path: str) -> tuple[Any, Path, str, int, str]:
@@ -553,18 +559,21 @@ def _managed_file_size(target: Path, max_bytes: int) -> int:
 
 @router.get("/api/files/read")
 async def read_managed_file(request: Request, path: str):
-    policy, target, display_path, max_bytes, mime_type = _managed_readable_file(request, path)
-    size = _managed_file_size(target, max_bytes)
-    with _io_errors("File is not readable", "Could not read file"):
-        encoded = await asyncio.to_thread(_read_base64_file, target)
-    return {
-        "name": target.name,
-        "path": display_path,
-        "size": size,
-        "mime_type": mime_type,
-        "data_url": f"data:{mime_type};base64,{encoded}",
-        **_managed_response_meta(policy),
-    }
+    def _run():
+        policy, target, display_path, max_bytes, mime_type = _managed_readable_file(request, path)
+        size = _managed_file_size(target, max_bytes)
+        with _io_errors("File is not readable", "Could not read file"):
+            encoded = _read_base64_file(target)
+        return {
+            "name": target.name,
+            "path": display_path,
+            "size": size,
+            "mime_type": mime_type,
+            "data_url": f"data:{mime_type};base64,{encoded}",
+            **_managed_response_meta(policy),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 async def _managed_file_response(
@@ -575,11 +584,15 @@ async def _managed_file_response(
     media_only: bool = False,
 ) -> FileResponse:
     """Range-aware response after applying managed-file policy."""
-    _policy, target, _display_path, max_bytes, mime_type = _managed_readable_file(request, path)
-    if media_only and target.suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    _managed_file_size(target, max_bytes)
-    await asyncio.to_thread(_refuse_live_database, target)
+    def _prepare():
+        _policy, target, _display_path, max_bytes, mime_type = _managed_readable_file(request, path)
+        if media_only and target.suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
+            raise HTTPException(status_code=415, detail="Unsupported media type")
+        _managed_file_size(target, max_bytes)
+        _refuse_live_database(target)
+        return target, mime_type
+
+    target, mime_type = await asyncio.to_thread(_prepare)
     return FileResponse(
         path=str(target),
         media_type=mime_type,
@@ -639,12 +652,15 @@ def _managed_write_result(policy, target: Path, display_path: str) -> dict:
 
 @router.post("/api/files/upload")
 async def upload_managed_file(payload: ManagedFileUpload, request: Request):
-    policy, target, display_path = _managed_write_target(payload.path, request, payload.overwrite)
-    data, _mime_type = _decode_data_url(payload.data_url)
-    with _io_errors("File is not writable", "Could not write file"):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    return _managed_write_result(policy, target, display_path)
+    def _run():
+        policy, target, display_path = _managed_write_target(payload.path, request, payload.overwrite)
+        data, _mime_type = _decode_data_url(payload.data_url)
+        with _io_errors("File is not writable", "Could not write file"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        return _managed_write_result(policy, target, display_path)
+
+    return await asyncio.to_thread(_run)
 
 
 async def stream_upload_to_path(
@@ -664,29 +680,39 @@ async def stream_upload_to_path(
     browser aborts a large upload mid-stream.
     """
     from hermes_cli.web_server import _MANAGED_FILE_MAX_BYTES, _UPLOAD_CHUNK_BYTES
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
+    # 全部同步磁盘创建、分块写入、原子替换与清理均卸载到工作线程，避免大文件上传卡住事件循环。
+    tmp_fd, tmp_name = await asyncio.to_thread(
+        tempfile.mkstemp, prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent)
+    )
     tmp_path = Path(tmp_name)
     total = 0
     renamed = False
+    out = None
     try:
-        with os.fdopen(tmp_fd, "wb") as out:
-            while True:
-                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MANAGED_FILE_MAX_BYTES:
-                    raise HTTPException(status_code=413, detail=too_large)
-                out.write(chunk)
-        os.replace(tmp_path, target)
+        out = os.fdopen(tmp_fd, "wb")
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MANAGED_FILE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail=too_large)
+            await asyncio.to_thread(out.write, chunk)
+        await asyncio.to_thread(out.close)
+        out = None
+        await asyncio.to_thread(os.replace, tmp_path, target)
         renamed = True
     except PermissionError:
         raise HTTPException(status_code=403, detail=not_writable)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"{write_failed}: {exc}")
     finally:
+        if out is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(out.close)
         if not renamed:
-            tmp_path.unlink(missing_ok=True)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         await file.close()
     return total
 
@@ -700,50 +726,60 @@ async def upload_managed_file_stream(
 ):
     """Chunked multipart upload: constant memory and no base64 inflation, unlike
     the JSON data-URL endpoint that trips proxy body-size limits on large archives."""
-    policy, target, display_path = _managed_write_target(path, request, overwrite)
-    with _io_errors("File is not writable", "Could not create parent directory"):
-        target.parent.mkdir(parents=True, exist_ok=True)
+    def _prepare():
+        policy, target, display_path = _managed_write_target(path, request, overwrite)
+        with _io_errors("File is not writable", "Could not create parent directory"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+        return policy, target, display_path
+
+    policy, target, display_path = await asyncio.to_thread(_prepare)
     await stream_upload_to_path(
         file, target,
         too_large="File is too large",
         not_writable="File is not writable",
         write_failed="Could not write file",
     )
-    return _managed_write_result(policy, target, display_path)
+    return await asyncio.to_thread(_managed_write_result, policy, target, display_path)
 
 
 @router.post("/api/files/mkdir")
 async def create_managed_directory(payload: ManagedDirectoryCreate, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
-    if target.exists() and not target.is_dir():
-        raise HTTPException(status_code=409, detail="A file already exists at that path")
-    with _io_errors("Directory is not writable", "Could not create directory"):
-        target.mkdir(parents=True, exist_ok=True)
-    return _managed_write_result(policy, target, display_path)
+    def _run():
+        policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+        if target.exists() and not target.is_dir():
+            raise HTTPException(status_code=409, detail="A file already exists at that path")
+        with _io_errors("Directory is not writable", "Could not create directory"):
+            target.mkdir(parents=True, exist_ok=True)
+        return _managed_write_result(policy, target, display_path)
+
+    return await asyncio.to_thread(_run)
 
 
 @router.delete("/api/files")
 async def delete_managed_file(payload: ManagedFileDelete, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request)
-    if policy.locked_root is not None and target == policy.locked_root:
-        raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
-    if target.parent == target:
-        raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(payload.path, request)
+        if policy.locked_root is not None and target == policy.locked_root:
+            raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
+        if target.parent == target:
+            raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
 
-    try:
-        if target.is_dir():
-            if payload.recursive:
-                shutil.rmtree(target)
+        try:
+            if target.is_dir():
+                if payload.recursive:
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
             else:
-                target.rmdir()
-        else:
-            target.unlink()
-    except OSError as exc:
-        status_code = 409 if target.is_dir() and not payload.recursive else 500
-        raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
-    return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+                target.unlink()
+        except OSError as exc:
+            status_code = 409 if target.is_dir() and not payload.recursive else 500
+            raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
+        return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+
+    return await asyncio.to_thread(_run)
 
 
 _FS_LIST_ERRNO = (
@@ -761,25 +797,29 @@ async def fs_list(path: str, profile: Optional[str] = None):
             return await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
         except Exception as exc:
             _raise_fs_backend_error(exc)
-    target = _fs_path(path)
-    try:
-        entries = []
-        with os.scandir(target) as scan:
-            for entry in scan:
-                if entry.name in _FS_READDIR_HIDDEN or _is_sensitive_path(Path(entry.path)):
-                    continue
-                entries.append({
-                    "name": entry.name,
-                    "path": str(target / entry.name),
-                    "isDirectory": entry.is_dir(follow_symlinks=False),
-                })
-        entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
-        return {"entries": entries}
-    except OSError as exc:
-        for exc_type, code in _FS_LIST_ERRNO:
-            if isinstance(exc, exc_type):
-                return {"entries": [], "error": code}
-        return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+
+    def _list_local():
+        target = _fs_path(path)
+        try:
+            entries = []
+            with os.scandir(target) as scan:
+                for entry in scan:
+                    if entry.name in _FS_READDIR_HIDDEN or _is_sensitive_path(Path(entry.path)):
+                        continue
+                    entries.append({
+                        "name": entry.name,
+                        "path": str(target / entry.name),
+                        "isDirectory": entry.is_dir(follow_symlinks=False),
+                    })
+            entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
+            return {"entries": entries}
+        except OSError as exc:
+            for exc_type, code in _FS_LIST_ERRNO:
+                if isinstance(exc, exc_type):
+                    return {"entries": [], "error": code}
+            return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+
+    return await asyncio.to_thread(_list_local)
 
 
 @router.get("/api/fs/read-text")
@@ -805,21 +845,23 @@ async def fs_read_text(path: str, profile: Optional[str] = None):
             "text": data.decode("utf-8", errors="replace"),
             "truncated": size > _FS_TEXT_PREVIEW_MAX_BYTES,
         }
-    target, st = _fs_regular_file(_fs_path(path))
-    if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    data = await asyncio.to_thread(
-        _fs_read_bytes, target, min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES),
-    )
-    return {
-        "binary": _fs_looks_binary(data[:4096]),
-        "byteSize": st.st_size,
-        "language": _FS_PREVIEW_LANGUAGE_BY_EXT.get(target.suffix.lower(), "text"),
-        "mimeType": _fs_mime_type(target),
-        "path": str(target),
-        "text": data.decode("utf-8", errors="replace"),
-        "truncated": st.st_size > _FS_TEXT_PREVIEW_MAX_BYTES,
-    }
+
+    def _read_local():
+        target, st = _fs_regular_file(_fs_path(path))
+        if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        data = _fs_read_bytes(target, min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES))
+        return {
+            "binary": _fs_looks_binary(data[:4096]),
+            "byteSize": st.st_size,
+            "language": _FS_PREVIEW_LANGUAGE_BY_EXT.get(target.suffix.lower(), "text"),
+            "mimeType": _fs_mime_type(target),
+            "path": str(target),
+            "text": data.decode("utf-8", errors="replace"),
+            "truncated": st.st_size > _FS_TEXT_PREVIEW_MAX_BYTES,
+        }
+
+    return await asyncio.to_thread(_read_local)
 
 
 @router.post("/api/fs/write-text")
@@ -846,37 +888,41 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
             _raise_fs_backend_error(exc)
         return {"ok": True, "path": target, "byteSize": byte_size}
 
-    target = _fs_path(payload.path, decode_fallback=False)
-    if len(text.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Content too large")
+    def _write_local():
+        target = _fs_path(payload.path, decode_fallback=False)
+        encoded = text.encode("utf-8")
+        if len(encoded) > _FS_TEXT_WRITE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Content too large")
 
-    try:
-        st: Optional[os.stat_result] = target.stat()
-    except FileNotFoundError:
-        st = None
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
+        try:
+            st: Optional[os.stat_result] = target.stat()
+        except FileNotFoundError:
+            st = None
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
 
-    if st is not None and stat.S_ISDIR(st.st_mode):
-        raise HTTPException(status_code=400, detail="Path points to a directory")
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        raise HTTPException(status_code=400, detail="Only regular files can be written")
-    if not target.parent.is_dir():
-        raise HTTPException(status_code=400, detail="Parent directory does not exist")
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise HTTPException(status_code=400, detail="Path points to a directory")
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise HTTPException(status_code=400, detail="Only regular files can be written")
+        if not target.parent.is_dir():
+            raise HTTPException(status_code=400, detail="Parent directory does not exist")
 
-    tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, target)
-    except PermissionError:
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
-    return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+        tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, target)
+        except PermissionError:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
+        return {"ok": True, "path": str(target), "byteSize": len(encoded)}
+
+    return await asyncio.to_thread(_write_local)
 
 
 async def _fs_download_path(path: str, profile: Optional[str], session_id: Optional[str]) -> Path:
@@ -910,13 +956,16 @@ async def fs_read_data_url(
             _raise_fs_backend_error(exc)
         encoded = base64.b64encode(data).decode("ascii")
         return {"dataUrl": f"data:{_fs_mime_type(Path(target))};base64,{encoded}"}
-    target, st = _fs_regular_file(await _fs_download_path(path, profile, session_id))
-    if st.st_size > _FS_DATA_URL_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    encoded = await asyncio.to_thread(
-        lambda: base64.b64encode(_fs_read_bytes(target)).decode("ascii"),
-    )
-    return {"dataUrl": f"data:{_fs_mime_type(target)};base64,{encoded}"}
+    resolved = await _fs_download_path(path, profile, session_id)
+
+    def _read_local_data_url():
+        target, st = _fs_regular_file(resolved)
+        if st.st_size > _FS_DATA_URL_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        encoded = base64.b64encode(_fs_read_bytes(target)).decode("ascii")
+        return {"dataUrl": f"data:{_fs_mime_type(target)};base64,{encoded}"}
+
+    return await asyncio.to_thread(_read_local_data_url)
 
 
 @router.get("/api/fs/download")
@@ -938,8 +987,14 @@ async def fs_download(
             media_type=_fs_mime_type(target_path),
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
         )
-    target, _st = _fs_regular_file(await _fs_download_path(path, profile, session_id))
-    await asyncio.to_thread(_refuse_live_database, target)
+    resolved = await _fs_download_path(path, profile, session_id)
+
+    def _prepare_download():
+        target, _st = _fs_regular_file(resolved)
+        _refuse_live_database(target)
+        return target
+
+    target = await asyncio.to_thread(_prepare_download)
     return FileResponse(
         path=str(target),
         media_type=_fs_mime_type(target),
@@ -956,13 +1011,17 @@ async def fs_git_root(path: str, profile: Optional[str] = None):
             return {"root": await asyncio.to_thread(backend.git_root, path)}
         except Exception as exc:
             _raise_fs_backend_error(exc)
-    target = _fs_path(path)
-    try:
-        st = target.stat()
-        start = target if stat.S_ISDIR(st.st_mode) else target.parent
-    except OSError:
-        start = target
-    return {"root": _fs_find_git_root(start)}
+
+    def _find_local():
+        target = _fs_path(path)
+        try:
+            st = target.stat()
+            start = target if stat.S_ISDIR(st.st_mode) else target.parent
+        except OSError:
+            start = target
+        return {"root": _fs_find_git_root(start)}
+
+    return await asyncio.to_thread(_find_local)
 
 
 @router.get("/api/fs/default-cwd")
@@ -975,5 +1034,9 @@ async def fs_default_cwd(profile: Optional[str] = None):
         except Exception as exc:
             _raise_fs_backend_error(exc)
         return {"cwd": cwd, "branch": branch}
-    cwd = _fs_default_cwd()
-    return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+
+    def _load_local():
+        cwd = _fs_default_cwd()
+        return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+
+    return await asyncio.to_thread(_load_local)

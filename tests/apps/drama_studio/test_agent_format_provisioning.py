@@ -37,13 +37,17 @@ def test_new_accounts_receive_loadable_format_rules_for_every_agent(tmp_path, mo
             profiles.sync_worker_capabilities(home)
             assert installed.read_bytes() == source.read_bytes()
             catalog = json.loads((home / 'plugins/jubao-drama/capabilities.json').read_text())
+            for novel in (row for row in catalog if row['id'].startswith('novel-')):
+                assert '纯中文自然表述' in novel['protocol_rule'], f"{novel['id']} 必须在 protocol_rule 中要求面向用户与建议卡使用纯中文自然表述，禁止泄露 kind/outline/novel 等英文参数词"
+            novel_v11_skill = (home / 'plugins/jubao-drama/skills/jubao-agent-novel-1-1/SKILL.md').read_text()
+            assert '面向作者纯中文表达' in novel_v11_skill, "jubao-agent-novel-1-1/SKILL.md 必须明确规定面向作者与建议卡一律使用纯中文表述"
             for capability in (row for row in catalog if row['kind'] == 'skill'):
                 name = capability['skill']
                 installed = home / 'plugins/jubao-drama/skills' / name / 'SKILL.md'
                 loaded = json.loads(_serve_plugin_skill(installed, 'jubao-drama', name, preprocess=False))
                 assert loaded['success'], loaded
-                assert loaded['linked_files']['references']
-                for reference in loaded['linked_files']['references']:
+                # 单文件技能（如内容合规）没有参考目录；有参考文件的都必须能完整读取。
+                for reference in (loaded.get('linked_files') or {}).get('references') or []:
                     if reference.endswith('.md'):
                         result = json.loads(_serve_plugin_skill(installed, 'jubao-drama', name, file_path=reference, preprocess=False))
                         assert result['success'], result

@@ -117,3 +117,16 @@ test('模型切换没有运行时身份回执或回执仍是旧模型时拒绝�
   assert.equal(confirmed.result.info.model, 'writer-b')
   assert.equal(confirmed.result.info.provider, 'second')
 })
+
+test('同名模型挂在两个接入上时，只有目标接入的回执能确认切换', async () => {
+  const { modelSwitchReceipt } = await import('../session-model.mjs')
+  const catalog = { providers: [
+    { slug: 'east', aliases: ['custom:east-relay'], models: ['writer'] },
+    { slug: 'west', aliases: [], models: ['writer'] }
+  ] }
+  const call = { method: 'config.set', params: { key: 'model', value: { model: 'writer', provider: 'east' } } }
+  const receipt = provider => modelSwitchReceipt(call, { jsonrpc: '2.0', id: 1, result: { key: 'model', value: 'writer', scope: 'session', info: { model: 'writer', provider } } }, catalog)
+  assert.equal(receipt('west').error.code, 503)
+  assert.equal(receipt('custom:west').error.code, 503)
+  for (const provider of ['east', 'custom:east', 'custom:east-relay', 'native-internal-name']) assert.equal(receipt(provider).result.info.provider, provider)
+})

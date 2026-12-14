@@ -25,8 +25,8 @@ _PLUGIN_FILES = (
     "requirement_delivery.py", "requirement_turn_delivery.py", "requirement_revision.py", "requirement_workflow.py", "task_requirement_extract.py",
     "delivery_authorization.py", "continuation_context.py",
     "creative_scope.py", "ledger.py", "story_bible.py", "bible_approvals.py", "capsule.py", "context_hygiene.py",
-    "creative_tools.py", "project_view.py", "tool_scope.py", "bible_suggest.py", "progress.py", "reply_text.py", "market.py", "length_rules.py", "memory/__init__.py", "memory/base.py", "memory/sqlite_store.py",
-    "material_cells.py", "document_parameters.py", "document_read_response.py", "manuscript_text.py",
+    "creative_tools.py", "project_view.py", "tool_scope.py", "bible_suggest.py", "progress.py", "reply_text.py", "market.py", "skill_paths.py", "length_rules.py", "memory/__init__.py", "memory/base.py", "memory/sqlite_store.py",
+    "fanqie_reference.py", "material_cells.py", "document_parameters.py", "document_read_response.py", "manuscript_text.py",
     "__init__.py", "agent_profiles.py", "child_readonly.py", "creative_delegation.py", "agent_documents.py", "agent_document_reading.py", "agent_document_delegation.py", "document_evidence.py", "agent_delivery.py", "document_execution_control.py", "document_execution_evidence.py", "material_pages.py", "capability_selection.py", "capabilities.json", "skill-source-manifest.json", "security.py", "workflow.py", "documents.py", "approvals.py", "images.py", "plugin.yaml",
     "vendor/drama-agent-v3/runtime/guards.py",
     "vendor/drama-agent-v3/rules/RULES.md", "vendor/drama-agent-v3/rules/MODULES.md",
@@ -48,10 +48,32 @@ _RETIRED_FILES = (
 
 
 def _remove_retired(plugin_root: Path) -> None:
+    allowed = set(_plugin_files())
     for relative in _RETIRED_FILES:
         path = plugin_root / relative
-        if path.is_file() and not path.is_symlink():
+        if path.is_symlink() or path.is_file():
             path.unlink()
+    skills_dir = plugin_root / "skills"
+    if skills_dir.is_symlink():
+        skills_dir.unlink()
+        return
+    if skills_dir.is_dir():
+        for root_str, dirnames, filenames in os.walk(skills_dir, topdown=False, followlinks=False):
+            root_path = Path(root_str)
+            for fname in filenames:
+                existing = root_path / fname
+                rel = existing.relative_to(plugin_root)
+                if existing.is_symlink() or rel not in allowed:
+                    existing.unlink()
+            for dname in dirnames:
+                dpath = root_path / dname
+                if dpath.is_symlink():
+                    dpath.unlink()
+                else:
+                    try:
+                        dpath.rmdir()
+                    except OSError:
+                        pass
 
 
 def _plugin_files():
@@ -69,23 +91,101 @@ def _plugin_files():
             path.relative_to(_PLUGIN_SOURCE)
             for path in sorted(directory.rglob("*"))
             if path.is_file() and not path.is_symlink()
+            and "scripts" not in path.relative_to(directory).parts
+            and "__pycache__" not in path.parts
         )
     return (*_PLUGIN_FILES, *skill_files)
-# 百万级窗口按默认比例要到约 50 万 token 才压缩，模型实际读到的历史远超可靠范围。创作账号在约 16 万
-# token 时压缩并提前裁剪旧工具结果；被压缩掉的要求与设定由创作胶囊每轮补回。
-_COMPRESSION = {"threshold_tokens": 160000, "proactive_prune_tokens": 64000, "min_tail_user_messages": 3}
-# 正式版 80 次真实压缩中位耗时 234 秒，摘要多由 gpt-6.1-sol 生成；同一摘要输入实测 gemini-3.8-flash
-# 22–28 秒、gpt-6.1-sol 37–71 秒，且前者是主力创作模型（近 7 天 49% 调用）。有该模型时用它生成摘要。
-_SUMMARY_MODEL = "gemini-3.8-flash-high"
-# 压缩策略指定的模型调用失败（超时、断连、限流、中转站报错）时，在同一接入上改用的备用模型。2026-11-23 用同一份约 5 万 token
-# 对话各压缩 3 次：gpt-6-astra 3/3、gpt-6.2-sol 3/3（87–112 秒）、gpt-6.2-astra 2/3（1 次断连）；正式近一周 gpt-6.2-sol 失败率 0.4%。
-# 只用策略指定的接入，不会退回旧压缩服务；接入未授权该模型时不加备用。
-_SUMMARY_FALLBACK_MODEL = "gpt-6.2-sol"
+# 创作账号配置 27 万 token 压缩上限（单次摘要输入超过 16 万字符上限时按首尾预算采样省略），关闭 6.4 万提前裁剪以保留前缀缓存；
+# 保留尾部 4 轮真实用户消息，被压缩掉的要求与设定由创作胶囊每轮补回。
+_COMPRESSION = {"threshold_tokens": 270000, "proactive_prune_tokens": 0, "min_tail_user_messages": 4}
+# 长期记忆只开启编剧个人画像 USER.md，关闭全局笔记 MEMORY.md，防止单部作品角色名与临时设定跨对话串戏。
+_MEMORY = {"memory_enabled": False, "user_profile_enabled": True, "provider": ""}
+# SQLite 纯读提速参数：正式主库与员工工作区均强制保留 synchronous=FULL（断电防丢稿红线），严禁降为 NORMAL。
+_WORKER_DATABASE = {
+    "journal_mode": "wal",
+    "synchronous": "FULL",
+    "cache_size": -32768,
+    "mmap_size": 268435456,
+    "temp_store": 2,
+    "journal_size_limit": 67108864,
+}
+_OPERATOR_DATABASE = {
+    "journal_mode": "wal",
+    "synchronous": "FULL",
+    "cache_size": -65536,
+    "mmap_size": 268435456,
+    "temp_store": 2,
+    "journal_size_limit": 67108864,
+}
+# 创作工作区关闭 trigram 写放大（在 messages_fts_cjk 可用时跳过 trigram 写入，保留 CLI 默认开启）。
+_STUDIO_SESSIONS = {"trigram_fts": False}
+# 同题强冲突短剧摘要实测：阿里百炼 qwen3.8-flash 15.8 秒（真 1M 窗口）、glm-5.4 18.4 秒（零思考空转、真 1M 窗口），
+# codex2api.xlbby.com 的 gpt-6.2-sol 25.9 秒（1.05M 窗口、跨站防百炼整站故障与网关内容风控拦截）。
+_SUMMARY_MODEL = "qwen3.8-flash"
+_SUMMARY_FALLBACK_MODEL = "glm-5.4"
+_SUMMARY_CROSS_SITE_FALLBACK_MODEL = "gpt-6.2-sol"
+_SUMMARY_FALLBACK_MODELS = (_SUMMARY_FALLBACK_MODEL, _SUMMARY_CROSS_SITE_FALLBACK_MODEL)
+_LEGACY_SUMMARY_MODELS = frozenset({"gemini-3.8-flash-high", "qwen4-max", "gpt-6-astra", "gpt-6.1-sol"})
 
 
-def _summary_policy(home):
-    """策略仅保存模型与服务标识；连接和凭据始终从账号当前授权配置取得。"""
-    path = Path(home).parent.parent / 'studio' / 'compression-policy.json'
+def _classify_site_id(endpoint) -> str:
+    """从非回环真实上游地址提取可信站点标识；本机匿名回环代理地址返回空字符串，绝不猜测。"""
+    host = (urlsplit(str(endpoint or "")).hostname or "").strip().lower()
+    if not host or host in {"127.0.0.1", "localhost", "::1"}:
+        return ""
+    if host == "codex2api.xlbby.com" or host.startswith("codex2api."):
+        return "codex2api"
+    if host.endswith(".maas.aliyuncs.com") or host.endswith(".aliyuncs.com"):
+        return "bailian"
+    if host.endswith(".volces.com"):
+        return "volcengine"
+    return "site-" + hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+
+
+def _provider_identities(config) -> dict:
+    """读取受控 studio_security 命名空间下的接入身份映射，避免向 Hermes 核心 providers 字典写入未知键触发告警。"""
+    if not isinstance(config, dict):
+        return {}
+    security = config.get("studio_security")
+    identities = security.get("provider_identities") if isinstance(security, dict) else None
+    return identities if isinstance(identities, dict) else {}
+
+
+def _provider_site_id(entry, identity=None) -> str:
+    """优先使用代理下发的可信 site_id；运营侧直连配置回退到真实公网域名分类。"""
+    for source in (identity, entry):
+        if isinstance(source, dict):
+            explicit = source.get("site_id")
+            if isinstance(explicit, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,48}", explicit):
+                return explicit
+    if not isinstance(entry, dict):
+        return ""
+    return _classify_site_id(entry.get("base_url"))
+
+
+def _resolve_policy_provider_id(providers, raw_provider: str, is_operator: bool, identities=None):
+    """将策略中的运营接入 ID 解析为当前配置中的实际键名：先匹配默认接入携带的 operator_id，再做员工侧双重哈希映射。"""
+    if not isinstance(providers, dict) or not isinstance(raw_provider, str) or not raw_provider:
+        return None
+    if is_operator:
+        return raw_provider if raw_provider in providers else None
+    ident_map = identities if isinstance(identities, dict) else {}
+    for identifier, entry in providers.items():
+        meta = ident_map.get(identifier)
+        op_id = (meta.get("operator_id") if isinstance(meta, dict) else None) or (
+            entry.get("operator_id") if isinstance(entry, dict) else None
+        )
+        if op_id == raw_provider:
+            return identifier
+    if raw_provider in providers:
+        return raw_provider
+    mapped = _worker_provider_id(raw_provider)
+    return mapped if mapped in providers else None
+
+
+def _studio_policy(home, name, label):
+    """读取运营目录下由服务账号独占的策略文件；不存在返回 None，属主、权限或大小不对时拒绝使用。"""
+    path = Path(home).parent.parent / 'studio' / name
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -94,68 +194,238 @@ def _summary_policy(home):
         info = os.fstat(handle.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 4096):
-            raise ValueError('压缩服务策略文件不可信')
+            raise ValueError(label + '策略文件不可信')
         value = json.loads(handle.read(4097))
     if not isinstance(value, dict):
-        raise ValueError('压缩服务策略格式不正确')
-    if value.get('version') == 1:
-        if (set(value) != {'version', 'provider', 'model'} or value.get('model') != _SUMMARY_MODEL
-                or not isinstance(value.get('provider'), str)
-                or not re.fullmatch(r'studio-model-[a-f0-9]{16}', value['provider'])):
-            raise ValueError('压缩服务策略格式不正确')
-        return None if Path(home).parent.name == 'profiles' else value['provider']
-    if (value.get('version') != 2
-            or set(value) != {'version', 'provider', 'operator_provider', 'model', 'replace_model'}
-            or value.get('model') != 'gpt-6-astra' or value.get('replace_model') != _SUMMARY_MODEL
-            or value.get('provider') != _PROVIDER
-            or not isinstance(value.get('operator_provider'), str)
-            or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,79}', value['operator_provider'])):
-        raise ValueError('压缩服务策略格式不正确')
-    if Path(home).parent.name == 'profiles':
-        value = {**value, 'provider': value['operator_provider']}
+        raise ValueError(label + '策略格式不正确')
     return value
 
 
-def _summary_route(config, preferred_provider=None, current_provider=None, current_model=None):
-    """在账号已接入的服务中找到摘要模型，原压缩路由保留为备用；找不到时返回 None。"""
+def _summary_policy(home):
+    """策略仅保存模型与服务标识；连接和凭据始终从账号当前授权配置取得。"""
+    value = _studio_policy(home, 'compression-policy.json', '压缩服务')
+    if value is None:
+        return None
+    is_operator = Path(home).parent.name == 'profiles'
+    if value.get('version') == 3:
+        routes = value.get('routes')
+        effort = value.get('reasoning_effort', 'low')
+        if (set(value) - {'version', 'routes', 'reasoning_effort'}
+                or effort not in _EFFORTS
+                or not isinstance(routes, list) or not 1 <= len(routes) <= 4
+                or any(not isinstance(row, dict) or set(row) != {'provider', 'model'}
+                       or not isinstance(row['provider'], str)
+                       or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', row['provider'])
+                       or not isinstance(row['model'], str)
+                       or not _MODEL_NAME.fullmatch(row['model']) for row in routes)):
+            raise ValueError('压缩服务策略格式不正确')
+        return {'version': 3, 'reasoning_effort': effort, 'routes': [dict(row) for row in routes], 'is_operator': is_operator}
+    if value.get('version') == 1:
+        if (set(value) != {'version', 'provider', 'model'}
+                or not isinstance(value.get('model'), str) or not _MODEL_NAME.fullmatch(value['model'])
+                or not isinstance(value.get('provider'), str)
+                or not re.fullmatch(r'studio-model-[a-f0-9]{16}', value['provider'])):
+            raise ValueError('压缩服务策略格式不正确')
+        if value['model'] != _SUMMARY_MODEL:
+            if value['model'] in _LEGACY_SUMMARY_MODELS:
+                return None
+            raise ValueError('压缩服务策略格式不正确')
+        return None if is_operator else value['provider']
+    if value.get('version') == 2:
+        if (set(value) != {'version', 'provider', 'operator_provider', 'model', 'replace_model'}
+                or value.get('model') != 'gpt-6-astra'
+                or not isinstance(value.get('replace_model'), str) or not _MODEL_NAME.fullmatch(value['replace_model'])
+                or value.get('provider') != _PROVIDER
+                or not isinstance(value.get('operator_provider'), str)
+                or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,79}', value['operator_provider'])):
+            raise ValueError('压缩服务策略格式不正确')
+        if value['replace_model'] != _SUMMARY_MODEL:
+            if value['replace_model'] in _LEGACY_SUMMARY_MODELS:
+                return None
+            raise ValueError('压缩服务策略格式不正确')
+        return {**value, 'provider': value['operator_provider']} if is_operator else value
+    raise ValueError('压缩服务策略格式不正确')
+
+
+def _compression_route_entry(identifier, entry, model, effort="low"):
+    """校验单个候选接入并构造标准压缩路由节点；未启用、未包含字符串模型或连接要素不全时返回 None。"""
+    if not isinstance(identifier, str) or not identifier or not isinstance(entry, dict) or entry.get("enabled") is False:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    models = entry.get("models") or {}
+    if model not in (models if isinstance(models, (dict, list)) else ()):
+        return None
+    connection = {
+        "base_url": entry.get("base_url"),
+        "key_env": entry.get("key_env"),
+        "api_mode": entry.get("transport") or entry.get("api_mode"),
+    }
+    if not all(connection.values()):
+        return None
+    return {
+        "provider": identifier,
+        "model": model,
+        **connection,
+        "timeout": 600,
+        "no_progress_timeout": 180,
+        "reasoning_effort": effort,
+    }
+
+
+def _summary_route(config, preferred_provider=None, current_provider=None, current_model=None, *, strict_all_routes=False):
+    """在账号已接入的服务中组装主压缩与双层备用路由（同站快速备用 + 跨站异构保底）；无获批主候选时返回 None。"""
     current = (config.get("auxiliary") or {}).get("compression") or {}
+    providers = config.get('providers') or {}
+    identities = _provider_identities(config)
+    if isinstance(preferred_provider, dict) and preferred_provider.get('version') == 3:
+        effort = preferred_provider.get('reasoning_effort', 'low')
+        is_operator = bool(preferred_provider.get('is_operator'))
+        routes = preferred_provider['routes']
+        first = routes[0]
+        first_id = _resolve_policy_provider_id(providers, first['provider'], is_operator, identities=identities)
+        primary_node = _compression_route_entry(first_id, providers.get(first_id), first['model'], effort=effort)
+        if primary_node is None:
+            raise ValueError('首选压缩服务未在当前账号代理中获准，不能回退到旧服务')
+        primary_site = _provider_site_id(providers.get(first_id), identities.get(first_id))
+        if not primary_site:
+            raise ValueError('首选压缩服务缺少可信站点标识')
+        seen = {(primary_node['provider'], primary_node['model'])}
+        backups = []
+        for idx, row in enumerate(routes[1:], start=1):
+            pid = _resolve_policy_provider_id(providers, row['provider'], is_operator, identities=identities)
+            node = _compression_route_entry(pid, providers.get(pid), row['model'], effort=effort)
+            if node is None:
+                if strict_all_routes:
+                    raise ValueError(f"压缩策略备用路由未启用或缺少模型：{row['provider']} / {row['model']}")
+                continue
+            node_site = _provider_site_id(providers.get(pid), identities.get(pid))
+            if len(routes) >= 3 and idx == 1:
+                if not node_site or node_site != primary_site:
+                    raise ValueError('压缩策略第一备用路由必须与主压缩位于同一可信站点')
+            elif len(routes) >= 3 or row['provider'] != first['provider']:
+                if not node_site or node_site == primary_site:
+                    raise ValueError('压缩策略跨站保底路由必须与主压缩位于不同可信站点')
+            key = (node['provider'], node['model'])
+            if key not in seen:
+                seen.add(key)
+                backups.append(node)
+        return {**primary_node, "fallback_chain": backups, "allow_main_model_fallback": False}
+
     summary_model = _SUMMARY_MODEL
+    explicit_policy = False
     if isinstance(preferred_provider, dict):
+        explicit_policy = True
         previous_model = current.get('model') if current_model is None else current_model
         if previous_model and previous_model not in (preferred_provider['replace_model'], preferred_provider['model']):
             return None
         summary_model = preferred_provider['model']
         preferred_provider = preferred_provider['provider']
-    providers = config.get('providers') or {}
-    preference = preferred_provider or current_provider or current.get('provider')
-    ordered = list(providers)
-    if preference in providers and summary_model in (providers[preference].get('models') or {}):
-        ordered = [preference]
     elif preferred_provider:
-        raise ValueError('首选压缩服务未在当前账号代理中获准，不能回退到旧服务')
+        explicit_policy = True
+
+    preference = preferred_provider or current_provider or current.get('provider')
+    candidates = [
+        identifier for identifier, entry in providers.items()
+        if _compression_route_entry(identifier, entry, summary_model) is not None
+    ]
+    if explicit_policy:
+        if preference not in candidates:
+            raise ValueError('首选压缩服务未在当前账号代理中获准，不能回退到旧服务')
+        ordered = [preference]
+    else:
+        # 自动发现优先选用可信百炼站点；既有偏好仅在当前仍启用且包含主压缩模型时优先。
+        candidates.sort(key=lambda cid: (
+            0 if cid == preference else 1,
+            0 if _provider_site_id(providers.get(cid), identities.get(cid)) == "bailian" else 1,
+        ))
+        ordered = candidates
+
     for identifier in ordered:
-        entry = providers[identifier]
-        models = entry.get("models") or {}
-        if summary_model not in (models if isinstance(models, (dict, list)) else []):
+        primary_entry = providers.get(identifier)
+        primary_node = _compression_route_entry(identifier, primary_entry, summary_model)
+        if primary_node is None:
             continue
-        fallback = {key: value for key, value in current.items() if key != "fallback_chain"} if current.get("model") else None
-        connection = {"base_url": entry.get("base_url"), "key_env": entry.get("key_env"),
-                      "api_mode": entry.get("transport") or entry.get("api_mode")}
-        backup = ([{"provider": identifier, "model": _SUMMARY_FALLBACK_MODEL, **connection,
-                    "timeout": 600, "no_progress_timeout": 180, "reasoning_effort": "low"}]
-                  if summary_model != _SUMMARY_FALLBACK_MODEL and _SUMMARY_FALLBACK_MODEL in models else [])
-        route = {"provider": identifier, "model": summary_model, **connection,
-                 "fallback_chain": backup if preferred_provider else [fallback] if fallback and fallback.get("model") != summary_model else
-                                   list(current.get("fallback_chain") or []),
-                 "timeout": 600, "no_progress_timeout": 180, "reasoning_effort": "low"}
-        if preferred_provider or current.get('allow_main_model_fallback') is False:
-            route['allow_main_model_fallback'] = False
-        return route if all(route[key] for key in ("base_url", "key_env", "api_mode")) else None
+        primary_site = _provider_site_id(primary_entry, identities.get(identifier))
+        seen = {(identifier, summary_model)}
+        backups = []
+        # 第一备用（glm-5.4）：同接入优先，其次同站点其他已启用接入。
+        if _SUMMARY_FALLBACK_MODEL != summary_model:
+            same_node = _compression_route_entry(identifier, primary_entry, _SUMMARY_FALLBACK_MODEL)
+            if same_node is not None:
+                seen.add((identifier, _SUMMARY_FALLBACK_MODEL))
+                backups.append(same_node)
+            elif primary_site:
+                for cid, centry in providers.items():
+                    if cid != identifier and _provider_site_id(centry, identities.get(cid)) == primary_site:
+                        sib_node = _compression_route_entry(cid, centry, _SUMMARY_FALLBACK_MODEL)
+                        if sib_node is not None:
+                            seen.add((cid, _SUMMARY_FALLBACK_MODEL))
+                            backups.append(sib_node)
+                            break
+        # 第二备用（gpt-6.2-sol）：强制跨不同站点，且仅在首选站点与第二备用站点均具备可信来源且不同时建立。
+        if _SUMMARY_CROSS_SITE_FALLBACK_MODEL != summary_model and primary_site:
+            for cid, centry in providers.items():
+                if cid == identifier:
+                    continue
+                cand_site = _provider_site_id(centry, identities.get(cid))
+                if not cand_site or cand_site != "codex2api" or cand_site == primary_site:
+                    continue
+                cross_node = _compression_route_entry(cid, centry, _SUMMARY_CROSS_SITE_FALLBACK_MODEL)
+                if cross_node is not None and (cid, _SUMMARY_CROSS_SITE_FALLBACK_MODEL) not in seen:
+                    seen.add((cid, _SUMMARY_CROSS_SITE_FALLBACK_MODEL))
+                    backups.append(cross_node)
+                    break
+        return {**primary_node, "fallback_chain": backups, "allow_main_model_fallback": False}
+    return None
+
+
+def _validated_fallback_compression_route(config, existing_preference=None):
+    """当账号未接入全局主压缩模型时，重新按当前已启用 providers 白名单校验既有或默认压缩路由，绝不残留已停用接入。"""
+    providers = config.get("providers") or {}
+    candidates_to_check = []
+    if isinstance(existing_preference, dict) and existing_preference.get("provider") and existing_preference.get("model"):
+        candidates_to_check.append(existing_preference)
+    current = (config.get("auxiliary") or {}).get("compression") or {}
+    if isinstance(current, dict) and current.get("provider") and current.get("model"):
+        candidates_to_check.append(current)
+    for source in candidates_to_check:
+        cur_provider = source.get("provider")
+        cur_model = source.get("model")
+        primary = _compression_route_entry(cur_provider, providers.get(cur_provider), cur_model)
+        if primary is not None:
+            seen = {(primary["provider"], primary["model"])}
+            valid_backups = []
+            for item in source.get("fallback_chain") or []:
+                if not isinstance(item, dict):
+                    continue
+                bp, bm = item.get("provider"), item.get("model")
+                node = _compression_route_entry(bp, providers.get(bp), bm) if bp and bm else None
+                if node is not None and (bp, bm) not in seen:
+                    seen.add((bp, bm))
+                    valid_backups.append(node)
+            return {**primary, "fallback_chain": valid_backups, "allow_main_model_fallback": False}
+    def_provider, cfg_def_model = _config_default_model(config)
+    def_entry = providers.get(def_provider) if def_provider in providers else None
+    models = list((def_entry.get("models") or {})) if isinstance(def_entry, dict) else []
+    def_model = next(
+        (m for m in ("gpt-6.2-sol", "gpt-6.1-sol") if m in models),
+        cfg_def_model or (def_entry.get("model") if isinstance(def_entry, dict) else None),
+    )
+    fallback_primary = _compression_route_entry(def_provider, def_entry, def_model) if def_provider and def_model else None
+    if fallback_primary is not None:
+        alt = next((m for m in models if m != def_model), None)
+        alt_node = _compression_route_entry(def_provider, def_entry, alt) if alt else None
+        return {
+            **fallback_primary,
+            "fallback_chain": [alt_node] if alt_node is not None else [],
+            "allow_main_model_fallback": False,
+        }
     return None
 
 
 def _existing_summary_preference(home):
-    """仅沿用服务与禁止隐式回退的选择；旧scope和凭据不进入新配置。"""
+    """仅沿用服务标识、模型名与禁止隐式回退的选择；旧 scope 地址和凭据绝不进入新配置。"""
     try:
         descriptor = os.open(Path(home)/'config.yaml', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -168,8 +438,14 @@ def _existing_summary_preference(home):
         config = fast_safe_load(handle.read(131073)) or {}
     route = (config.get('auxiliary') or {}).get('compression') or {}
     value = route.get('provider')
+    chain = [
+        {'provider': row['provider'], 'model': row['model']}
+        for row in (route.get('fallback_chain') or [])
+        if isinstance(row, dict) and isinstance(row.get('provider'), str) and isinstance(row.get('model'), str)
+    ]
     return {**({'provider': value} if isinstance(value, str) else {}),
             **({'model': route['model']} if isinstance(route.get('model'), str) else {}),
+            **({'fallback_chain': chain} if chain else {}),
             **({'allow_main_model_fallback': False} if route.get('allow_main_model_fallback') is False else {})}
 _DENIED_TOOLSETS = [
     "terminal", "file", "code_execution", "browser", "web", "search",
@@ -180,8 +456,13 @@ _DENIED_TOOLSETS = [
 
 def _inference_route(value):
     required = {"base_url", "token", "model", "models", "api_mode"}
-    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {"providers", "image_models", "image_model", "model_metadata"}:
+    optional_identity = {"operator_id", "site_id"}
+    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {"providers", "image_models", "image_model", "model_metadata"} - optional_identity:
         raise ValueError("账号创建需要完整的受限模型代理配置")
+    if "operator_id" in value and (not isinstance(value["operator_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value["operator_id"])):
+        raise ValueError("模型接入运营标识无效")
+    if "site_id" in value and (not isinstance(value["site_id"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,48}", value["site_id"])):
+        raise ValueError("模型接入站点标识无效")
     endpoint = value["base_url"]
     if not isinstance(endpoint, str):
         raise ValueError("模型代理地址无效")
@@ -226,14 +507,14 @@ def _inference_route(value):
             raise ValueError('默认思考档位不受支持')
     accepted, seen = [], set()
     for entry in providers:
-        if not isinstance(entry, dict) or not required | {"id", "name"} <= set(entry) or set(entry) - required - {"id", "name", "image_models", "image_model", "model_metadata"}:
+        if not isinstance(entry, dict) or not required | {"id", "name"} <= set(entry) or set(entry) - required - {"id", "name", "image_models", "image_model", "model_metadata"} - optional_identity:
             raise ValueError("模型接入配置无效")
         identifier, name = entry["id"], entry["name"]
         if (not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", identifier)
                 or identifier in seen or not isinstance(name, str) or not 1 <= len(name) <= 80):
             raise ValueError("模型接入名称无效")
         seen.add(identifier)
-        route = _inference_route({key: entry[key] for key in required | {"image_models", "image_model", "model_metadata"} if key in entry})
+        route = _inference_route({key: entry[key] for key in required | {"image_models", "image_model", "model_metadata"} | optional_identity if key in entry})
         if urlsplit(route["base_url"]).netloc != parsed.netloc or route["token"] != value["token"]:
             raise ValueError("多个模型接入必须共用当前账号的受限代理")
         accepted.append({"id": identifier, "name": name, **route})
@@ -247,13 +528,369 @@ _PLUGIN_AUX_TASKS = ("jubao_drama_review", "jubao_requirement_review", "jubao_re
                      "jubao_bible_suggest", "jubao_timeline")
 
 
-def _plugin_aux(config):
-    model = config.get("model") if isinstance(config.get("model"), dict) else {}
-    if model.get("provider") != _PROVIDER or not model.get("default") or not model.get("base_url"):
+# 语义审稿在回合保存时同步等待，审稿慢多少员工就多等多少。2026-11-26 测试版用约 3 万 token 的真实规模审稿请求
+# 实测：aigateway 的 gemini-3.8-flash 默认思考 143 秒，思考档位 low 为 12–24 秒且结论齐全（json_schema 同样可用）；
+# codex2api.xlbby 的 gpt-6.2-astra 61–81 秒。策略文件指定接入与模型，第一项为主、其余依次备用；主模型超时、断连或报错时
+# 直接换下一项，不在同一接入上重试（默认会再试两次，卡住时要四分多钟才轮到备用）。
+_REVIEW_TASK = "jubao_requirement_review"
+_REVIEW_TIMEOUT, _REVIEW_FALLBACK_TIMEOUT = 60, 120
+# 要求提取每轮都在后台跑，下一次模型调用前的钩子最多等它 30 秒、保存核验最多等 25 秒。2026-11-26 正式版：提取跟随
+# 会话模型，gemini-3.8-flash（默认思考）367 次里 182 次 60 秒超时，再在同一接入重试两次，约 3 分钟后才换备用；钩子因此
+# 超时 72 次（每次让员工多等 30 秒），保存核验也跟着拖到 420 秒上限。提取请求只有约 3 千 token，与审稿共用同一策略接入。
+_EXTRACT_TASK = "jubao_requirement_extract"
+_EXTRACT_TIMEOUT, _EXTRACT_FALLBACK_TIMEOUT = 30, 90
+_POLICY_TASKS = {_REVIEW_TASK: (_REVIEW_TIMEOUT, _REVIEW_FALLBACK_TIMEOUT),
+                 _EXTRACT_TASK: (_EXTRACT_TIMEOUT, _EXTRACT_FALLBACK_TIMEOUT)}
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,255}")
+_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _review_policy(home):
+    value = _studio_policy(home, 'review-policy.json', '审稿服务')
+    if value is None:
+        return None
+    routes = value.get('routes')
+    if (value.get('version') != 1 or set(value) - {'version', 'routes', 'reasoning_effort'}
+            or value.get('reasoning_effort', 'low') not in _EFFORTS
+            or not isinstance(routes, list) or not 1 <= len(routes) <= 3
+            or any(not isinstance(row, dict) or set(row) != {'provider', 'model'}
+                   or not isinstance(row['provider'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', row['provider'])
+                   or not isinstance(row['model'], str) or not _MODEL_NAME.fullmatch(row['model']) for row in routes)):
+        raise ValueError('审稿服务策略格式不正确')
+    return value
+
+
+def _worker_provider_id(operator_provider):
+    """运营配置里的接入名 → 员工工作区里的接入标识：worker-settings.py 先生成代理接入标识，_config 再取其摘要。"""
+    destination = "provider-" + hashlib.sha256(operator_provider.encode()).hexdigest()[:24]
+    return "studio-model-" + hashlib.sha256(destination.encode()).hexdigest()[:16]
+
+
+def _review_route(config, policy, timeout=_REVIEW_TIMEOUT, fallback_timeout=_REVIEW_FALLBACK_TIMEOUT, *, is_operator=False):
+    """策略里本账号当前已启用、已授权的接入按顺序组成审稿/提取路由；一项都不可用时返回 None。"""
+    providers = config.get("providers") or {}
+    identities = _provider_identities(config)
+    entries = []
+    for row in policy['routes']:
+        identifier = _resolve_policy_provider_id(providers, row['provider'], is_operator=is_operator, identities=identities)
+        node = _provider_aux_node(identifier, providers.get(identifier), row['model']) if identifier else None
+        if node is not None:
+            entries.append(node)
+    if not entries:
+        return None
+    primary, *backups = entries
+    return {**primary, "timeout": timeout, "transient_retries": 0,
+            "extra_body": {"reasoning_effort": policy.get('reasoning_effort', 'low')},
+            "fallback_chain": [{**entry, "timeout": fallback_timeout} for entry in backups]}
+
+
+def _config_default_model(config):
+    """按 runtime_provider 语义提取默认 (provider, model)，兼容 model 为字符串、字典及 default 为字典形态。"""
+    model_cfg = config.get("model") if isinstance(config, dict) else None
+    if isinstance(model_cfg, str):
+        return "", model_cfg.strip()
+    if not isinstance(model_cfg, dict):
+        return "", ""
+    provider = model_cfg.get("provider")
+    default = model_cfg.get("default")
+    if not default and model_cfg.get("model"):
+        default = model_cfg.get("model")
+    if isinstance(default, dict):
+        nested_model = default.get("model") or default.get("default") or ""
+        nested_provider = default.get("provider") or ""
+        default = nested_model
+        if not provider and nested_provider:
+            provider = nested_provider
+    clean_provider = provider.strip().removeprefix("custom:") if isinstance(provider, str) else ""
+    clean_model = default.strip() if isinstance(default, str) else ""
+    return clean_provider, clean_model
+
+
+def _provider_aux_node(identifier, entry, model):
+    """校验单个辅助路由候选并构造标准节点（强制校验启用状态与字符串模型白名单，绝不写入明文 api_key）。"""
+    if not isinstance(identifier, str) or not identifier or not isinstance(entry, dict) or entry.get("enabled") is False:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    models = entry.get("models") or {}
+    if not isinstance(models, (dict, list)) or model not in models:
+        return None
+    connection = {
+        "base_url": entry.get("base_url"),
+        "key_env": entry.get("key_env"),
+        "api_mode": entry.get("transport") or entry.get("api_mode"),
+    }
+    if not all(connection.values()):
+        return None
+    return {"provider": identifier, "model": model, **connection}
+
+
+def _provider_default_model(entry):
+    """从已启用接入中选取有效默认模型名（兼容 list 与 dict 两种 models 形态）。"""
+    if not isinstance(entry, dict):
+        return None
+    models = entry.get("models") or {}
+    if isinstance(models, dict):
+        names = list(models.keys())
+    elif isinstance(models, list):
+        names = [m for m in models if isinstance(m, str) and m]
+    else:
+        names = []
+    if not names:
+        return None
+    preferred = entry.get("model")
+    return preferred if isinstance(preferred, str) and preferred in names else names[0]
+
+
+def _aux_fallback_routes(config, home, *, policy=None, compression_route=None, max_entries=3):
+    """按优先级收集账号内当前已授权且已启用的多路辅助后备路由。
+
+    优先跨接入分散（第一轮先选不同 provider，仍有余位再补同接入次选模型）；所有候选必须通过
+    当前 providers 的启用与模型白名单校验，被停用、移除或撤下模型的接入绝不重新放回备用链。
+    """
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    identities = _provider_identities(config)
+    is_operator = Path(home).parent.name == "profiles"
+    default_provider, default_model = _config_default_model(config)
+    candidates = []
+    seen_pairs = set()
+
+    def _collect(identifier, model):
+        if not identifier or not model:
+            return
+        node = _provider_aux_node(identifier, providers.get(identifier), model)
+        if node is None:
+            return
+        key = (node["provider"], node["model"])
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            candidates.append(node)
+
+    # 1. 优先复用审稿策略中本账号当前已授权且已启用的路由。
+    active_policy = policy if policy is not None else _review_policy(home)
+    if isinstance(active_policy, dict):
+        for row in active_policy.get("routes") or []:
+            pid = _resolve_policy_provider_id(providers, row["provider"], is_operator=is_operator, identities=identities)
+            _collect(pid, row["model"])
+
+    # 2. 其次复用已校验的压缩路由（先非默认接入，防默认接入单点 401 牵连全局）。
+    comp = compression_route if isinstance(compression_route, dict) else (config.get("auxiliary") or {}).get("compression")
+    if isinstance(comp, dict):
+        comp_candidates = [(comp.get("provider"), comp.get("model"))]
+        for item in comp.get("fallback_chain") or []:
+            if isinstance(item, dict):
+                comp_candidates.append((item.get("provider"), item.get("model")))
+        for pid, model in comp_candidates:
+            if pid and pid != default_provider:
+                _collect(pid, model)
+
+    # 3. 补充账号内其他已启用的非默认接入，保证无策略文件时同样具备跨接入冗余。
+    for pid, entry in providers.items():
+        if pid == default_provider or not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        _collect(pid, _provider_default_model(entry))
+
+    # 4. 最后补入账号默认模型（严格经由当前 providers 校验，已停用/已移除/模型已撤下时直接跳过）。
+    if default_provider and default_model:
+        _collect(default_provider, default_model)
+
+    # 两轮选取：先尽量安排不同接入，仍有空位再补同接入次选模型，防止单接入占满全部后备位。
+    routes = []
+    seen_providers = set()
+    deferred = []
+    for node in candidates:
+        if len(routes) >= max_entries:
+            break
+        if node["provider"] not in seen_providers:
+            seen_providers.add(node["provider"])
+            routes.append(node)
+        else:
+            deferred.append(node)
+    for node in deferred:
+        if len(routes) >= max_entries:
+            break
+        routes.append(node)
+    return routes
+
+
+_TITLE_MANAGED_ROUTE_KEYS = frozenset({
+    "provider", "model", "base_url", "api_key", "key_env", "api_mode", "transport",
+    "fallback_chain", "transient_retries",
+})
+
+
+def _title_generation_route(config, home, *, compression_route=None, existing=None):
+    """标题生成优先跟随当前会话已连通主模型（auto），不可用时再走账号内健康多路备用；
+    同步时仅接管路由与语言字段，清理旧固定连接，完整保留 enabled/model_upgrade_enabled/timeout 等独立控制项。"""
+    preserved = {
+        k: v for k, v in (existing.items() if isinstance(existing, dict) else ())
+        if k not in _TITLE_MANAGED_ROUTE_KEYS
+    }
+    return {
+        **preserved,
+        "provider": "auto",
+        "language": "简体中文",
+        "prefer_fast_model": False,
+        "transient_retries": 0,
+        "fallback_chain": _aux_fallback_routes(config, home, compression_route=compression_route),
+    }
+
+
+_VISION_MANAGED_ROUTE_KEYS = frozenset({
+    "provider", "model", "base_url", "api_key", "key_env", "api_mode", "transport",
+    "fallback_chain", "transient_retries", "reasoning_effort", "max_tokens",
+})
+_VISION_NON_MULTIMODAL_TOKENS = (
+    "-image", "seedream", "wan2", "flux", "dall-e",
+    "embed", "rerank", "tts", "whisper", "asr", "-coder",
+)
+_VISION_MULTIMODAL_PREFIXES = (
+    "qwen3.8", "qwen4", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "qwen3-vl",
+    "doubao-seed-2", "doubao-1-5-vision", "doubao-vision",
+    "gemini-", "claude-3", "claude-4", "claude-sonnet", "claude-opus", "claude-haiku",
+    "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6",
+    "grok-2-vision", "grok-4", "pixtral", "internvl",
+)
+
+
+def _is_multimodal_vision_model(model: str) -> bool:
+    """判定模型名是否为支持图片输入的对话多模态模型（排除纯文本推理、代码及文生图专用模型）。"""
+    if not isinstance(model, str) or not model.strip():
+        return False
+    slug = model.strip().lower().rsplit("/", 1)[-1]
+    if any(tok in slug for tok in _VISION_NON_MULTIMODAL_TOKENS):
+        return False
+    if slug.startswith(("deepseek-", "qwq", "codestral")):
+        return False
+    if slug.startswith("glm-"):
+        return "v" in slug or "vision" in slug
+    return slug.startswith(_VISION_MULTIMODAL_PREFIXES)
+
+
+def _iter_provider_models(entry) -> list[str]:
+    if not isinstance(entry, dict):
+        return []
+    models = entry.get("models") or {}
+    if isinstance(models, dict):
+        names = [m for m in models.keys() if isinstance(m, str) and m]
+    elif isinstance(models, list):
+        names = [m for m in models if isinstance(m, str) and m]
+    else:
+        names = []
+    preferred = entry.get("model")
+    if isinstance(preferred, str) and preferred in names:
+        return [preferred, *[m for m in names if m != preferred]]
+    return names
+
+
+def _vision_model_rank(entry, model: str, site_id: str) -> tuple[int, int]:
+    """为多模态看图候选排序：优先国内官方 chat_completions 多模态快速模型，其次常规 chat_completions，最后 responses/codex2api。"""
+    slug = model.strip().lower().rsplit("/", 1)[-1]
+    api_mode = str(entry.get("transport") or entry.get("api_mode") or "").strip().lower()
+    is_chat = api_mode == "chat_completions"
+    if is_chat and (site_id in {"bailian", "volcengine"} or slug.startswith("doubao-seed-2")):
+        if slug.startswith(("qwen3.8-flash", "qwen-vl", "qwen2.5-vl", "qwen3-vl")):
+            return (0, 0)
+        if slug.startswith("doubao-seed-2"):
+            return (0, 1)
+        return (0, 2)
+    if is_chat and site_id != "codex2api":
+        sub = 0 if ("flash" in slug and "-high" not in slug) else 1
+        return (1, sub)
+    return (2, 0 if is_chat else 1)
+
+
+def _vision_route(config, home, *, compression_route=None, existing=None):
+    """为看图工具构建独立多模态主路由 + 跨站点/跨接入多模态备用链：
+    即使员工当前对话选择了纯文本模型（如 DeepSeek）或账号默认主接入停在旧 responses 中转，
+    看图仍稳定落到已启用的健康多模态通道并支持跨接入故障转移。"""
+    preserved = {
+        k: v for k, v in (existing.items() if isinstance(existing, dict) else ())
+        if k not in _VISION_MANAGED_ROUTE_KEYS
+    }
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    identities = _provider_identities(config)
+    scored: list[tuple[tuple[int, int, int], str, dict]] = []
+    idx = 0
+    for pid, entry in providers.items():
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        site_id = _provider_site_id(entry, identities.get(pid))
+        for model in _iter_provider_models(entry):
+            if not _is_multimodal_vision_model(model):
+                continue
+            node = _provider_aux_node(pid, entry, model)
+            if node is None:
+                continue
+            tier, sub = _vision_model_rank(entry, model, site_id)
+            scored.append(((tier, sub, idx), site_id or pid, node))
+            idx += 1
+    scored.sort(key=lambda row: row[0])
+
+    selected: list[dict] = []
+    seen_providers: set[str] = set()
+    seen_sites: set[str] = set()
+    deferred: list[tuple[str, dict]] = []
+    for _rank, site_key, node in scored:
+        if len(selected) >= 4:
+            break
+        if node["provider"] not in seen_providers and site_key not in seen_sites:
+            seen_providers.add(node["provider"])
+            seen_sites.add(site_key)
+            selected.append(node)
+        else:
+            deferred.append((site_key, node))
+    for _site_key, node in deferred:
+        if len(selected) >= 4:
+            break
+        if node["provider"] not in seen_providers:
+            seen_providers.add(node["provider"])
+            selected.append(node)
+    for _site_key, node in deferred:
+        if len(selected) >= 4:
+            break
+        if node not in selected:
+            selected.append(node)
+
+    default_timeout = preserved.get("timeout", 45)
+    if not selected:
+        return {
+            **preserved,
+            "provider": "auto",
+            "reasoning_effort": "none",
+            "timeout": default_timeout,
+            "max_tokens": 1200,
+            "transient_retries": 0,
+            "fallback_chain": _aux_fallback_routes(config, home, compression_route=compression_route),
+        }
+    primary, *backups = selected
+    return {
+        **preserved,
+        **primary,
+        "reasoning_effort": "none",
+        "timeout": default_timeout,
+        "max_tokens": 1200,
+        "transient_retries": 0,
+        "fallback_chain": [dict(item) for item in backups],
+    }
+
+
+def _plugin_aux(config, home, *, compression_route=None):
+    """为员工工作区与运营账号统一构建全部剧本插件后台辅助任务路由（清空全部接入时也重设为空链 auto）。"""
+    if not isinstance(config, dict):
         return {}
-    route = {"provider": _PROVIDER, "model": model["default"], "base_url": model["base_url"],
-             "key_env": _TOKEN_ENV, "api_mode": model.get("api_mode")}
-    return {task: {"provider": "auto", "fallback_chain": [dict(route)]} for task in _PLUGIN_AUX_TASKS}
+    is_operator = Path(home).parent.name == "profiles"
+    policy = _review_policy(home)
+    fallbacks = _aux_fallback_routes(config, home, policy=policy, compression_route=compression_route)
+    tasks = {task: {"provider": "auto", "fallback_chain": [dict(row) for row in fallbacks]} for task in _PLUGIN_AUX_TASKS}
+    # 没有策略接入时，审稿和提取仍跟随会话模型；超时或断连直接换健康备用模型，不在同一接入上再等两轮。
+    for task in _POLICY_TASKS:
+        tasks[task]["transient_retries"] = 0
+    for task, (timeout, fallback_timeout) in _POLICY_TASKS.items():
+        routed = _review_route(config, policy, timeout, fallback_timeout, is_operator=is_operator) if policy else None
+        if routed:
+            tasks[task] = routed
+    return tasks
 
 
 def _config(home, inference):
@@ -264,24 +901,46 @@ def _config(home, inference):
     auxiliary = {name: dict(route) for name, default in DEFAULT_CONFIG["auxiliary"].items()
                  if isinstance(default, dict) and "provider" in default}
     auxiliary["background_review"]["enabled"] = False
-    auxiliary["title_generation"].update(language="简体中文", prefer_fast_model=False)
     # 压缩独立使用账号内已批准的模型及当前代理凭据，重建进程后不会沿用旧连接。
-    summary_model = 'gpt-6.1-sol' if 'gpt-6.1-sol' in inference['models'] else inference['model']
+    summary_model = next(
+        (name for name in ("gpt-6.2-sol", "gpt-6.1-sol") if name in inference["models"]),
+        inference["model"],
+    )
     auxiliary['compression'].update(model=summary_model, timeout=600, no_progress_timeout=180,
-                                    reasoning_effort='low')
+                                    reasoning_effort='low', allow_main_model_fallback=False)
     fallback = next((model for model in inference['models'] if model != summary_model), None)
     if fallback:
-        auxiliary['compression']['fallback_chain'] = [{**route, 'model': fallback, 'timeout': 600}]
-    providers = {_PROVIDER: {"base_url": inference["base_url"], "key_env": _TOKEN_ENV,
-                             "transport": inference["api_mode"], "models": {name: inference['model_metadata'].get(name, {}) for name in inference['models']} if inference.get('model_metadata') else inference['models'],
-                             "discover_models": False}}
+        auxiliary['compression']['fallback_chain'] = [{
+            **route, 'model': fallback, 'timeout': 600, 'no_progress_timeout': 180, 'reasoning_effort': 'low',
+        }]
+    providers = {_PROVIDER: {
+        "base_url": inference["base_url"], "key_env": _TOKEN_ENV,
+        "transport": inference["api_mode"],
+        "models": {name: inference['model_metadata'].get(name, {}) for name in inference['models']} if inference.get('model_metadata') else inference['models'],
+        "discover_models": False,
+    }}
+    provider_identities = {}
+    if inference.get("operator_id") or inference.get("site_id"):
+        provider_identities[_PROVIDER] = {
+            **({"operator_id": inference["operator_id"]} if inference.get("operator_id") else {}),
+            **({"site_id": inference["site_id"]} if inference.get("site_id") else {}),
+        }
     image_provider = _PROVIDER if inference.get("image_model") else ""
     image_model = inference.get("image_model", "")
     image_endpoints = {_PROVIDER: {"model": image_model, "models": inference.get("image_models", [])}}
     for entry in inference.get("providers", []):
         identifier = "studio-model-" + hashlib.sha256(entry["id"].encode()).hexdigest()[:16]
-        providers[identifier] = {"name": entry["name"], "base_url": entry["base_url"], "key_env": _TOKEN_ENV,
-                                 "transport": entry["api_mode"], "models": {name: entry['model_metadata'].get(name, {}) for name in entry['models']} if entry.get('model_metadata') else entry['models'], "discover_models": False}
+        providers[identifier] = {
+            "name": entry["name"], "base_url": entry["base_url"], "key_env": _TOKEN_ENV,
+            "transport": entry["api_mode"],
+            "models": {name: entry['model_metadata'].get(name, {}) for name in entry['models']} if entry.get('model_metadata') else entry['models'],
+            "discover_models": False,
+        }
+        if entry.get("operator_id") or entry.get("site_id"):
+            provider_identities[identifier] = {
+                **({"operator_id": entry["operator_id"]} if entry.get("operator_id") else {}),
+                **({"site_id": entry["site_id"]} if entry.get("site_id") else {}),
+            }
         image_endpoints[identifier] = {"model": entry.get("image_model", ""), "models": entry.get("image_models", [])}
         if not image_model and entry.get("image_model"):
             image_provider, image_model = identifier, entry["image_model"]
@@ -293,7 +952,11 @@ def _config(home, inference):
         "providers": providers,
         "fallback_providers": [], "auxiliary": auxiliary,
         "image_gen": {"provider": "openai", "openai": {"provider": image_provider, "model": image_model}, "studio_endpoints": image_endpoints},
-        "studio_security": {"restricted": True, "require_agent_invocation": True},
+        "studio_security": {
+            "restricted": True,
+            "require_agent_invocation": True,
+            **({"provider_identities": provider_identities} if provider_identities else {}),
+        },
         "platform_toolsets": {platform: list(toolsets) for platform in ("cli", "web", "tui", "desktop")},
         "toolsets": list(toolsets),
         "tools": {"tool_search": {"enabled": "off"}},
@@ -305,16 +968,16 @@ def _config(home, inference):
                        "inherit_mcp_toolsets": False, "worktree_isolation": False,
                        "fallback_providers": []},
         "terminal": {"backend": "local", "cwd": str(home / "workspace")},
+        "database": dict(_WORKER_DATABASE),
+        "sessions": dict(_STUDIO_SESSIONS),
         "compression": dict(_COMPRESSION),
         "attachments": {"storage": "hermes-home"},
         "plugins": {"enabled": ["jubao-drama"], "entries": {"jubao-drama": {"llm": {
             "allow_provider_override": False, "allow_model_override": False,
             "allow_profile_override": False, "allow_agent_id_override": False, "allow_task_override": False}}}},
         "skills": {"project_discovery": False, "auto_load": [], "inline_shell": False},
-        # Employee/admin worker profiles use the same Hermes built-in memory surface as the main
-        # profile.  The profile home and state.db remain isolated, so enabling memory here does not
-        # grant access to another account's notes or conversation history.
-        "memory": {"memory_enabled": True, "user_profile_enabled": True, "provider": ""},
+        # 员工与运营工作区仅开启编剧个人画像 USER.md，关闭全局笔记 MEMORY.md 以防单剧设定跨剧污染。
+        "memory": dict(_MEMORY),
         "onboarding": {"profile_build": "off"},
         "curator": {"enabled": False}, "approvals": {"mode": "manual"},
         "display": {"language": "zh", "show_reasoning": False},
@@ -322,11 +985,13 @@ def _config(home, inference):
     preference = _existing_summary_preference(home)
     route = _summary_route(config, preferred_provider=_summary_policy(home),
                            current_provider=preference.get('provider'), current_model=preference.get('model', ''))
+    if route is None:
+        route = _validated_fallback_compression_route(config, existing_preference=preference)
     if route:
-        if preference.get('allow_main_model_fallback') is False:
-            route['allow_main_model_fallback'] = False
         config["auxiliary"]["compression"] = route
-    config["auxiliary"].update(_plugin_aux(config))
+    config["auxiliary"]["title_generation"] = _title_generation_route(config, home, compression_route=route)
+    config["auxiliary"]["vision"] = _vision_route(config, home, compression_route=route)
+    config["auxiliary"].update(_plugin_aux(config, home, compression_route=route))
     return config
 
 
@@ -473,22 +1138,55 @@ def refresh_inference(name: str, inference, workers_root=None) -> dict:
     return {"profile": name, "name": name, "home": str(home)}
 
 
+@contextmanager
+def _relative_directory_fd(base_fd, relative_dir: Path):
+    """基于已校验账号根目录描述符逐级打开子目录，避免对每个文件重复从系统根目录遍历。"""
+    if ".." in relative_dir.parts or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("创作目录无法安全访问")
+    parts = [part for part in relative_dir.parts if part not in ("", ".")]
+    if not parts:
+        yield base_fd
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(parts[0], flags, dir_fd=base_fd)
+    try:
+        for component in parts[1:]:
+            child = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _capability_matches_in_dir(directory, filename: str, source: Path) -> bool:
+    """在已验证父目录描述符内校验目标文件权限、独立性与字节内容。"""
+    source_stat = source.lstat()
+    try:
+        identity = _file_identity(directory, filename)
+        descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != identity):
+                raise ValueError("创作能力文件已经变化，无法同步")
+            if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != source_stat.st_size:
+                matches = False
+            else:
+                expected = source.read_bytes()
+                matches = handle.read(len(expected) + 1) == expected
+        if _file_identity(directory, filename) != identity:
+            raise ValueError("创作能力文件已经变化，无法同步")
+        return matches
+    except FileNotFoundError:
+        return False
+
+
 def _capability_matches(home, relative, source):
     """从已验证目录读取目标，不能用内容相同绕过链接或权限检查。"""
-    expected = source.read_bytes()
     try:
         with _directory_fd(home / relative.parent) as directory:
-            identity = _file_identity(directory, relative.name)
-            descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(descriptor, "rb") as handle:
-                info = os.fstat(handle.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or (info.st_dev, info.st_ino) != identity):
-                    raise ValueError("创作能力文件已经变化，无法同步")
-                matches = stat.S_IMODE(info.st_mode) == 0o600 and handle.read(len(expected) + 1) == expected
-            if _file_identity(directory, relative.name) != identity:
-                raise ValueError("创作能力文件已经变化，无法同步")
-            return matches
+            return _capability_matches_in_dir(directory, relative.name, source)
     except FileNotFoundError:
         return False
 
@@ -504,13 +1202,31 @@ def sync_worker_capabilities(home) -> None:
         _assert_home_binding(home, parent_fd, home_fd)
         _read_restricted_marker(home_fd)
         changes = []
+        grouped: dict[Path, list[tuple[str | Path, Path, Path]]] = {}
         # 先校验全部源文件和目标边界；后续文件不可信时，不得先更新前面的文件。
         for relative, target in files:
             source = _PLUGIN_SOURCE / relative
             if source.is_symlink() or not source.is_file():
                 raise ValueError("创作能力文件缺失或不可信")
-            if not _capability_matches(home, target, source):
-                changes.append((relative, target))
+            grouped.setdefault(target.parent, []).append((relative, target, source))
+        for parent_rel, items in grouped.items():
+            try:
+                with _relative_directory_fd(home_fd, parent_rel) as directory:
+                    for relative, target, source in items:
+                        if not _capability_matches_in_dir(directory, target.name, source):
+                            changes.append((relative, target))
+            except FileNotFoundError:
+                for relative, target, _source in items:
+                    changes.append((relative, target))
+        if not changes:
+            _assert_home_binding(home, parent_fd, home_fd)
+            _remove_retired(home / "plugins" / "jubao-drama")
+            staging = Path(tempfile.mkdtemp(prefix=".capabilities-", dir=home.parent))
+            try:
+                _sync_compression(home, home_fd, staging)
+            finally:
+                shutil.rmtree(staging)
+            return
         staging = Path(tempfile.mkdtemp(prefix=".capabilities-", dir=home.parent))
         try:
             for index, (relative, _) in enumerate(changes):
@@ -585,24 +1301,51 @@ def _align_operator_config(profile_home: Path) -> None:
     if not isinstance(config, dict):
         return
     route = _summary_route(config, preferred_provider=_summary_policy(profile_home))
+    if route is None:
+        route = _validated_fallback_compression_route(config)
     current = (config.get("auxiliary") or {}).get("compression") or {}
     summary_aligned = route is None or current == route
+    effective_compression = route if route is not None else current
+    existing_title = (config.get("auxiliary") or {}).get("title_generation")
+    title_route = _title_generation_route(
+        config, profile_home, compression_route=effective_compression, existing=existing_title,
+    )
+    title_aligned = existing_title == title_route
+    existing_vision = (config.get("auxiliary") or {}).get("vision")
+    vision_route = _vision_route(
+        config, profile_home, compression_route=effective_compression, existing=existing_vision,
+    )
+    vision_aligned = existing_vision == vision_route
+    plugin_aux = _plugin_aux(config, profile_home, compression_route=effective_compression)
+    aux_aligned = all((config.get("auxiliary") or {}).get(task) == entry for task, entry in plugin_aux.items())
     tools = config.get("tools") if isinstance(config.get("tools"), dict) else {}
     search_aligned = (tools.get("tool_search") or {}) == _TOOL_SEARCH
-    # 与员工工作区一致关闭 Hermes 的自我改进回顾与技能整理：后台审阅会在超级管理员的技能库里自行新建、修补技能
-    # （如“cross-cultural-script-adaptation”），之后每个对话都会读到这些未经审核的规则，界面还反复显示“自我改进回顾”。
+    # 与员工工作区一致关闭 Hermes 的自我改进回顾与技能整理，并仅开启个人画像 USER.md。
     review = ((config.get("auxiliary") or {}).get("background_review") or {})
     reflection_aligned = review.get("enabled") is False and (config.get("curator") or {}).get("enabled") is False
+    memory_aligned = config.get("memory") == _MEMORY
     verify_aligned = (config.get("agent") or {}).get("max_verify_nudges") == _MAX_VERIFY_NUDGES
-    if config.get("compression") == _COMPRESSION and summary_aligned and search_aligned and reflection_aligned and verify_aligned:
+    database = config.get("database") if isinstance(config.get("database"), dict) else {}
+    database_aligned = all(database.get(k) == v for k, v in _OPERATOR_DATABASE.items())
+    sessions_cfg = config.get("sessions") if isinstance(config.get("sessions"), dict) else {}
+    sessions_aligned = all(sessions_cfg.get(k) == v for k, v in _STUDIO_SESSIONS.items())
+    if (config.get("compression") == _COMPRESSION and summary_aligned and title_aligned and vision_aligned and aux_aligned
+            and search_aligned and reflection_aligned and memory_aligned and verify_aligned
+            and database_aligned and sessions_aligned):
         return
     config.setdefault("auxiliary", {}).setdefault("background_review", {})["enabled"] = False
     config["curator"] = {**(config.get("curator") or {}), "enabled": False}
+    config["memory"] = dict(_MEMORY)
     config["compression"] = dict(_COMPRESSION)
     config.setdefault("agent", {})["max_verify_nudges"] = _MAX_VERIFY_NUDGES
     if not summary_aligned:
         config.setdefault("auxiliary", {})["compression"] = route
+    config.setdefault("auxiliary", {})["title_generation"] = title_route
+    config.setdefault("auxiliary", {})["vision"] = vision_route
+    config.setdefault("auxiliary", {}).update(plugin_aux)
     config["tools"] = {**tools, "tool_search": dict(_TOOL_SEARCH)}
+    config["database"] = {**database, **_OPERATOR_DATABASE}
+    config["sessions"] = {**sessions_cfg, **_STUDIO_SESSIONS}
     staging = Path(tempfile.mkdtemp(prefix=".operator-config-", dir=profile_home))
     try:
         atomic_config_replace(staging / "config.yaml", config)
@@ -613,7 +1356,7 @@ def _align_operator_config(profile_home: Path) -> None:
 
 
 def _sync_compression(home, home_fd, staging):
-    """已有账号的固定配置在创建时生成；启动前只把压缩策略对齐到当前版本，其余字段原样保留。"""
+    """已有账号的固定配置在创建时生成；启动前将压缩、标题与插件辅助路由、长期记忆及数据库参数对齐到当前版本，其余独立控制项原样保留。"""
     import hermes_yaml as yaml
     from hermes_cli.config import atomic_config_replace
 
@@ -625,17 +1368,41 @@ def _sync_compression(home, home_fd, staging):
         return
     preference = _summary_policy(home)
     route = _summary_route(config, preferred_provider=preference)
+    if route is None:
+        route = _validated_fallback_compression_route(config)
     current = (config.get("auxiliary") or {}).get("compression") or {}
-    summary_aligned = route is None or all(current.get(key) == value for key, value in route.items())
-    plugin_aux = _plugin_aux(config)
+    summary_aligned = route is None or current == route
+    effective_compression = route if route is not None else current
+    existing_title = (config.get("auxiliary") or {}).get("title_generation")
+    title_route = _title_generation_route(
+        config, home, compression_route=effective_compression, existing=existing_title,
+    )
+    title_aligned = existing_title == title_route
+    existing_vision = (config.get("auxiliary") or {}).get("vision")
+    vision_route = _vision_route(
+        config, home, compression_route=effective_compression, existing=existing_vision,
+    )
+    vision_aligned = existing_vision == vision_route
+    plugin_aux = _plugin_aux(config, home, compression_route=effective_compression)
     aux_aligned = all((config.get("auxiliary") or {}).get(task) == entry for task, entry in plugin_aux.items())
+    memory_aligned = config.get("memory") == _MEMORY
     verify_aligned = (config.get("agent") or {}).get("max_verify_nudges") == _MAX_VERIFY_NUDGES
-    if config.get("compression") == _COMPRESSION and summary_aligned and aux_aligned and verify_aligned:
+    database = config.get("database") if isinstance(config.get("database"), dict) else {}
+    database_aligned = all(database.get(k) == v for k, v in _WORKER_DATABASE.items())
+    sessions_cfg = config.get("sessions") if isinstance(config.get("sessions"), dict) else {}
+    sessions_aligned = all(sessions_cfg.get(k) == v for k, v in _STUDIO_SESSIONS.items())
+    if (config.get("compression") == _COMPRESSION and summary_aligned and title_aligned and vision_aligned and aux_aligned
+            and memory_aligned and verify_aligned and database_aligned and sessions_aligned):
         return
     config["compression"] = dict(_COMPRESSION)
+    config["memory"] = dict(_MEMORY)
     config.setdefault("agent", {})["max_verify_nudges"] = _MAX_VERIFY_NUDGES
+    config["database"] = {**database, **_WORKER_DATABASE}
+    config["sessions"] = {**sessions_cfg, **_STUDIO_SESSIONS}
     if not summary_aligned:
         config.setdefault("auxiliary", {})["compression"] = route
+    config.setdefault("auxiliary", {})["title_generation"] = title_route
+    config.setdefault("auxiliary", {})["vision"] = vision_route
     config.setdefault("auxiliary", {}).update(plugin_aux)
     atomic_config_replace(staging / "config.yaml", config)
     (staging / "config.yaml").chmod(0o600)

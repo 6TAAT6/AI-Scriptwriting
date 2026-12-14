@@ -1,4 +1,6 @@
 """由宿主发起独立语义审读，结论必须绑定要求及稿件中的真实证据。"""
+import concurrent.futures
+import contextvars
 import hashlib
 import json
 import re
@@ -307,8 +309,9 @@ def _review_group(llm, content, kind, contract, requirements, source_evidence, *
         'requirements中引用的未来全剧规划、后续剧本字数或参考资料形态，不得反向当作本轮大纲、方案或局部批次的缺项。'
         '长期人物事实、世界限制和真正适用于当前稿件的已激活条款仍须审核；不能借阶段区别忽略这些约束，也不能相信工具kind标签代替核对实际正文。'
         'output_kind必须依据稿件实际形态核对，不能相信kind标签。剧本应有可演出的场景、动作和对白，情节概述或分集梗概即使很长也不等于剧本正文。'
+        'evidence_catalog已去除HTML排版标签并按原行序编号（如P00001、P00002），即本份待审稿件的完整实际可见正文，请直接依据evidence_catalog逐行审稿。'
         'evidence字段填写evidence_catalog中支持结论的一个段落id，例如P00003。引用原文由程序按该id回填，禁止在evidence写解释、拼接原句或引用用户要求；缺失或无法确定时用unverified并说明。'
-        'manuscript已去除HTML排版标签，是同份稿件的实际可见正文，引用须逐字原样复制，不自行加空格、引号或换行。'
+        '在reason中引用原句时须逐字原样复制evidence_catalog中的对应text，不自行加空格、引号或换行。'
         'objective_evidence中的字数、集数、读取范围为程序对本份实际稿件的核验。禁止凭感觉重新估算字数或以估计值推翻程序统计；本步骤只审核未由程序判定的语义与实际正文类型。'
         'subject=current_user_request只审核当前稿件内容与形式；保存、导出、工具统计和只读等执行动作由客观工具证据负责，不能因正文没有操作说明判fail。'
         '禁止机制依据实际剧情判断，不要求正文出现被禁止的词来证明没有采用。'
@@ -331,6 +334,7 @@ def _review_group(llm, content, kind, contract, requirements, source_evidence, *
         if obligation:
             quantity_constraints.append({'requirement_id':requirement['id'],
                                           **{key: obligation[key] for key in ('quote', 'expected_literal', 'expected_value')}})
+    # 仅传按行编号的 evidence_catalog，避免与原 manuscript 同时下发造成双份正文 token 消耗。
     payload=json.dumps({'kind':kind,'requirements':requirements,
         'authoritative_user_requirements':authoritative,
         'quantity_constraints':quantity_constraints,
@@ -338,14 +342,14 @@ def _review_group(llm, content, kind, contract, requirements, source_evidence, *
         'current_task':contract.get('current_task',{}),
         'settings':contract.get('settings',{}),'market_hints':contract.get('market_hints',[]),
         'source_evidence':source_evidence,'objective_evidence':objective_evidence,
-        'manuscript':manuscript,'evidence_catalog':blocks},ensure_ascii=False)
+        'evidence_catalog':blocks},ensure_ascii=False)
     # 审稿模型偶尔漏条目或给出无法对应的段落编号；这类回执格式问题重审一次，避免把格式瑕疵当成稿件待核验。
     for attempt in range(2):
         try:
             response = llm.complete_structured(instructions=instructions,
                 input=[{'type':'text','text':payload}],
                 json_schema=schema,schema_name='jubao.requirement_review',purpose='jubao.user-requirement-review',
-                max_tokens=5000 if critical_kind else min(8000,1200+600*len(requirements)),temperature=0.0,timeout=90,task='jubao_requirement_review')
+                max_tokens=5000 if critical_kind else min(8000,1200+600*len(requirements)),temperature=0.0,task='jubao_requirement_review')
         except Exception as exc:
             return {'status':'unverified','checks':[],'issues':[{'kind':'semantic','code':'review_unavailable',
                 'message':'独立审稿暂未完成，稿件只能保留为待核验草稿。','error_type':type(exc).__name__}],'performed':False}
@@ -395,9 +399,23 @@ def semantic_review(llm, content, kind, contract, requirements, source_evidence,
                              objective_evidence=objective_evidence)
     rows, issues, receipts = [], [], []
     performed = False
-    for critical_kind, selected in groups:
-        result = _review_group(llm, content, kind, contract, selected, source_evidence,
-                               objective_evidence=objective_evidence, critical_kind=critical_kind)
+
+    def _run_one(item):
+        critical_kind, selected = item
+        return critical_kind, selected, _review_group(
+            llm, content, kind, contract, selected, source_evidence,
+            objective_evidence=objective_evidence, critical_kind=critical_kind,
+        )
+
+    if len(groups) > 1:
+        # 复制当前线程上下文，使并发审稿分组严格继承当前账号的 HERMES_HOME 与密钥作用域。
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(groups), 4)) as executor:
+            futures = [executor.submit(contextvars.copy_context().run, _run_one, item) for item in groups]
+            group_results = [future.result() for future in futures]
+    else:
+        group_results = [_run_one(item) for item in groups]
+
+    for critical_kind, selected, result in group_results:
         performed |= result.get('performed', False)
         receipts.append({'kind': critical_kind or 'ordinary', 'receipt_id': result.get('receipt_id'),
                          'status': result['status']})

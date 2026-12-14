@@ -31,15 +31,42 @@ const dataDir = path.join(hermesHome, 'studio')
 const backendToken = await runtimeToken(dataDir, { create: true })
 const workerPool = new WorkerPool({ repoRoot, hermesHome, nativeRuntime: config.nativeRuntime,
   linuxWorkerImage: config.linuxWorkerImage, ipcRoot: config.ipcRoot })
+const serverIdentity = config.trustedProxyPeers !== undefined
+  ? { ...(identity ?? {}), trustedProxyPeers: config.trustedProxyPeers }
+  : identity
 const service = await startStudioServer({ repoRoot, appRoot, hermesHome, dataDir, backendToken, workerPool,
-  backend: config.backend, host: config.host, port: config.port, publicOrigin: config.publicOrigin,
-  cookieName: config.cookieName, identity })
+  backend: config.backend, host: config.host, port: config.port, publicOrigin: config.publicOrigin, allowedOrigins: config.allowedOrigins,
+  cookieName: config.cookieName, identity: serverIdentity })
 console.log(`巨豹智能体已启动：${config.publicOrigin}`)
+// 进程异常日志仅输出错误类型、错误码与首条调用栈位置，严禁打印可能携带凭据或正文的异常消息。
+const describeProcessError = error => {
+  if (error instanceof Error) {
+    const code = typeof error.code === 'string' || typeof error.code === 'number' ? ` [${error.code}]` : ''
+    const frame = typeof error.stack === 'string'
+      ? (error.stack.split('\n').slice(1).find(line => line.trim().startsWith('at ')) || '').trim().slice(0, 160)
+      : ''
+    return frame ? `${error.name}${code} ${frame}` : `${error.name}${code}`
+  }
+  return typeof error
+}
 let closing = false
-const close = () => {
+const close = (exitCode = 0, { forceTimeoutMs = 0 } = {}) => {
   if (closing) return
   closing = true
-  void service.close().then(() => process.exit(0), () => process.exit(1))
+  if (forceTimeoutMs > 0) {
+    const timer = setTimeout(() => process.exit(exitCode || 1), forceTimeoutMs)
+    timer.unref()
+  }
+  void service.close().then(() => process.exit(exitCode), () => process.exit(1))
 }
-process.once('SIGINT', close)
-process.once('SIGTERM', close)
+// 兜底拦截未处理的异步拒绝，避免单次非关键异步异常击穿 Node 24 主进程并中断全站在线创作。
+process.on('unhandledRejection', reason => {
+  console.error(`工作区捕获到未处理的异步异常（保持运行）：${describeProcessError(reason)}`)
+})
+// 未捕获同步异常可能破坏进程状态：记录脱敏摘要并尽量优雅收回工作进程后以非零状态退出，交由 systemd 拉起。
+process.once('uncaughtException', error => {
+  console.error(`工作区捕获到未处理的同步异常，正在收回工作进程并退出：${describeProcessError(error)}`)
+  close(1, { forceTimeoutMs: 5000 })
+})
+process.once('SIGINT', () => close(0))
+process.once('SIGTERM', () => close(0))

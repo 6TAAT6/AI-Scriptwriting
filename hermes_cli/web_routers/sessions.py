@@ -14,14 +14,18 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
+from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli.web_server_gateway import _strip_session_list_rows
-from hermes_cli.web_server_sessions import _maybe_auto_archive_for_profile, _session_latest_descendant
+from hermes_cli.web_server_sessions import (
+    _db_monotonic_version, _db_read_cache_get, _db_read_cache_identity, _db_read_cache_put,
+    _maybe_auto_archive_for_profile, _session_latest_descendant,
+)
 from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
 from hermes_cli.web_routers._common import (
@@ -172,25 +176,11 @@ def _resolve_session_id(db, session_id: str) -> Optional[str]:
             raise
 
 
-# ``le=100`` on limit: an unbounded limit lets one request drag every session
-# row (plus correlated-subquery preview work) out of SQLite in a single hit.
-@list_router.get("/api/sessions")
-def get_sessions(
-    limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "created", source: str = None, sources: str = None,
-    exclude_sources: str = None, cwd_prefix: str = None, full: bool = False,
-    profile: Optional[str] = None):
-    """List sessions.
-
-    ``order=recent`` sorts by latest activity across the compression chain, so
-    a long-running chat stays on page one after it auto-compresses onto a fresh
-    id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
-    """
-    if archived not in ("exclude", "only", "include"):
-        raise HTTPException(
-            status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+def _get_sessions_sync(
+    limit: int, offset: int, min_messages: int, archived: str, order: str,
+    source: Optional[str], sources: Optional[str], exclude_sources: Optional[str],
+    cwd_prefix: Optional[str], full: bool, profile: Optional[str],
+):
     profile_name = _cron_profile_home(profile)[0] if profile else None
     try:
         # Auto-archive is the only write on this GET path: run it on its own
@@ -207,6 +197,24 @@ def get_sessions(
             include_subagents, exclude_list = subagent_listing_scope(
                 Path(db.db_path).parent, source=source or None, sources=source_list or None,
                 exclude_sources=_csv(exclude_sources) or None)
+            row_profile = profile_name or _cron_default_profile()
+            storage = {row_profile: STORAGE_CORRUPT} if storage_state(db.db_path) == STORAGE_CORRUPT else {}
+            db_ident = _db_read_cache_identity(db) if not storage else None
+            cache_key = (
+                (
+                    "sessions_list", db_ident, limit, offset, min_message_count,
+                    archived, order, source or None, tuple(source_list),
+                    tuple(exclude_list or ()), cwd_prefix or None, bool(full),
+                    row_profile, bool(include_subagents),
+                )
+                if db_ident is not None else None
+            )
+            cached = _db_read_cache_get(cache_key)
+            if cached is not None:
+                now = time.time()
+                for s in cached.get("sessions") or ():
+                    s["is_active"] = _is_active(s, now)
+                return cached
             scope = dict(
                 source=source or None, sources=source_list or None,
                 exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
@@ -223,7 +231,6 @@ def get_sessions(
                 **scope)
             total = db.session_count(exclude_children=True, **scope)
             now = time.time()
-            row_profile = profile_name or _cron_default_profile()
             for s in sessions:
                 s["is_active"] = _is_active(s, now)
                 s["profile"] = row_profile
@@ -236,8 +243,11 @@ def get_sessions(
             # ``storage`` tells an empty page apart from an unreadable store (#72046); same
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             storage = {row_profile: STORAGE_CORRUPT} if storage_state(db.db_path) == STORAGE_CORRUPT else {}
-            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                    "storage": storage}
+            payload = {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
+                       "storage": storage}
+            if not storage:
+                _db_read_cache_put(cache_key, payload)
+            return payload
         finally:
             db.close()
     except HTTPException:
@@ -269,6 +279,34 @@ def get_sessions(
     except Exception:
         _log.exception("GET /api/sessions failed")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+_coalesced_get_sessions = coalesced_read(_get_sessions_sync, thread_runner=asyncio.to_thread)
+
+
+# ``le=100`` on limit: an unbounded limit lets one request drag every session
+# row (plus correlated-subquery preview work) out of SQLite in a single hit.
+@list_router.get("/api/sessions")
+async def get_sessions(
+    limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "created", source: str = None, sources: str = None,
+    exclude_sources: str = None, cwd_prefix: str = None, full: bool = False,
+    profile: Optional[str] = None):
+    """List sessions.
+
+    ``order=recent`` sorts by latest activity across the compression chain, so
+    a long-running chat stays on page one after it auto-compresses onto a fresh
+    id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+    """
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(
+            status_code=400, detail="archived must be one of: exclude, only, include")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    return await _coalesced_get_sessions(
+        limit, offset, min_messages, archived, order,
+        source, sources, exclude_sources, cwd_prefix, full, profile,
+    )
 
 
 def _is_compression_edge(child: dict, parent: dict) -> bool:
@@ -305,11 +343,64 @@ async def search_sessions(
             exclude_list = _csv(exclude_sources)
             now = time.time()
 
-            def get_session(sid):
+            def hit_payload(row: dict, snippet: str, role, session_started) -> dict:
+                # `last_active` rides only on id-match rows (sessions table); FTS
+                # hits have no row recency and leave it null so the desktop can
+                # fall back to session_started instead of inventing one.
+                return {
+                    "snippet": snippet, "role": role, "source": row.get("source"),
+                    "model": row.get("model"), "session_started": session_started,
+                    "last_active": row.get("last_active")}
+
+            # 先收集全部 ID 命中与 FTS 命中，再用批量查询一次性拉齐谱系根、压缩末端与展示行，消除逐条 N+1 查询。
+            candidates = []
+            for row in db.search_sessions_by_id(
+                q, limit=safe_limit, include_archived=True, source=source_filter,
+                sources=source_list or None, exclude_sources=exclude_list or None):
+                sid = row.get("id")
+                preview = (row.get("preview") or "").strip()
+                snippet = preview or f"Session ID: {sid}"
+                candidates.append((sid, hit_payload(row, snippet, None, row.get("started_at"))))
+
+            # Prefix wildcards so partial words match ("nimb" -> "nimb*");
+            # quoted phrases and existing wildcards are kept as-is.
+            prefix_query = " ".join(
+                tok if tok.startswith('"') or tok.endswith("*") else tok + "*"
+                for tok in re.findall(r'"[^"]*"|\S+', q.strip()))
+            # Over-fetch so lineage dedup can still surface `limit` distinct
+            # conversations when several hits collapse onto one root.
+            matches = db.search_messages(
+                query=prefix_query, source_filter=include_sources,
+                exclude_sources=exclude_list or None, limit=max(safe_limit * 5, 50),
+                fields=("session_id", "role", "snippet", "source", "model", "session_started"))
+            for m in matches:
+                candidates.append((
+                    m["session_id"],
+                    hit_payload(m, m.get("snippet", ""), m.get("role"), m.get("session_started")),
+                ))
+
+            if not candidates:
+                return {"results": []}
+
+            batch_lineage_fn = getattr(db, "_batch_session_lineage_meta", None)
+            lineage_meta = {}
+            if callable(batch_lineage_fn):
                 try:
-                    return db.get_session(sid)
+                    lineage_meta = batch_lineage_fn([sid for sid, _ in candidates if sid]) or {}
                 except Exception:
-                    return None
+                    lineage_meta = {}
+
+            session_cache: dict = dict(lineage_meta)
+
+            def get_session(sid):
+                if sid in session_cache:
+                    return session_cache[sid]
+                try:
+                    val = db.get_session(sid)
+                except Exception:
+                    val = None
+                session_cache[sid] = val
+                return val
 
             # Walk parent_session_id to the compression root, memoized per
             # chain; stops at branch/delegate edges (those stay searchable).
@@ -333,41 +424,65 @@ async def search_sessions(
                     root_cache[node] = root
                 return root
 
-            tip_cache: dict = {}
-
-            def lineage_tip(session_id: str) -> str:
-                # Resolve the tip from the MATCHED id, never from the lineage
-                # root: the forward chain walk is defensively bounded, so a
-                # lineage deeper than the bound truncates to a stale mid id
-                # when started at the root. Resuming from the matched id is
-                # what the CLI does and always reaches the live tip (#125041).
-                if session_id not in tip_cache:
-                    try:
-                        tip_cache[session_id] = db.get_compression_tip(session_id) or session_id
-                    except Exception:
-                        tip_cache[session_id] = session_id
-                return tip_cache[session_id]
-
-            # One keyspace for id-hits and content-hits, keyed by lineage root;
-            # first hit wins, and ID matches run first.
-            seen: dict = {}
-
-            def add_lineage_result(raw_sid: str, payload: dict) -> None:
+            # 第一遍：按压缩谱系根去重并截断至 safe_limit，仅对最终入围的至多 safe_limit 条解析末端与水合行。
+            selected: list = []
+            seen_roots: set = set()
+            for raw_sid, payload in candidates:
                 if not raw_sid:
-                    return
+                    continue
                 root = compression_root(raw_sid)
-                if root in seen or len(seen) >= safe_limit:
-                    return
-                payload = dict(payload)
-                sid = lineage_tip(raw_sid)
+                if root in seen_roots:
+                    continue
+                seen_roots.add(root)
+                selected.append((root, raw_sid, dict(payload)))
+                if len(selected) >= safe_limit:
+                    break
+
+            # 第二遍：批量解析末端 tip（从命中 ID 出发，保持 #125041 深链语义）。
+            batch_chains_fn = getattr(db, "get_compression_chains_batch", None)
+            tip_by_raw: dict = {}
+            if callable(batch_chains_fn):
+                try:
+                    chains = batch_chains_fn([raw_sid for _, raw_sid, _ in selected]) or {}
+                    for _, raw_sid, _ in selected:
+                        chain = chains.get(raw_sid)
+                        tip_by_raw[raw_sid] = chain[-1] if chain else raw_sid
+                except Exception:
+                    tip_by_raw = {}
+            for _, raw_sid, _ in selected:
+                if raw_sid not in tip_by_raw:
+                    try:
+                        tip_by_raw[raw_sid] = db.get_compression_tip(raw_sid) or raw_sid
+                    except Exception:
+                        tip_by_raw[raw_sid] = raw_sid
+
+            # 第三遍：单次批量水合所有末端会话的紧凑摘要行，避免每命中一次查库。
+            tip_ids = list(dict.fromkeys(tip_by_raw[raw_sid] for _, raw_sid, _ in selected))
+            batch_rich_fn = getattr(db, "_get_session_rich_rows_batch", None)
+            rich_by_id: dict = {}
+            if callable(batch_rich_fn):
+                try:
+                    rich_by_id = batch_rich_fn(tip_ids, compact_rows=True) or {}
+                except Exception:
+                    rich_by_id = {}
+            else:
+                for sid in tip_ids:
+                    try:
+                        row = db.get_session_rich_row(sid)
+                    except Exception:
+                        row = None
+                    if row:
+                        rich_by_id[sid] = row
+
+            serving_prof = _serving_profile(profile)
+            results = []
+            for root, raw_sid, payload in selected:
+                sid = tip_by_raw[raw_sid]
                 payload["session_id"] = sid
                 payload["lineage_root"] = root
                 payload["profile"] = row_profile
                 payload["is_default_profile"] = row_profile == "default"
-                try:
-                    row = db.get_session_rich_row(sid)
-                except Exception:
-                    row = None
+                row = rich_by_id.get(sid)
                 if row:
                     last_active = row.get("last_active") or row.get("started_at")
                     payload.update({
@@ -386,48 +501,12 @@ async def search_sessions(
                         "output_tokens": row.get("output_tokens") or 0,
                         "preview": row.get("preview"),
                         "parent_session_id": row.get("parent_session_id"),
-                        "profile": _serving_profile(profile),
+                        "profile": serving_prof,
                         "archived": bool(row.get("archived"))})
                 else:
                     payload["id"] = sid
-                seen[root] = payload
-
-            def hit_payload(row: dict, snippet: str, role, session_started) -> dict:
-                # `last_active` rides only on id-match rows (sessions table); FTS
-                # hits have no row recency and leave it null so the desktop can
-                # fall back to session_started instead of inventing one.
-                return {
-                    "snippet": snippet, "role": role, "source": row.get("source"),
-                    "model": row.get("model"), "session_started": session_started,
-                    "last_active": row.get("last_active")}
-
-            # Direct ID matches first (pasted ids never appear in message text).
-            for row in db.search_sessions_by_id(
-                q, limit=safe_limit, include_archived=True, source=source_filter,
-                sources=source_list or None, exclude_sources=exclude_list or None):
-                sid = row.get("id")
-                preview = (row.get("preview") or "").strip()
-                snippet = preview or f"Session ID: {sid}"
-                add_lineage_result(sid, hit_payload(row, snippet, None, row.get("started_at")))
-
-            # Prefix wildcards so partial words match ("nimb" -> "nimb*");
-            # quoted phrases and existing wildcards are kept as-is.
-            prefix_query = " ".join(
-                tok if tok.startswith('"') or tok.endswith("*") else tok + "*"
-                for tok in re.findall(r'"[^"]*"|\S+', q.strip()))
-            # Over-fetch so lineage dedup can still surface `limit` distinct
-            # conversations when several hits collapse onto one root.
-            matches = db.search_messages(
-                query=prefix_query, source_filter=include_sources,
-                exclude_sources=exclude_list or None, limit=max(safe_limit * 5, 50),
-                fields=("session_id", "role", "snippet", "source", "model", "session_started"))
-            for m in matches:
-                if len(seen) >= safe_limit:
-                    break
-                add_lineage_result(
-                    m["session_id"],
-                    hit_payload(m, m.get("snippet", ""), m.get("role"), m.get("session_started")))
-            return {"results": list(seen.values())}
+                results.append(payload)
+            return {"results": results}
 
         # FTS over a large state.db is the slowest read here; keep it off the loop (#60747).
         return await asyncio.to_thread(_with_db, profile, _search, read_only=True)
@@ -682,51 +761,146 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     return project_history_commentary(projected_messages, home=home)
 
 
+def _etag_matches(if_none_match: Optional[str], etag: Optional[str]) -> bool:
+    """判断请求头 If-None-Match 是否命中当前响应 ETag（兼容逗号分隔多标签与强/弱比较）。"""
+    if not if_none_match or not etag:
+        return False
+    norm_etag = etag.strip()
+    if norm_etag.startswith("W/"):
+        norm_etag = norm_etag[2:].strip()
+    for token in if_none_match.split(","):
+        cand = token.strip()
+        if cand == "*":
+            return True
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == norm_etag:
+            return True
+    return False
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True)):
+    include_compacted: bool = Query(False), inline_images: bool = Query(True),
+    since_row_id: Optional[int] = Query(None, ge=0),
+    request: Request = None, response: Response = None):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+    # 兼容直接以 Python 函数调用本路由的既有单测（未经过 FastAPI 参数解析时 Query 默认值不是 int/bool）。
+    eff_since_row_id = since_row_id if isinstance(since_row_id, int) and not isinstance(since_row_id, bool) else None
+    eff_inline_images = inline_images if isinstance(inline_images, bool) else True
+    if_none_match = request.headers.get("if-none-match") if request is not None and hasattr(request, "headers") else None
 
     def _read(db):
         sid = _resolve_session_id(db, session_id)
         if not sid:
             return None
         sid = db.resolve_resume_session_id(sid)
+        # 使用跨连接一致、单调不回退的进程级变更版本指纹（严禁向跨层 ETag/Studio 透出单连接局部 PRAGMA data_version）。
+        ver_info = _db_monotonic_version(db)
+        if ver_info is not None:
+            _db_ident, data_version = ver_info
+        else:
+            get_dv = getattr(db, "get_data_version", None)
+            data_version = get_dv() if callable(get_dv) else None
+        latest_fn = getattr(db, "latest_visible_message_row_id", None)
+        latest_row_id = (
+            latest_fn(sid, include_compacted=include_compacted, include_ancestors=True)
+            if callable(latest_fn) else None
+        )
+        etag = None
+        if data_version is not None:
+            # 规范 ETag 基于跨连接一致的单调版本指纹（不含 since_row_id），使首次全量拉取得到的 ETag
+            # 可直接用于后续 since_row_id + If-None-Match 命中 304；仅当客户端水位已追平 latest_row_id 时才允许返回 304。
+            etag = (
+                f'W/"{sid}:{data_version}:{latest_row_id}:'
+                f'{limit}:{offset}:{order}:{int(include_compacted)}:{int(eff_inline_images)}"'
+            )
+            caught_up = (
+                eff_since_row_id is None
+                or latest_row_id is None
+                or eff_since_row_id >= latest_row_id
+            )
+            if caught_up and _etag_matches(if_none_match, etag):
+                return ("not_modified", etag)
+
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
         default_page = limit is None
-        latest_page = order == "latest" or (order is None and default_page)
         _limit = 500 if default_page else min(limit, 500)
-        # Include compression-ancestor messages so the REST transcript
-        # matches the gateway's session.resume (which uses
-        # include_ancestors=True). Without this, the desktop's REST
-        # prefetch only shows the child continuation's messages after a
-        # compression rotation, hiding the pre-compaction transcript
-        # (#51058).
-        return sid, _limit, db.get_messages(
-            sid, limit=_limit, offset=offset, latest=latest_page,
-            include_compacted=include_compacted, include_ancestors=True)
+        probe_limit = _limit + 1 if _limit > 0 else 0
+        if eff_since_row_id is not None:
+            # 增量拉取严格按时间正序返回 id > since_row_id 的新增可见消息。
+            try:
+                raw_rows = db.get_messages(
+                    sid, limit=probe_limit, offset=offset, latest=False,
+                    include_compacted=include_compacted, include_ancestors=True,
+                    since_row_id=eff_since_row_id)
+            except TypeError:
+                all_rows = db.get_messages(
+                    sid, limit=None, offset=0, latest=False,
+                    include_compacted=include_compacted, include_ancestors=True)
+                raw_rows = [
+                    r for r in all_rows
+                    if isinstance(r.get("id"), int) and r["id"] > eff_since_row_id
+                ][offset:offset + probe_limit]
+            has_more = bool(_limit > 0 and len(raw_rows) > _limit)
+            messages_slice = raw_rows[:_limit] if has_more else raw_rows
+        else:
+            latest_page = order == "latest" or (order is None and default_page)
+            # Include compression-ancestor messages so the REST transcript
+            # matches the gateway's session.resume (which uses
+            # include_ancestors=True). Without this, the desktop's REST
+            # prefetch only shows the child continuation's messages after a
+            # compression rotation, hiding the pre-compaction transcript
+            # (#51058).
+            raw_rows = db.get_messages(
+                sid, limit=probe_limit, offset=offset, latest=latest_page,
+                include_compacted=include_compacted, include_ancestors=True)
+            has_more = bool(_limit > 0 and len(raw_rows) > _limit)
+            if has_more:
+                messages_slice = raw_rows[-_limit:] if latest_page else raw_rows[:_limit]
+            else:
+                messages_slice = raw_rows
+        if latest_row_id is None and messages_slice:
+            latest_row_id = max(
+                (m["id"] for m in messages_slice if isinstance(m.get("id"), int)),
+                default=None,
+            )
+        return ("ok", sid, _limit, messages_slice, has_more, latest_row_id, data_version, etag)
 
     result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, messages = result
+    if result[0] == "not_modified":
+        return Response(status_code=304, headers={"ETag": result[1]})
+    _, sid, _limit, messages, has_more, latest_row_id, data_version, etag = result
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images)
+        inline_images=eff_inline_images)
+    if response is not None and hasattr(response, "headers") and etag:
+        response.headers["ETag"] = etag
+    pagination = {
+        "limit": _limit, "offset": offset,
+        "order": "oldest" if eff_since_row_id is not None else (order or ("latest" if limit is None else "oldest")),
+        "returned": len(projected_messages),
+        "has_more": has_more,
+        "next_offset": (offset + _limit) if has_more else None,
+    }
+    if eff_since_row_id is not None:
+        pagination["since_row_id"] = eff_since_row_id
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
         # owner it already routes the session by.
         "profile": _serving_profile(profile),
         "messages": projected_messages,
-        "pagination": {
-            "limit": _limit, "offset": offset,
-            "order": order or ("latest" if limit is None else "oldest"),
-            "returned": len(projected_messages)}}
+        "latest_row_id": latest_row_id,
+        "data_version": data_version,
+        "pagination": pagination,
+    }
 
 
 def _timeline_session_id(db, session_id: str, owner: str) -> str:

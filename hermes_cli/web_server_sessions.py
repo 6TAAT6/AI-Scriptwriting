@@ -2,12 +2,15 @@
 heal, latest-descendant lookup and the auto-archive ticker.
 """
 
-import logging
 import asyncio
+from collections import OrderedDict
+import copy
+import logging
+import os
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from hermes_state_common import _RESET_CHILD_SQL, _sql_json_extract
 
@@ -101,6 +104,8 @@ _session_db_heal_exhausted: set = set()
 
 # Deduplicates the heal-failure warning per store per process.
 _session_db_heal_warned: set = set()
+# 记录已通过完整只读表列探针的 (路径, st_dev, st_ino)，避免每次只读请求重复编译执行 11 条探针 SQL。
+_session_db_probe_verified: set = set()
 
 
 def _is_stale_schema_error(exc: BaseException) -> bool:
@@ -119,7 +124,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     import sqlite3
 
     from hermes_state import SessionDB, is_malformed_schema_error
-    from hermes_state_registry import acquire, release_or_close
+    from hermes_state_registry import acquire, acquire_readonly, evict_idle_readonly, release_or_close
 
     # Read-only file/sidecar preflight (port of kilocode#12508): repair-or-refuse BEFORE the first
     # connection so users get an actionable message instead of an opaque "attempt to write a readonly
@@ -141,19 +146,55 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
                 db = acquire(db_path)
                 release_or_close(db)
 
-    def _open_probed():
-        db = SessionDB(db_path=db_path, read_only=True)
-        # Unit-test fakes may replace SessionDB without exposing a raw
-        # connection. Probe only real connections.
+    def _stat_id():
+        try:
+            st = db_path.stat()
+            return (str(db_path), st.st_dev, st.st_ino) if st.st_size > 0 else None
+        except OSError:
+            return None
+
+    def _conn_schema_ver(conn):
+        try:
+            row = conn.execute("PRAGMA schema_version").fetchone()
+            return int(row[0]) if row is not None else None
+        except Exception:
+            return None
+
+    def _open_probed_at(target_path: Path, *, force_probe: bool = False):
+        before_id = None if force_probe else _stat_id()
+        db = SessionDB(db_path=target_path, read_only=True)
+        # 单元测试桩可能替换 SessionDB 且无底层连接，仅对真实连接执行结构探针。
         conn = getattr(db, "_conn", None)
-        if conn is not None and str(db_path) not in _session_db_heal_exhausted:
+        if conn is not None and str(target_path) not in _session_db_heal_exhausted:
+            schema_ver = _conn_schema_ver(conn) if before_id is not None and type(db) is SessionDB else None
+            probe_key = (*before_id, schema_ver) if before_id is not None and schema_ver is not None else None
+            if probe_key is not None and _stat_id() == before_id and probe_key in _session_db_probe_verified:
+                return db
             try:
                 for statement in _session_db_read_probe_statements():
                     conn.execute(statement).fetchone()
             except BaseException:
+                if probe_key is not None:
+                    _session_db_probe_verified.discard(probe_key)
                 db.close()
                 raise
+            if (
+                before_id is not None
+                and type(db) is SessionDB
+                and schema_ver is not None
+                and _conn_schema_ver(conn) == schema_ver
+                and _stat_id() == before_id
+            ):
+                if len(_session_db_probe_verified) > 512:
+                    _session_db_probe_verified.clear()
+                _session_db_probe_verified.add((*before_id, schema_ver))
         return db
+
+    def _open_probed(force_probe: bool = False):
+        # 真实 SessionDB 走按 (resolved_db_path, st_dev, st_ino) 隔离的有界 LRU 只读池，避免轮询反复建连。
+        if not force_probe and getattr(SessionDB, "__module__", "") == "hermes_state":
+            return acquire_readonly(db_path, open_fn=lambda p: _open_probed_at(p, force_probe=False))
+        return _open_probed_at(db_path, force_probe=force_probe)
 
     try:
         return _open_probed()
@@ -167,6 +208,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
             or is_malformed_schema_error(exc)
             or isinstance(exc, UnicodeDecodeError)):
             raise
+        evict_idle_readonly(db_path)
         db = acquire(db_path)
         release_or_close(db)
         try:
@@ -186,7 +228,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
                     "fail until the store is repaired",
                     db_path,
                     still_stale)
-            return _open_probed()
+            return _open_probed(force_probe=True)
 
 
 def _session_db_path_for_profile(profile: Optional[str]) -> Path:
@@ -328,3 +370,67 @@ async def _auto_archive_ticker_loop(
         except Exception as exc:
             _log.debug("auto-archive tick skipped: %s", exc)
         await asyncio.sleep(interval_s)
+
+
+# ── 短 TTL 只读响应缓存（按 profile/home + inode + 文件/WAL 指纹 + data_version + 进程写代数隔离）──
+_DB_READ_CACHE_TTL_S = 3.0
+_DB_READ_CACHE_MAX_ENTRIES = 128
+_db_read_cache_lock = threading.Lock()
+_db_read_cache: "OrderedDict[Any, Tuple[float, Any]]" = OrderedDict()
+
+
+def _db_monotonic_version(db) -> Optional[Tuple[Tuple[Any, ...], str]]:
+    """提取真实 SessionDB 的跨连接一致单调变更指纹 ``(cache_identity, version_str)``。
+
+    测试桩或无底层连接对象返回 None 以安全绕过缓存。"""
+    db_path = getattr(db, "db_path", None)
+    conn = getattr(db, "_conn", None)
+    if not db_path or conn is None:
+        return None
+    from hermes_state_registry import resolve_db_monotonic_version
+    return resolve_db_monotonic_version(db_path, conn=conn, db=db)
+
+
+def _db_read_cache_identity(db) -> Optional[Tuple[Any, ...]]:
+    """提取真实 SessionDB 的跨连接一致缓存隔离键（不含单连接局部 PRAGMA data_version）。"""
+    resolved = _db_monotonic_version(db)
+    return resolved[0] if resolved is not None else None
+
+
+def _db_read_cache_get(key: Any) -> Any:
+    """读取未过期的短 TTL 缓存并返回深拷贝，防止调用方就地修改污染缓存。"""
+    if key is None:
+        return None
+    now = time.monotonic()
+    with _db_read_cache_lock:
+        entry = _db_read_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, payload = entry
+        if expires_at <= now:
+            _db_read_cache.pop(key, None)
+            return None
+        _db_read_cache.move_to_end(key)
+        return copy.deepcopy(payload)
+
+
+def _db_read_cache_put(key: Any, value: Any, *, ttl_s: float = _DB_READ_CACHE_TTL_S) -> None:
+    """写入有界 LRU 短 TTL 缓存（防御性深拷贝，TTL <= 0 时不缓存）。"""
+    if key is None or ttl_s <= 0:
+        return
+    try:
+        snapshot = copy.deepcopy(value)
+    except Exception:
+        return
+    expires_at = time.monotonic() + float(ttl_s)
+    with _db_read_cache_lock:
+        _db_read_cache[key] = (expires_at, snapshot)
+        _db_read_cache.move_to_end(key)
+        while len(_db_read_cache) > _DB_READ_CACHE_MAX_ENTRIES:
+            _db_read_cache.popitem(last=False)
+
+
+def _db_read_cache_clear() -> None:
+    """清空短 TTL 读缓存（供测试隔离使用）。"""
+    with _db_read_cache_lock:
+        _db_read_cache.clear()

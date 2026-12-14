@@ -204,7 +204,7 @@ def _background_delete_gate(store, action, operations, target="memory", content=
             "batch); 'add' is still available.", success=False)
 
 
-def memory_tool(action: str = None, target: str = "memory", content: str = None, old_text: str = None,
+def memory_tool(action: str = None, target: Optional[str] = None, content: str = None, old_text: str = None,
                 new_text: str = None, operations: Optional[List[Dict[str, Any]]] = None,
                 store: Optional[MemoryStore] = None) -> str:
     """Tool entry point; returns a JSON string. Single op (action + content/old_text)
@@ -227,8 +227,10 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
     """``(outcome, result_json)``: ``rejected`` when refused or held before touching the store."""
     if content is None and new_text is not None:
         content = new_text
-    # Strict providers send JSON null for optional fields; treat as omitted.
-    target = "memory" if target is None else target
+    # Strict providers send JSON null or omit optional fields: default to "memory" when enabled,
+    # or to the sole enabled store ("user") when MEMORY.md is disabled and USER.md is enabled.
+    if target is None or (isinstance(target, str) and not target.strip()):
+        target = "memory" if store.target_enabled("memory") else ("user" if store.target_enabled("user") else "memory")
     target_error = _memory_target_error(store, target)
     if target_error is not None:
         return "rejected", json.dumps(target_error)
@@ -431,7 +433,7 @@ registry.register(
     toolset="memory",
     schema=MEMORY_SCHEMA,
     handler=lambda args, **kw: memory_tool(
-        action=args.get("action", ""), target=args.get("target", "memory"), store=kw.get("store"),
+        action=args.get("action", ""), target=args.get("target"), store=kw.get("store"),
         **{k: args.get(k) for k in ("content", "old_text", "new_text", "operations")}),
     check_fn=check_memory_requirements,
     emoji="🧠",

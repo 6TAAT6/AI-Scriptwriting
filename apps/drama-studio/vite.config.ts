@@ -33,5 +33,22 @@ export default defineConfig({
     fs: { deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', '**/.hermes/**', '**/.hermes-runtime/**', '**/.cache/**', `${dataDir}/**`] }
   },
   preview: { host: '127.0.0.1' },
-  build: { sourcemap: false, chunkSizeWarningLimit: 750 }
+  build: {
+    sourcemap: false,
+    chunkSizeWarningLimit: 750,
+    rolldownOptions: {
+      output: {
+        // 拆分 React 核心运行库为独立缓存块，降低发版后的主包重下成本。
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 20
+            }
+          ]
+        }
+      }
+    }
+  }
 })

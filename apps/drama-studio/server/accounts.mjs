@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, rename, chmod, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { activationRequired, activationDigest, loadActivationKey, newActivationCode, publicActivationCode } from './activation-codes.mjs'
 import { validOrganization, validScope } from '../shared/organizations.mjs'
+import { openControlPlaneDb } from './control-plane-db.mjs'
 
 const scrypt = promisify(derive)
 export const SESSION_TTL = 7 * 24 * 60 * 60 * 1000
@@ -50,12 +51,51 @@ function activate(user, codes, activationCode) {
 }
 
 export class AccountStore {
-  constructor(file, users, provisionProfile, removeProfile, activationCodes = [], activationKey) {
+  constructor(file, users, provisionProfile, removeProfile, activationCodes = [], activationKey, metaDb = null) {
     this.file = file; this.users = users; this.provisionProfile = provisionProfile; this.removeProfile = removeProfile
     this.activationCodes = activationCodes
     this.activationKey = activationKey
+    this.metaDb = metaDb
     this.sessionsFile = path.join(path.dirname(file), 'studio-sessions.json')
-    this.sessions = new Map(); this.queue = Promise.resolve(); this.revoked = new Set(); this.sessionsDirty = false
+    this.sessions = new Map(); this.queue = Promise.resolve(); this.pendingOperations = 0; this.revoked = new Set(); this.sessionsDirty = false
+    // 仅绑定单次请求内刚通过 verifyActor 的临时 auth 引用（一次性消费、零 TTL、绝不跨请求共享）。
+    this.freshlyVerified = new WeakSet()
+    // 维护 O(1) 账号主键、用户名与公司员工号索引，消除鉴权/登录热路径 O(N) 线性扫描。
+    this.usersById = new Map()
+    this.usersByName = new Map()
+    this.usersByEmployeeId = new Map()
+    this.upsertLoginMetaStmt = this.metaDb?.db.prepare(`
+      INSERT INTO account_login_meta (user_id, last_login_at) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET last_login_at = excluded.last_login_at
+    `) ?? null
+    this.deleteLoginMetaStmt = this.metaDb?.db.prepare('DELETE FROM account_login_meta WHERE user_id = ?') ?? null
+    this.rebuildIndexes()
+  }
+  rebuildIndexes() {
+    this.usersById.clear()
+    this.usersByName.clear()
+    this.usersByEmployeeId.clear()
+    for (const user of this.users) {
+      if (!user || typeof user !== 'object') continue
+      this.usersById.set(user.id, user)
+      if (typeof user.username === 'string') this.usersByName.set(user.username.toLowerCase(), user)
+      if (user.auth_source === 'company' && user.employee_id) this.usersByEmployeeId.set(user.employee_id, user)
+    }
+  }
+  hasCompanyEmployee(employeeId) {
+    return this.usersByEmployeeId.has(employeeId)
+  }
+  recordLastLogin(userId, timestamp) {
+    if (!this.metaDb || this.metaDb.closed) return
+    this.metaDb.transaction(() => {
+      this.upsertLoginMetaStmt.run(userId, timestamp)
+    })
+  }
+  removeLastLogin(userId) {
+    if (!this.metaDb || this.metaDb.closed) return
+    this.metaDb.transaction(() => {
+      this.deleteLoginMetaStmt.run(userId)
+    })
   }
   static async open(dataDir, provisionProfile, removeProfile, options = {}) {
     await mkdir(dataDir, { recursive: true, mode: 0o700 })
@@ -76,21 +116,48 @@ export class AccountStore {
       persistedSessions = saved.sessions
       await chmod(sessionsFile, 0o600)
     } catch (error) { if (error.code !== 'ENOENT') throw error }
-    const store = new AccountStore(file, users, provisionProfile, removeProfile, activationCodes, await loadActivationKey(dataDir, activationCodes))
-    store.organizations = options.organizations === true || users.some(user => Object.hasOwn(user, 'organization'))
-    store.company = options.company
-    if (store.organizations && users.some(user => !validOrganization(user.organization) || !['local', 'company'].includes(user.auth_source) ||
-      !validScope(user.managed_organizations) ||
-      user.auth_source === 'company' && !/^[1-9][0-9]{0,19}$/.test(user.employee_id))) throw new Error('账号组织资料不完整，请先预览并确认身份迁移。')
-    const employeeIds = users.filter(user => user.auth_source === 'company').map(user => user.employee_id)
-    if (new Set(employeeIds).size !== employeeIds.length) throw new Error('公司员工身份存在重复绑定。')
-    store.dummyHash = await hashPassword(randomBytes(32).toString('hex'))
-    store.restoreSessions(persistedSessions)
-    if (store.sessionsDirty) {
-      await store.persistSessions()
-      store.sessionsDirty = false
+    const metaDb = openControlPlaneDb(path.join(dataDir, 'accounts-meta.sqlite'))
+    try {
+      metaDb.db.exec(`
+        CREATE TABLE IF NOT EXISTS account_login_meta (
+          user_id TEXT PRIMARY KEY,
+          last_login_at TEXT NOT NULL
+        );
+      `)
+      const loginMetaRows = metaDb.db.prepare('SELECT user_id, last_login_at FROM account_login_meta').all()
+      if (loginMetaRows.length) {
+        const loginById = new Map(loginMetaRows.map(row => [String(row.user_id), String(row.last_login_at)]))
+        for (const user of users) {
+          const recorded = loginById.get(user.id)
+          if (recorded && (!user.last_login_at || recorded > user.last_login_at)) {
+            user.last_login_at = recorded
+          }
+        }
+      }
+    } catch (error) {
+      metaDb.close()
+      throw error
     }
-    return store
+    const store = new AccountStore(file, users, provisionProfile, removeProfile, activationCodes, await loadActivationKey(dataDir, activationCodes), metaDb)
+    try {
+      store.organizations = options.organizations === true || users.some(user => Object.hasOwn(user, 'organization'))
+      store.company = options.company
+      if (store.organizations && users.some(user => !validOrganization(user.organization) || !['local', 'company'].includes(user.auth_source) ||
+        !validScope(user.managed_organizations) ||
+        user.auth_source === 'company' && !/^[1-9][0-9]{0,19}$/.test(user.employee_id))) throw new Error('账号组织资料不完整，请先预览并确认身份迁移。')
+      const employeeIds = users.filter(user => user.auth_source === 'company').map(user => user.employee_id)
+      if (new Set(employeeIds).size !== employeeIds.length) throw new Error('公司员工身份存在重复绑定。')
+      store.dummyHash = await hashPassword(randomBytes(32).toString('hex'))
+      store.restoreSessions(persistedSessions)
+      if (store.sessionsDirty) {
+        await store.persistSessions()
+        store.sessionsDirty = false
+      }
+      return store
+    } catch (error) {
+      metaDb.close()
+      throw error
+    }
   }
   restoreSessions(rows) {
     const current = Date.now()
@@ -99,7 +166,7 @@ export class AccountStore {
       const userId = typeof row?.user_id === 'string' ? row.user_id : ''
       const version = Number.isInteger(row?.version) ? row.version : 0
       const expires = Number.isFinite(row?.expires) ? row.expires : 0
-      const user = this.users.find(value => value.id === userId)
+      const user = this.usersById.get(userId)
       if (row.source === 'company' || this.organizations && user?.auth_source === 'company' || !SESSION_DIGEST.test(tokenDigest) || !userId || version < 1 || expires <= current ||
           !user?.enabled || user.version !== version || activationRequired(user)) {
         this.sessionsDirty = true
@@ -139,9 +206,21 @@ export class AccountStore {
     return value
   }
   serialize(fn) {
-    const operation = this.queue.then(fn)
+    const contended = this.pendingOperations > 0
+    this.pendingOperations++
+    const operation = this.queue.then(() => fn(contended)).finally(() => {
+      this.pendingOperations = Math.max(0, this.pendingOperations - 1)
+    })
     this.queue = operation.catch(() => {})
     return operation
+  }
+  /** 一次性消费同请求刚完成的外部身份核验标记，绝不跨请求复用。 */
+  consumeFreshVerification(auth) {
+    return Boolean(auth && typeof auth === 'object' && this.freshlyVerified.delete(auth))
+  }
+  /** 在进入可能耗时较长的异步 I/O 前清除单次请求核验复用标记，强制后续写入前重新核验。 */
+  clearFreshVerification(auth) {
+    if (auth && typeof auth === 'object') this.freshlyVerified.delete(auth)
   }
   requireActor(auth) {
     const current = auth && this.authenticate(auth.token)
@@ -158,9 +237,12 @@ export class AccountStore {
       const employee = await this.company.verify(current.upstream, current.employeeId)
       const latest = this.authenticate(auth.token, { activation })
       if (!latest || latest.version !== current.version) fail(401, '账号状态已变化，请重新登录。')
-      return { ...latest, token: auth.token, user: { ...latest.user, display_name: employee.name } }
+      const verified = { ...latest, token: auth.token, user: { ...latest.user, display_name: employee.name } }
+      this.freshlyVerified.add(verified)
+      return verified
     } catch (error) {
       if (error instanceof StudioError && error.status === 401) {
+        this.clearFreshVerification(auth)
         this.sessions.delete(digest(auth.token)); this.sessionsDirty = true
         for (const fn of this.revoked) fn(null, auth.token)
         this.onCompanyInvalidated?.(current.user.id)
@@ -170,13 +252,15 @@ export class AccountStore {
     }
   }
   async mutate(fn, auth, afterCommit) {
-    return this.serialize(async () => {
-      if (auth) await this.verifyActor(auth)
+    return this.serialize(async contended => {
+      // 锁内仅在未刚于同请求完成核验或存在排队竞争时执行前置外调，最终 rename 落盘前始终再做一次实时外调核验。
+      const reuseFresh = Boolean(auth && !contended && this.consumeFreshVerification(auth))
+      if (auth && !reuseFresh) await this.verifyActor(auth)
       const actor = auth ? this.requireActor(auth) : null
       const users = structuredClone(this.users)
       const activationCodes = structuredClone(this.activationCodes)
       const value = await fn(users, actor, activationCodes)
-      if (auth) await this.verifyActor(auth)
+      if (auth) this.requireActor(auth)
       const temp = `${this.file}.${randomUUID()}.tmp`
       try {
         // 消耗激活码与账号激活共用一次原子落盘，失败时两者均保持原状态。
@@ -190,6 +274,7 @@ export class AccountStore {
       // 写入成功前不发布副本，避免并发读取观察到尚未落盘的停用或密码版本。
       this.users = users
       this.activationCodes = activationCodes
+      this.rebuildIndexes()
       await afterCommit?.()
       return value
     })
@@ -209,7 +294,7 @@ export class AccountStore {
     if (auth) this.requireActor(auth)
     return this.users.map(user => this.publicUser(user))
   }
-  user(id) { const user = this.users.find(row => row.id === id); return user ? this.publicUser(user) : null }
+  user(id) { const user = this.usersById.get(id); return user ? this.publicUser(user) : null }
   listActivationCodes(auth) {
     if (this.requireActor(auth).role !== 'super_admin') fail(403, '只有超级管理员可以管理激活码。')
     return this.activationCodes.filter(row => !row.deleted_at).toReversed().map(row => publicActivationCode(row, this.users, this.activationKey))
@@ -295,6 +380,7 @@ export class AccountStore {
       users.splice(index, 1)
       return deleted
     }, auth, async () => {
+      this.removeLastLogin(id)
       await this.revokeInQueue(id)
       await this.removeProfile?.(deleted.profile)
     })
@@ -323,31 +409,56 @@ export class AccountStore {
   }
   async login(username, password, activationCode) {
     if (typeof username !== 'string' || username.length > 64 || typeof password !== 'string' || password.length > 256) fail(401, '账号或密码不正确。')
-    const target = this.users.find(user => user.username === username.toLowerCase())
+    const target = this.usersByName.get(username.toLowerCase())
     const version = target?.version
     const valid = await matches(password, target?.passwordHash ?? this.dummyHash)
     if (!valid || !target?.enabled) fail(401, '账号或密码不正确，或账号已停用。')
     if (this.organizations && target.auth_source === 'company') fail(403, '请使用横店公司账号登录。')
+    // 已激活账号的常规登录只做 SQLite WAL 单行 last_login_at 写入，不再克隆或整文件重写 accounts.json。
+    if (!activationRequired(target)) {
+      const fastResult = await this.serialize(async () => {
+        const user = this.usersById.get(target.id)
+        if (!user?.enabled || user.version !== version) fail(401, '账号状态已变化，请重新登录。')
+        if (activationRequired(user)) return null
+        const loginAt = now()
+        this.recordLastLogin(user.id, loginAt)
+        user.last_login_at = loginAt
+        const token = randomBytes(32).toString('base64url')
+        const csrfToken = randomBytes(24).toString('base64url')
+        const newSession = { userId: user.id, version: user.version, csrfToken, expires: Date.now() + SESSION_TTL }
+        await this.commitSessions(next => {
+          for (const [key, session] of next) if (session.expires <= Date.now()) next.delete(key)
+          next.set(digest(token), newSession)
+        })
+        return { token, csrfToken, user: this.publicUser(user), expiresAt: newSession.expires }
+      })
+      if (fastResult) return fastResult
+    }
     // 密码校验让出事件循环后再次确认账号版本，避免改密/停用与登录并发时签发旧权限。
-    let newSession, token
+    let newSession, token, loginUserId, loginAt
     return this.mutate(async (users, _actor, codes) => {
       const user = users.find(row => row.id === target.id)
       if (!user?.enabled || user.version !== version) fail(401, '账号状态已变化，请重新登录。')
       activate(user, codes, activationCode)
-      user.last_login_at = now()
+      loginAt = now()
+      loginUserId = user.id
+      user.last_login_at = loginAt
       token = randomBytes(32).toString('base64url')
       const csrfToken = randomBytes(24).toString('base64url')
       newSession = { userId: user.id, version: user.version, csrfToken, expires: Date.now() + SESSION_TTL }
       return { token, csrfToken, user: this.publicUser(user), expiresAt: newSession.expires }
-    }, null, () => this.commitSessions(next => {
-      for (const [key, session] of next) if (session.expires <= Date.now()) next.delete(key)
-      next.set(digest(token), newSession)
-    }))
+    }, null, async () => {
+      this.recordLastLogin(loginUserId, loginAt)
+      await this.commitSessions(next => {
+        for (const [key, session] of next) if (session.expires <= Date.now()) next.delete(key)
+        next.set(digest(token), newSession)
+      })
+    })
   }
   authenticate(token, { activation = false } = {}) {
     if (!token) return null
     const key = digest(token), session = this.sessions.get(key)
-    const user = session && this.users.find(row => row.id === session.userId)
+    const user = session && this.usersById.get(session.userId)
     if (session?.source === 'company' && session.activationPending && activationRequired(user) && !activation) return null
     if (!session || session.expires <= Date.now() || !user?.enabled || user.version !== session.version ||
         this.organizations && (user.auth_source === 'company') !== (session.source === 'company') ||
@@ -384,39 +495,70 @@ export class AccountStore {
   async companyLogin(result) {
     const { employee, upstream, server: companyServer, expires } = result
     if (!this.organizations || !this.company || expires <= Date.now()) fail(401, '公司登录已失效。')
-    let newSession, token
+    // 外部公司身份核验移至持久化锁外执行，避免上游网络往返阻塞并发登录。
+    await this.company.verify(upstream, employee.id, companyServer)
+    const existing = this.usersByEmployeeId.get(employee.id)
+    if (existing && existing.display_name === employee.name) {
+      const fastResult = await this.serialize(async () => {
+        const user = this.usersByEmployeeId.get(employee.id)
+        if (!user || user.display_name !== employee.name) return null
+        if (!user.enabled || !validOrganization(user.organization) || user.organization === 'unassigned') fail(403, '智能体账号已停用或组织无效，请联系管理员。')
+        const loginAt = now()
+        this.recordLastLogin(user.id, loginAt)
+        user.last_login_at = loginAt
+        const token = randomBytes(32).toString('base64url')
+        const csrfToken = randomBytes(24).toString('base64url'), activationPending = activationRequired(user)
+        const newSession = { userId: user.id, version: user.version, csrfToken, expires: Math.min(expires, Date.now() + (activationPending ? 600_000 : 28800_000)),
+          source: 'company', upstream, employeeId: employee.id, companyServer, activationPending, companyExpires: expires }
+        await this.commitSessions(next => { next.set(digest(token), newSession) })
+        return { token, csrfToken, user: this.publicUser(user), expiresAt: newSession.expires }
+      })
+      if (fastResult) return fastResult
+    }
+    let newSession, token, loginUserId, loginAt
     return this.mutate(async users => {
-      await this.company.verify(upstream, employee.id, companyServer)
       let user = users.find(row => row.auth_source === 'company' && row.employee_id === employee.id)
+      let provisioned = false
       if (!user) {
         if (!validOrganization(employee.organization) || employee.organization === 'unassigned') fail(403, '你的公司账号还没有分配所属公司（横店或重庆），请联系管理员在人员管理中分配后再登录。')
         user = await this.companyUser(users, employee, employee.organization)
+        provisioned = true
       }
       if (!user.enabled || !validOrganization(user.organization) || user.organization === 'unassigned') fail(403, '智能体账号已停用或组织无效，请联系管理员。')
-      await this.company.verify(upstream, employee.id, companyServer)
-      user.display_name = employee.name; user.last_login_at = now()
+      // 仅在首次自动建号执行异步工作区初始化后复核一次，老员工正常登录避免紧邻重复 /sso/session。
+      if (provisioned) await this.company.verify(upstream, employee.id, companyServer)
+      loginAt = now()
+      loginUserId = user.id
+      user.display_name = employee.name; user.last_login_at = loginAt
       token = randomBytes(32).toString('base64url')
       const csrfToken = randomBytes(24).toString('base64url'), activationPending = activationRequired(user)
       newSession = { userId: user.id, version: user.version, csrfToken, expires: Math.min(expires, Date.now() + (activationPending ? 600_000 : 28800_000)),
         source: 'company', upstream, employeeId: employee.id, companyServer, activationPending, companyExpires: expires }
       return { token, csrfToken, user: this.publicUser(user), expiresAt: newSession.expires }
-    }, null, () => this.commitSessions(next => { next.set(digest(token), newSession) }))
+    }, null, async () => {
+      this.recordLastLogin(loginUserId, loginAt)
+      await this.commitSessions(next => { next.set(digest(token), newSession) })
+    })
   }
   async activateCompany(auth, code) {
-    await this.verifyActor(auth, { activation: true })
+    const initial = auth && this.authenticate(auth.token, { activation: true })
+    if (!initial || initial.user.id !== auth.user.id || initial.version !== auth.version) fail(401, '登录已失效，请重新登录。')
     if (auth.source !== 'company' || !auth.activationPending) fail(400, '当前账号无需激活。')
-    await this.serialize(async () => {
-      const current = await this.verifyActor(auth, { activation: true })
+    await this.serialize(async contended => {
+      const reuseFresh = Boolean(!contended && this.consumeFreshVerification(auth))
+      const current = reuseFresh ? this.authenticate(auth.token, { activation: true }) : await this.verifyActor(auth, { activation: true })
+      if (!current || current.user.id !== auth.user.id || current.version !== auth.version) fail(401, '登录已失效，请重新登录。')
       const users = structuredClone(this.users), codes = structuredClone(this.activationCodes)
       const user = users.find(row => row.id === current.user.id)
       activate(user, codes, code)
-      await this.verifyActor(auth, { activation: true })
       const temp = `${this.file}.${randomUUID()}.tmp`
       try {
         await writeFile(temp, JSON.stringify({ version: 2, users, activation_codes: codes }), { mode: 0o600, flag: 'wx' })
+        await this.verifyActor(auth, { activation: true })
         await rename(temp, this.file)
       } catch (error) { await rm(temp, { force: true }); throw error }
       this.users = users; this.activationCodes = codes
+      this.rebuildIndexes()
     })
     const result = await this.companyLogin({ employee: { id: auth.employeeId, name: this.user(auth.user.id).display_name }, upstream: auth.upstream, expires: auth.companyExpires })
     await this.logout(auth.token)
@@ -436,5 +578,9 @@ export class AccountStore {
       await this.commitSessions(next => { next.delete(digest(token)) })
       for (const fn of this.revoked) fn(null, token)
     })
+  }
+  async close() {
+    await this.queue
+    this.metaDb?.close()
   }
 }

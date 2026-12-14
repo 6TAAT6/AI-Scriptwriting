@@ -156,26 +156,40 @@ function appendActivity(entries: Entry[], call: Activity): Entry[] {
 export function historyEntries(messages: TranscriptMessage[]): Entry[] {
   let selection: CapabilitySelection | undefined
   let turnId = 'history-start'
-  return messages.reduce<Entry[]>((entries, message, index) => {
-    if (message.display_kind === 'hidden') return entries
+  const entries: Entry[] = []
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]
+    if (message.display_kind === 'hidden') continue
     const id = String(message.row_id ?? `history-${index}`)
     const raw = attachmentText(message.text ?? message.content)
     const notice = historyNotice(message, id, raw)
-    if (notice) return [...entries, notice]
+    if (notice) {
+      entries.push(notice)
+      continue
+    }
     if (message.role === 'tool') {
       const name = message.name ?? 'tool'
-      return appendActivity(entries, {
+      const unreadSpillover = typeof message.content === 'string'
+        && message.content.startsWith('<persisted-output>')
+        && !blockedResult(message.content)
+        && !failedResult(message.content)
+      const unconfirmed = message.content == null || message.content_omitted === true || unreadSpillover
+      const call: Activity = {
         id: message.tool_call_id ?? id, name, label: activityLabel(name),
         argumentSummary: argumentSummary(name, message.args, message.context), ...activityDescriptor(name, message.args, message.context),
         image: name === 'image_generate' ? generatedImage(message.content) : undefined,
-        downloads: toolDownloads(message.content),
-        revisionEvidence: revisionEvidence(message.content),
-        resultSummary: resultSummary(message.content, message.summary),
-        state: message.content == null ? 'unknown' : blockedResult(message.content) ? 'blocked' : failedResult(message.content) ? 'error' : 'complete'
-      })
+        downloads: unconfirmed ? [] : toolDownloads(message.content),
+        revisionEvidence: unconfirmed ? undefined : revisionEvidence(message.content),
+        resultSummary: unconfirmed ? undefined : resultSummary(message.content, message.summary),
+        state: unconfirmed ? 'unknown' : blockedResult(message.content) ? 'blocked' : failedResult(message.content) ? 'error' : 'complete'
+      }
+      const last = entries.at(-1)
+      if (last?.role === 'activity') last.calls.push(call)
+      else entries.push({ id: `activity-${call.id}`, role: 'activity', text: '', calls: [call] })
+      continue
     }
-    if (message.role !== 'user' && message.role !== 'assistant') return entries
-    if (message.role === 'user' && raw.startsWith('[STILL IN PROGRESS — this is the active request, restated after the compaction boundary')) return entries
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    if (message.role === 'user' && raw.startsWith('[STILL IN PROGRESS — this is the active request, restated after the compaction boundary')) continue
     if (message.role === 'user') turnId = id
     const text = message.role === 'user' ? userDisplayText(raw) : publicRuntimeFailure(raw)
     const images = message.role === 'user' ? attachedImages(raw) : []
@@ -183,9 +197,10 @@ export function historyEntries(messages: TranscriptMessage[]): Entry[] {
     const commands = message.role === 'user' ? savedCapabilityCommands(raw) ?? capabilityCommands(raw) : []
     const capabilities = message.role === 'user' ? savedCapabilitySelection(raw, selection) ?? selectionAfter(selection ?? { skills: [] }, raw, commands) : undefined
     if (capabilities) selection = capabilities
-    if (!text.trim() && !images.length && !attachments.length && !commands.length) return entries
-    return [...entries, { id, role: message.role, turnId, text, calls: [], ...(capabilities ? { capabilities, capabilityCommands: commands } : {}), ...(images.length ? { images } : {}), ...(attachments.length ? { attachments } : {}) }]
-  }, [])
+    if (!text.trim() && !images.length && !attachments.length && !commands.length) continue
+    entries.push({ id, role: message.role, turnId, text, calls: [], ...(capabilities ? { capabilities, capabilityCommands: commands } : {}), ...(images.length ? { images } : {}), ...(attachments.length ? { attachments } : {}) })
+  }
+  return entries
 }
 
 function assistantText(state: Conversation, text: string, append: boolean, pending: boolean): Conversation {

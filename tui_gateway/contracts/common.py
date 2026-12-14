@@ -177,6 +177,7 @@ class TranscriptMessage(OpenModel):
     args: dict[str, JsonValue] | None = None
     labels: list[ToolLabel] | None = None
     reasoning: str | None = None
+    content_omitted: bool | None = None
 
 
 class SubagentStatus(WireEnum):

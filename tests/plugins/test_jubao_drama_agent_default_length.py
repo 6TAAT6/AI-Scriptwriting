@@ -93,6 +93,12 @@ def test_agent_default_length_reaches_contract_requirements_and_capsule(runtime)
     assert custom, "能力目录中应至少有一个另设默认篇幅的主 Agent"
     product = {key: ledger.DEFAULT_SCRIPT_LENGTH[key] for key in ("minimum", "maximum")}
 
+    from hermes_cli.plugins import render_system_prompt_sections
+    sections = render_system_prompt_sections({"session_id": "fresh-session", "platform": "web"})
+    static_section = next((s.content for s in sections if s.id == "jubao-drama.creative-rules"), "")
+    assert capsule_module._RULES in static_section, "静态使用规则应冻结注入系统提示词前缀"
+    assert capsule_module._PREFLIGHT_RULES in static_section, "静态首稿前置分配规则应冻结注入系统提示词前缀"
+
     for agent_id, length in [*custom.items(), (plain, product)]:
         session = f"{agent_id}-session"
         prompt = select(agent_id, session)
@@ -107,9 +113,12 @@ def test_agent_default_length_reaches_contract_requirements_and_capsule(runtime)
 
         context = capsule._context(prompt, session, "", [])["context"]
         assert f"每集{length['minimum']}—{length['maximum']}个汉字" in context
+        assert capsule_module._RULES not in context, "静态使用规则不应每轮重复塞入用户消息胶囊"
+        assert capsule_module._PREFLIGHT_RULES not in context, "静态前置分配规则不应每轮重复塞入用户消息胶囊"
         if agent_id == plain:
-            assert capsule_module._RULES in context, "未另设默认篇幅的 Agent，胶囊规则必须逐字不变"
+            assert "【当前 Agent 覆盖规则】" not in context
         else:
+            assert "【当前 Agent 覆盖规则】" in context
             assert capsule_module._PRODUCT_LENGTH_RULE not in context
             assert "每集1000—1200个汉字" not in context
 

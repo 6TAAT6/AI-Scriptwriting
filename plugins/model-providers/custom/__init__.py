@@ -71,18 +71,34 @@ class CustomProfile(ProviderProfile):
         # effort arrives here already filled by default_reasoning_config). Never emit
         # think=True (Ollama-only flag).
         if reasoning_config and isinstance(reasoning_config, dict):
+            declared = None
+            if ctx.get("model") and (ctx.get("base_url") or ctx.get("provider")):
+                try:
+                    from hermes_cli.config import get_custom_provider_supported_efforts
+
+                    declared = get_custom_provider_supported_efforts(
+                        str(ctx["model"]),
+                        base_url=str(ctx.get("base_url") or ""),
+                        provider=str(ctx.get("provider") or ""),
+                    )
+                except Exception:
+                    declared = None
+            if declared == ():
+                return extra_body, top_level
             effort = (reasoning_config.get("effort") or "").strip().lower()
             if effort == "none" or reasoning_config.get("enabled", True) is False:
-                # See #14820.
-                top_level["reasoning_effort"] = "none"
-                if _looks_like_ollama_endpoint(ctx.get("base_url")):
-                    extra_body["think"] = False
+                # 若配置显式声明了该路由的档位列表且不含 "none"，则不发送必被拒绝的关闭档位。
+                if declared is None or "none" in declared:
+                    top_level["reasoning_effort"] = "none"
+                    if _looks_like_ollama_endpoint(ctx.get("base_url")):
+                        extra_body["think"] = False
             elif effort and base_url_host_matches(str(ctx.get("base_url") or ""), "api.groq.com"):
                 # Groq's OpenAI-compatible wire accepts top-level reasoning_effort only as
                 # "none" / "default"; any graded level ("medium", "high") 400s (#75089).
                 top_level["reasoning_effort"] = "default"
             elif effort:
-                top_level["reasoning_effort"] = clamp_effort(effort, OPENAI_COMPAT_WIRE_EFFORTS)
+                vocab = declared if declared is not None else OPENAI_COMPAT_WIRE_EFFORTS
+                top_level["reasoning_effort"] = clamp_effort(effort, vocab)
         return extra_body, top_level
 
     def fetch_models(

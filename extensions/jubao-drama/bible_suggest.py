@@ -80,7 +80,7 @@ def _finish(scope_id, status, created):
 
 
 def suggest(llm, scope_id, session_id, manuscript) -> int:
-    requirements = [item["text"] for item in ledger.list_requirements(scope_id)]
+    requirements = [item["text"] for item in ledger.list_requirements(scope_id, session_id=session_id)]
     result = llm.complete_structured(
         instructions=_INSTRUCTIONS,
         input=[{"type": "text", "text": json.dumps({"user_requirements": requirements,

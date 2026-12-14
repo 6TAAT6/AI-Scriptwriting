@@ -3,9 +3,55 @@ import { randomUUID } from 'node:crypto'
 import { authorizeRpc } from './backend.mjs'
 import { nativeModelRpc, modelSwitchReceipt, sessionReceipt } from './session-model.mjs'
 
-export function createSocketBridge({ backend, store, authenticateRequest, sameOrigin, maintenance }) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 30_000_000, perMessageDeflate: false })
+const DEFAULT_MAX_CLIENT_BUFFERED_BYTES = 32 * 1024 * 1024
+const MAX_CONCURRENT_READS = 64
+// 只读查询帧脱离写队列并发执行，避免被 session.resume / prompt.submit 等长 RPC 阻塞；仍逐帧实时核验身份。
+const CONCURRENT_READ_METHODS = new Set([
+  'gateway.ping',
+  'session.list',
+  'session.active_list',
+  'model.options',
+  'subagent.list'
+])
+
+export function createSocketBridge({
+  backend,
+  store,
+  authenticateRequest,
+  sameOrigin,
+  maintenance,
+  workerPool,
+  maxClientBufferedBytes = DEFAULT_MAX_CLIENT_BUFFERED_BYTES
+}) {
+  const pool = workerPool ?? backend?.workerPool ?? null
+  const bufferedLimit = Number.isFinite(maxClientBufferedBytes) && maxClientBufferedBytes > 0
+    ? maxClientBufferedBytes
+    : DEFAULT_MAX_CLIENT_BUFFERED_BYTES
+  // 浏览器侧开启无上下文接管的轻量按帧压缩（level: 1，兼顾公网带宽与 CPU 占用）；本机回环连接仍保持关闭。
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 30_000_000,
+    perMessageDeflate: {
+      threshold: 1024,
+      concurrencyLimit: 10,
+      serverNoContextTakeover: true,
+      clientNoContextTakeover: true,
+      zlibDeflateOptions: { level: 1 }
+    }
+  })
   const connections = new Set()
+  const sendWithBackpressure = (targetClient, targetUpstream, payload) => {
+    if (targetClient.readyState !== WebSocket.OPEN) return false
+    if (targetClient.bufferedAmount > bufferedLimit) {
+      // 慢消费者发送缓冲区超过背压上限：立即断开防 Node 堆内存被撑爆。
+      if (targetClient.bufferedAmount > bufferedLimit * 2) targetClient.terminate()
+      else targetClient.close(1011, '连接发送拥塞，请重新连接。')
+      targetUpstream?.close()
+      return false
+    }
+    targetClient.send(payload)
+    return true
+  }
   const revoke = (userId, token) => {
     for (const entry of connections) if (userId && entry.user.id === userId || token && entry.token === token) {
       entry.client.close(4401, '账号状态已变化，请重新登录。'); entry.upstream?.close()
@@ -20,7 +66,7 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
   }
   const unsubscribeMaintenance = maintenance?.subscribe(state => {
     const frame = maintenanceFrame(state)
-    for (const entry of connections) if (entry.client.readyState === WebSocket.OPEN) entry.client.send(frame)
+    for (const entry of connections) sendWithBackpressure(entry.client, entry.upstream, frame)
     if (state.phase !== 'inactive') expireAll()
   })
   const upgrade = async (req, socket, head) => {
@@ -45,16 +91,20 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
     const entry = { client, user: auth.user, token: auth.token, upstream: null,
       observationGeneration: -1, observationKnown: false, current_stored_session: null }
     connections.add(entry)
+    pool?.connectionOpened?.(entry.user.profile)
+    pool?.touch?.(entry.user.profile)
     const maintenanceState = maintenance?.snapshot()
     if (maintenanceState && maintenanceState.phase !== 'inactive') {
-      client.send(maintenanceFrame(maintenanceState))
+      sendWithBackpressure(client, null, maintenanceFrame(maintenanceState))
       client.close(4401, '系统维护中，请稍后重新登录。')
       connections.delete(entry)
+      pool?.connectionClosed?.(entry.user.profile)
       return
     }
-    let upstream, queued = Promise.resolve(), incoming = Promise.resolve(), readyResolve, transport
+    let upstream, queued = Promise.resolve(), observationQueue = Promise.resolve(), incoming = Promise.resolve(), readyResolve, transport
+    let activeReadCount = 0
     const ready = new Promise(resolve => { readyResolve = resolve })
-    const pending = new Map(), questions = new Map(), deferredEvents = []
+    const pending = new Map(), reservedIds = new Set(), questions = new Map(), deferredEvents = []
     const controls = new Map()
     const controlError = () => Object.assign(new Error('暂时无法核对创作状态，请稍后重试。'), { status: 503 })
     const closeControls = () => {
@@ -66,7 +116,8 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
       return client.readyState === WebSocket.OPEN
     }
     const send = frame => {
-      if (active()) client.send(JSON.stringify(frame))
+      if (!active()) return false
+      return sendWithBackpressure(client, upstream, JSON.stringify(frame))
     }
     const sendUpstream = frame => {
       if (!active() || upstream?.readyState !== WebSocket.OPEN) return false
@@ -130,46 +181,110 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
       if (projected) send(projected)
     }
     const timer = setInterval(() => {
-      void store.verifyActor(auth).catch(() => revoke(null, auth.token))
+      // 只有明确的登录失效（401）才关闭连接并让页面回到登录；公司身份服务临时不可用（503 等）下一轮再核，
+      // 期间每条消息仍逐条核验身份，不放宽访问控制。
+      void store.verifyActor(auth).catch(error => { if (error?.status === 401) revoke(null, auth.token) })
     }, 30_000)
     timer.unref()
-    client.once('close', () => { clearInterval(timer); connections.delete(entry); closeControls(); upstream?.close(); readyResolve(false) })
+    client.once('close', () => {
+      clearInterval(timer)
+      connections.delete(entry)
+      pool?.connectionClosed?.(entry.user.profile)
+      pool?.touch?.(entry.user.profile)
+      let hasPeer = false
+      for (const other of connections) {
+        if (other.user.id === entry.user.id && other.client.readyState === WebSocket.OPEN) {
+          hasPeer = true
+          break
+        }
+      }
+      if (!hasPeer) backend.noteUserDisconnected?.(entry.user.id)
+      closeControls()
+      upstream?.close()
+      readyResolve(false)
+    })
     client.on('error', () => upstream?.close())
-    client.on('message', (raw, binary) => {
-      queued = queued.then(async () => {
-        await store.verifyActor(auth)
+    const processMessage = async (raw, binary, preParsed) => {
+      // 无论读/旁路还是写通道，每条帧必须先实时执行 verifyActor(auth) 守住 0ms 即时撤权红线。
+      await store.verifyActor(auth)
+      if (!active()) return
+      pool?.touch?.(entry.user.profile)
+      let frame
+      let reservedId
+      try {
+        if (binary) throw new Error('格式')
+        frame = preParsed !== undefined ? preParsed : JSON.parse(raw.toString())
+        // 旁路观测只读本连接选择，不进入核心 RPC 或模型执行路径。
+        if (frame?.method === 'studio.observation.selection') { observeSelection(frame); return }
+        if (!frame.method && frame.id !== undefined && ('result' in frame || 'error' in frame)) {
+          const question = questions.get(frame.id)
+          if (!question) { error(frame.id, 403, '不能回答其他会话的确认请求。'); return }
+          questions.delete(frame.id)
+          if (await ready && active()) sendUpstream(backend.presentation.answer(entry.user, question, frame)); return
+        }
+        maintenance?.assertPrompt(frame)
+        const outgoing = await authorizeRpc(frame, entry.user, backend)
         if (!active()) return
-        let frame
+        if (pending.has(frame.id) || reservedIds.has(frame.id)) { error(frame.id, 400, '请求标识重复。'); return }
+        if (pending.size + reservedIds.size >= 256) { error(frame.id, 429, '待处理请求过多，请稍后重试。'); return }
+        reservedIds.add(frame.id)
+        reservedId = frame.id
+        if (!await ready) { error(frame.id, 503, '创作连接尚未就绪。'); return }
+        if (!active() || upstream?.readyState !== WebSocket.OPEN) return
+        maintenance?.assertPrompt(outgoing)
+        await backend.prepareRequest(outgoing, readNative, readContinuation)
+        if (!active()) return
+        await backend.applyImageSelection(outgoing, entry.user)
+        if (!active()) return
+        maintenance?.assertPrompt(outgoing)
+        if (outgoing.method === 'prompt.submit') backend.ownRuntime(entry.user, outgoing.params.session_id)
+        backend.noteRequest(outgoing)
+        reservedIds.delete(frame.id)
+        reservedId = undefined
+        pending.set(frame.id, outgoing)
+        const native = nativeModelRpc(outgoing)
+        const upstreamFrame = native.params.profile ? { ...native, params: { ...native.params, profile: transport.profile } } : native
+        if (!sendUpstream(upstreamFrame)) { pending.delete(frame.id); await backend.noteReply(outgoing, { error: true }, entry.user) }
+      } catch (e) {
+        error(frame?.id, e.status || 400, e.status ? e.message : '请求格式不正确。')
+      } finally {
+        if (reservedId !== undefined) reservedIds.delete(reservedId)
+      }
+    }
+    const handleLaneError = err => {
+      if (err?.status === 401) { revoke(null, auth.token); return }
+      client.close(1011, '创作连接异常。')
+    }
+    client.on('message', (raw, binary) => {
+      let preParsed
+      let method = null
+      if (!binary) {
         try {
-          if (binary) throw new Error('格式')
-          frame = JSON.parse(raw.toString())
-          // 旁路观测只读本连接选择，不进入核心 RPC 或模型执行路径。
-          if (frame?.method === 'studio.observation.selection') { observeSelection(frame); return }
-          if (!frame.method && frame.id !== undefined && ('result' in frame || 'error' in frame)) {
-            const question = questions.get(frame.id)
-            if (!question) { error(frame.id, 403, '不能回答其他会话的确认请求。'); return }
-            questions.delete(frame.id)
-            if (await ready && active()) sendUpstream(backend.presentation.answer(entry.user, question, frame)); return
+          const parsed = JSON.parse(raw.toString())
+          preParsed = parsed
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.method === 'string') {
+            method = parsed.method
           }
-          maintenance?.assertPrompt(frame)
-          const outgoing = await authorizeRpc(frame, entry.user, backend)
-          if (!active()) return
-          if (pending.has(frame.id)) { error(frame.id, 400, '请求标识重复。'); return }
-          if (pending.size >= 256) { error(frame.id, 429, '待处理请求过多，请稍后重试。'); return }
-          if (!await ready) { error(frame.id, 503, '创作连接尚未就绪。'); return }
-          if (!active() || upstream?.readyState !== WebSocket.OPEN) return
-          maintenance?.assertPrompt(outgoing)
-          await backend.prepareRequest(outgoing, readNative, readContinuation)
-          if (!active()) return
-          maintenance?.assertPrompt(outgoing)
-          if (outgoing.method === 'prompt.submit') backend.ownRuntime(entry.user, outgoing.params.session_id)
-          backend.noteRequest(outgoing)
-          pending.set(frame.id, outgoing)
-          const native = nativeModelRpc(outgoing)
-          const upstreamFrame = native.params.profile ? { ...native, params: { ...native.params, profile: transport.profile } } : native
-          if (!sendUpstream(upstreamFrame)) { pending.delete(frame.id); await backend.noteReply(outgoing, { error: true }, entry.user) }
-        } catch (e) { error(frame?.id, e.status || 400, e.status ? e.message : '请求格式不正确。') }
-      }).catch(() => client.close(1011, '创作连接异常。'))
+        } catch {
+          // 畸形 JSON 仍走串行链并先过 verifyActor，不绕过鉴权检查。
+        }
+      }
+      if (method === 'studio.observation.selection') {
+        observationQueue = observationQueue
+          .then(() => processMessage(raw, binary, preParsed))
+          .catch(handleLaneError)
+        return
+      }
+      if (method && CONCURRENT_READ_METHODS.has(method) && activeReadCount < MAX_CONCURRENT_READS) {
+        activeReadCount++
+        void processMessage(raw, binary, preParsed)
+          .catch(handleLaneError)
+          .finally(() => { activeReadCount = Math.max(0, activeReadCount - 1) })
+        return
+      }
+      queued = queued
+        .then(() => processMessage(raw, binary, preParsed))
+        .catch(handleLaneError)
     })
     try {
       transport = await backend.transport(entry.user)
@@ -207,7 +322,7 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
               const call = pending.get(frame.id)
               if (!call) continue
               pending.delete(frame.id)
-              frame = sessionReceipt(call, modelSwitchReceipt(call, frame))
+              frame = sessionReceipt(call, modelSwitchReceipt(call, frame, backend.catalogs.get(entry.user.id)))
               if (['session.create', 'session.resume'].includes(call.method) && frame.result?.session_id) {
                 await backend.rememberSession(entry.user, frame.result, call.params, backend.requestModelSlots.get(call))
               }
@@ -227,9 +342,19 @@ export function createSocketBridge({ backend, store, authenticateRequest, sameOr
   }
   return {
     observationVersion: 2,
+    hasActiveProfile(profile) {
+      for (const entry of connections) {
+        if (entry.user.profile === profile && entry.client.readyState === WebSocket.OPEN) return true
+      }
+      return false
+    },
     modelsChanged() {
       const frame = JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'studio.models.changed', payload: {} } })
-      for (const entry of connections) if (entry.client.readyState === WebSocket.OPEN && store.authenticate(entry.token)) entry.client.send(frame)
+      for (const entry of connections) {
+        if (entry.client.readyState === WebSocket.OPEN && store.authenticate(entry.token)) {
+          sendWithBackpressure(entry.client, entry.upstream, frame)
+        }
+      }
     },
     observationSnapshot() {
       const online = new Map()

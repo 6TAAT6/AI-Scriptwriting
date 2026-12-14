@@ -14,9 +14,11 @@ def prepare_chat_messages(client, kwargs: dict) -> dict:
     """
     if not isinstance(client, (OpenAI, AsyncOpenAI)) or "messages" not in kwargs:
         return kwargs
+    from agent.agent_runtime_helpers import normalize_chat_turn_order
     from agent.chat_schema_compat import apib_chat_request
     kwargs = apib_chat_request(kwargs, client.base_url)
     messages = ChatCompletionsTransport().convert_messages(
         kwargs["messages"], model=kwargs.get("model"), base_url=str(getattr(client, "base_url", "") or ""),
     )
+    messages = normalize_chat_turn_order(messages)
     return {**kwargs, "messages": messages}

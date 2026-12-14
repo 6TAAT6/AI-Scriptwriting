@@ -191,6 +191,9 @@ class TestSidebarFailedLoad:
         legacy = sqlite3.connect(str(home / "state.db"))
         try:
             legacy.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_raw_insert")
+            legacy.execute("DROP TRIGGER IF EXISTS messages_session_list_ts_update")
+            legacy.execute("DROP TRIGGER IF EXISTS sessions_list_activity_raw_update")
             legacy.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
             legacy.commit()
         finally:

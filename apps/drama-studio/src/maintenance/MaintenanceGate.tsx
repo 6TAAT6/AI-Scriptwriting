@@ -1,9 +1,10 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { $authenticationNotice, $currentUser, clearAuthentication, type StudioUser } from '../accounts/api'
+import { $authenticationNotice, $currentUser, clearAuthentication, clearPreloadedBootstrap, type StudioUser } from '../accounts/api'
+import { purgeAccountCaches } from '../lib/cache-lifecycle'
 import { $selectedSidebarProjectId } from '../lib/sidebar'
 import { workspace } from '../store/workspace'
-import { captureMaintenanceDraft, discardMaintenanceDraft, hasMaintenanceDrafts, matchesMaintenanceDraft, readMaintenanceDraft, restoreMaintenanceDraft, type DraftCaptureStatus, type MaintenanceDraft } from './drafts'
+import { captureMaintenanceDraft, discardMaintenanceDraft, hasMaintenanceDrafts, hasUnsavedMaintenanceDrafts, matchesMaintenanceDraft, readMaintenanceDraft, restoreMaintenanceDraft, type DraftCaptureStatus, type MaintenanceDraft } from './drafts'
 import './maintenance.css'
 
 interface MaintenanceState {
@@ -39,9 +40,13 @@ function remaining(deadline: string | null, now: number) {
 export function MaintenanceGate({ children }: MaintenanceGateProps) {
   const user = useStore($currentUser), connection = useStore(workspace.connection)
   const selectedProject = useStore($selectedSidebarProjectId)
-  const composer = useStore(workspace.composer)
+  // 脱离 workspace.composer / workspace.navigation / workspace.session 整对象订阅，避免打字或侧栏刷新触发全局根节点重渲染。
+  const composerBusy = useStore(workspace.composerBusy)
+  const composerHasDraft = useStore(workspace.composerHasDraft)
   const draftVersion = useStore(workspace.draftChanges)
-  const session = useStore(workspace.session), startup = useStore(workspace.startup), navigation = useStore(workspace.navigation)
+  const storedSessionId = useStore(workspace.sessionStoredId)
+  const startup = useStore(workspace.startup)
+  const navigationLoading = useStore(workspace.navigationLoading)
   const [state, setState] = useState(inactive), [now, setNow] = useState(Date.now)
   const [draftStatus, setDraftStatus] = useState<DraftCaptureStatus | 'none'>('none'), [recovery, setRecovery] = useState<MaintenanceDraft | null>(null)
   const [restored, setRestored] = useState(false)
@@ -57,7 +62,7 @@ export function MaintenanceGate({ children }: MaintenanceGateProps) {
   currentDraftStatusRef.current = currentDraftStatus
   const draftNotice = currentDraftStatus === 'memory' ? '草稿已暂存在当前页面，请保留页面，维护后重新登录恢复。'
     : currentDraftStatus === 'unconfirmed' ? '当前草稿保存状态尚未确认，系统正在核对。请保留页面。' : ''
-  const currentInput = Boolean(composer.busy || composer.text.trim() || composer.attachments.length || composer.capabilityCommands?.length)
+  const currentInput = composerBusy || composerHasDraft
   const dialogVisible = active
   const saveDraft = (current: StudioUser) => {
     captureOwner.current = JSON.stringify([current.id, current.profile])
@@ -74,30 +79,53 @@ export function MaintenanceGate({ children }: MaintenanceGateProps) {
     }
     if (cycle.id !== next.id) { cycle.id = next.id; cycle.accounts.clear() }
     const current = $currentUser.get()
-    if (!current) return
+    if (!current) {
+      // 维护门禁激活时即使当前无登录态，也同步清空内存缓存、预载 bootstrap 并触发 IndexedDB 清空，杜绝残留稿件。
+      clearPreloadedBootstrap()
+      void purgeAccountCaches()
+      return
+    }
     const key = JSON.stringify([current.id, current.profile])
     if (cycle.accounts.has(key)) return
-    // WS 可能已经断开，先同步保留原账号草稿，再让 AuthGate 回到登录页。
+    // WS 可能已经断开，先同步保留原账号维护草稿，再清空自属会话缓存与常规草稿并回到登录页。
     saveDraft(current)
+    void purgeAccountCaches()
     cycle.accounts.add(key)
     clearAuthentication(maintenanceNotice)
   }
 
   useEffect(() => {
     let accountEpoch = workspace.accountEpoch
+    let captureTimer: ReturnType<typeof setTimeout> | undefined
+    const clearPendingCapture = () => {
+      if (captureTimer !== undefined) { clearTimeout(captureTimer); captureTimer = undefined }
+    }
     const capture = (force = false, clearEmpty = false) => {
+      clearPendingCapture()
       const current = $currentUser.get()
       if (current && (clearEmpty || hasDraft()) && (force || latest.current.phase !== 'inactive' || hasMaintenanceDrafts(current))) saveDraft(current)
+    }
+    const scheduleCapture = () => {
+      clearPendingCapture()
+      // 常规编辑期改为 350ms 防抖写 sessionStorage，维护触发与登出前仍立即同步落盘。
+      captureTimer = setTimeout(() => {
+        captureTimer = undefined
+        capture(false, true)
+      }, 350)
     }
     const beforeLogout = () => capture(true, true)
     const stopComposer = workspace.composer.listen(() => {
       // 登录切换的 reset 清空画面，不代表用户放弃维护前的草稿。
-      if (accountEpoch !== workspace.accountEpoch) { accountEpoch = workspace.accountEpoch; return }
-      capture(false, true)
+      if (accountEpoch !== workspace.accountEpoch) { accountEpoch = workspace.accountEpoch; clearPendingCapture(); return }
+      if (latest.current.phase !== 'inactive') capture(false, true)
+      else scheduleCapture()
     })
-    const stopDrafts = workspace.draftChanges.listen(() => capture(false, true))
+    const stopDrafts = workspace.draftChanges.listen(() => {
+      if (latest.current.phase !== 'inactive') capture(false, true)
+      else scheduleCapture()
+    })
     window.addEventListener('studio:auth-clearing', beforeLogout)
-    return () => { stopComposer(); stopDrafts(); window.removeEventListener('studio:auth-clearing', beforeLogout) }
+    return () => { clearPendingCapture(); stopComposer(); stopDrafts(); window.removeEventListener('studio:auth-clearing', beforeLogout) }
   }, [])
 
   useEffect(() => {
@@ -119,7 +147,8 @@ export function MaintenanceGate({ children }: MaintenanceGateProps) {
           let already = false
           try { already = sessionStorage.getItem(key) === 'done' } catch { /* 存储不可用时保留页面 */ }
           const draft = workspace.composer.get()
-          const safeToRefresh = !current || currentDraftStatusRef.current === 'saved' || (!draft.text.trim() && !draft.attachments.length && !draft.capabilityCommands?.length && !hasMaintenanceDrafts(current))
+          // 维护开始时已清空登录账号，“没有当前账号”不代表没有草稿：只在内存里的草稿刷新即丢，必须保留页面。
+          const safeToRefresh = !hasUnsavedMaintenanceDrafts() && (!current || currentDraftStatusRef.current === 'saved' || (!draft.text.trim() && !draft.attachments.length && !draft.capabilityCommands?.length && !hasMaintenanceDrafts(current)))
           if (!already && safeToRefresh) {
             try { sessionStorage.setItem(key, 'done') } catch { /* 仍允许本次刷新 */ }
             latest.current = next
@@ -130,13 +159,17 @@ export function MaintenanceGate({ children }: MaintenanceGateProps) {
           if (!already) setRefreshRequired(true)
         }
         latest.current = next
-        setState(next); setNow(Date.now())
+        const unchanged = previous.phase === next.phase && previous.id === next.id
+          && previous.version === next.version && previous.message === next.message && previous.deadline === next.deadline
+        if (!unchanged) setState(next)
+        if (next.phase !== 'inactive' && next.deadline) setNow(Date.now())
       } catch { /* 断网或状态不可解析时保留最近状态，不自行解除维护。 */ }
       finally { clearTimeout(timeout); pending = false }
     }
     const wake = () => { if (document.visibilityState !== 'hidden') void refresh() }
-    void refresh()
-    const poll = setInterval(() => { void refresh() }, 5000)
+    if (document.visibilityState !== 'hidden') void refresh()
+    // 后台隐藏标签页完全暂停周期维护轮询，切回可见态后由 wake 立即校准。
+    const poll = setInterval(() => { if (document.visibilityState !== 'hidden') void refresh() }, 5000)
     window.addEventListener('focus', wake); window.addEventListener('online', wake)
     window.addEventListener('studio:reconnected', wake); document.addEventListener('visibilitychange', wake)
     return () => {
@@ -159,13 +192,13 @@ export function MaintenanceGate({ children }: MaintenanceGateProps) {
   useEffect(() => { setRestored(false) }, [user?.id, user?.profile])
 
   useEffect(() => {
-    if (!user || active || connection !== 'open' || startup.history || startup.models || navigation.loading) { setRecovery(null); return }
+    if (!user || active || connection !== 'open' || startup.history || startup.models || navigationLoading) { setRecovery(null); return }
     const saved = readMaintenanceDraft(user)
     const draft = workspace.composer.get()
     if (saved && !saved.submitting && matchesMaintenanceDraft(saved) && !draft.text.trim() && !draft.attachments.length && !draft.capabilityCommands?.length
       && restoreMaintenanceDraft(user)) { setRecovery(null); setRestored(true) }
     else setRecovery(saved)
-  }, [user?.id, user?.profile, active, connection, startup.history, startup.models, navigation.loading, session.storedId, selectedProject, draftVersion])
+  }, [user?.id, user?.profile, active, connection, startup.history, startup.models, navigationLoading, storedSessionId, selectedProject, draftVersion])
 
   useEffect(() => {
     if (!dialogVisible) return

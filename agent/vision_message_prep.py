@@ -104,9 +104,10 @@ class VisionMessagePrepMixin:
 
         role_label = {"assistant": "assistant", "tool": "tool result"}.get(role, "user")
         analysis_prompt = (
-            "Describe everything visible in this image in thorough detail. "
-            "Include any text, code, UI, data, objects, people, layout, colors, "
-            "and any other notable visual information."
+            "请用简洁中文准确提取这张图片的关键视觉信息与可见文字：\n"
+            "1. 若为界面截图、文档或表格：按区域列出标题、核心正文与数字、按钮或状态提示、报错或显示异常（看不清处明确注明，不猜测）；\n"
+            "2. 若为海报、分镜或参考画：概括主体人物、构图景别、色调光影与关键画面细节。\n"
+            "直接输出结构化要点，不写寒暄与重复套话。"
         )
 
         if context_text:
@@ -144,7 +145,12 @@ class VisionMessagePrepMixin:
             if description else
             "[图片未成功读取，当前没有可用的视觉描述。请明确说明无法确认图中细节，不要推测图中文字或布局。]"
         )
-        if vision_source and not is_data_url:
+        has_vision_tool = any(
+            ((t.get("function") if isinstance(t.get("function"), dict) else t).get("name") == "vision_analyze")
+            for t in (getattr(self, "tools", None) or ())
+            if isinstance(t, dict)
+        )
+        if vision_source and not is_data_url and has_vision_tool:
             note += f"\n[If you need a closer look, use vision_analyze with image_url: {vision_source}]"
 
         self._anthropic_image_fallback_cache[cache_key] = note

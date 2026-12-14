@@ -21,14 +21,28 @@ export function nativeModelRpc(call) {
   return { ...call, params: { ...call.params, value, confirm_expensive_model: true } }
 }
 
-export function modelSwitchReceipt(call, frame) {
+const providerName = value => String(value || '').trim().replace(/^custom:/, '')
+
+/** 回执接入是否就是请求的接入。同名模型可能挂在多个接入上：回执能对应到目录里另一个接入时，
+ *  说明工作进程仍停在旧接入；认不出的命名（原生内部别名等）维持原有判定，不把正常切换误判为失败。 */
+function receiptProviderMatches(received, requested, catalog) {
+  const name = providerName(received)
+  if (name === providerName(requested)) return true
+  const rows = Array.isArray(catalog?.providers) ? catalog.providers : []
+  const names = row => [row?.slug, ...(Array.isArray(row?.aliases) ? row.aliases : [])].map(providerName)
+  if (names(rows.find(row => row.slug === requested)).includes(name)) return true
+  return !rows.some(row => row.slug !== requested && names(row).includes(name))
+}
+
+export function modelSwitchReceipt(call, frame, catalog) {
   if (call.method !== 'config.set' || call.params.key !== 'model' || frame.error) return frame
   const result = frame.result || {}, target = call.params.value
   const runtime = result.info && typeof result.info === 'object' && !Array.isArray(result.info) ? result.info : null
   // 请求值本身不能证明工作进程已经采用新模型。原生网关必须返回
   // session.info 快照，否则边缘层会根据客户端自己的选择伪造成功标记。
   if (result.confirm_required || result.key !== 'model' || result.value !== target.model || result.scope && result.scope !== 'session'
-    || !runtime || runtime.model !== target.model || typeof runtime.provider !== 'string' || !runtime.provider) {
+    || !runtime || runtime.model !== target.model || typeof runtime.provider !== 'string' || !runtime.provider
+    || !receiptProviderMatches(runtime.provider, target.provider, catalog)) {
     return { jsonrpc: '2.0', id: frame.id, error: { code: 503, message: '模型切换尚未确认，请重新打开对话核对。' } }
   }
   return { ...frame, result: { ...result, info: runtime } }

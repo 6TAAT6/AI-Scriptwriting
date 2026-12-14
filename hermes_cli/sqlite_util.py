@@ -37,7 +37,7 @@ def open_db(
     three. Only the transient ``database is locked`` from that pragma is retried (``wal_lock_retries``):
     a first opener initializing a shared DB can make it ignore the busy timeout, notably on Windows.
     """
-    from hermes_state_wal import apply_wal_with_fallback
+    from hermes_state_wal import apply_database_pragmas, apply_wal_with_fallback
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,8 +55,11 @@ def open_db(
                     if str(exc).lower() != "database is locked" or attempt + 1 == wal_lock_retries:
                         raise
                     time.sleep(0.01 * (2**attempt))
+        # 应用 config.yaml 中的纯读缓存参数（cache_size/mmap_size/temp_store 等）
+        apply_database_pragmas(conn, db_label=db_label)
         if foreign_keys:
             conn.execute("PRAGMA foreign_keys=ON")
+        # 放在 apply_database_pragmas 之后再次兜底：要求 synchronous_full=True 的正式/插件库严禁降为 NORMAL。
         if synchronous_full:
             conn.execute("PRAGMA synchronous=FULL")
         if initialize is not None:

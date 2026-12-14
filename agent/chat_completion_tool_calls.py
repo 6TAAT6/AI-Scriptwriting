@@ -21,6 +21,7 @@ class ToolCallAccumulator:
         self._slot_by_id: dict[str, int] = {}
         self._implicit_slots: set[int] = set()
         self._argument_parts: dict[int, list[str]] = {}
+        self._argument_lengths: dict[int, int] = {}
 
     def _new_slot(self, raw_idx, *, name="") -> int:
         slot = len(self.acc)
@@ -29,6 +30,7 @@ class ToolCallAccumulator:
             "function": {"name": name, "arguments": ""}, "extra_content": None,
         }
         self._argument_parts[slot] = []
+        self._argument_lengths[slot] = 0
         self._active_slot_by_idx[raw_idx] = slot
         return slot
 
@@ -61,24 +63,27 @@ class ToolCallAccumulator:
 
         arguments = getattr(function, "arguments", None) or ""
         parts = self._argument_parts[slot]
-        accumulated = "".join(parts)
         previous_name = entry["function"]["name"]
 
         if name and previous_name and name != previous_name:
             # 明确的新名称只能在旧调用完成且没有显式 ID 冲突时开启新调用。
-            if not call_id and _complete_arguments(accumulated):
+            if not call_id and _complete_arguments("".join(parts)):
                 slot = self._new_slot(raw_idx, name=name)
                 entry = self.acc[slot]
                 parts = self._argument_parts[slot]
-                accumulated = ""
             else:
                 raise ValueError("流式工具调用的名称与已有调用身份冲突")
 
-        if arguments and accumulated:
-            if arguments.startswith(accumulated):
+        # 普通增量只追加片段：已收到的全文只在新片段可能是累计重发（不短于已收全文）或新 JSON 开头时才拼接、解析，
+        # 避免每个小片段都重复拼接并解析整段未完成参数。判定结果与逐片拼接全文时相同。
+        received = self._argument_lengths[slot]
+        if arguments and received:
+            accumulated = "".join(parts) if len(arguments) >= received or arguments.lstrip().startswith(("{", "[")) else None
+            if accumulated is not None and arguments.startswith(accumulated):
                 # 同一个调用的累计全文或完整重发，不重复追加已经收到的前缀。
                 arguments = arguments[len(accumulated):]
-            elif _complete_arguments(accumulated) and arguments.lstrip().startswith(("{", "[")):
+            elif (accumulated is not None and arguments.lstrip().startswith(("{", "["))
+                    and _complete_arguments(accumulated)):
                 if call_id or not _complete_arguments(arguments):
                     raise ValueError("流式工具调用在已完成参数后收到冲突或不完整的新参数")
                 # 同一原始索引的完整独立 JSON 才能开启同名调用；新 ID 不能借用。
@@ -90,6 +95,7 @@ class ToolCallAccumulator:
             entry["function"]["name"] = name
         if arguments:
             parts.append(arguments)
+            self._argument_lengths[slot] += len(arguments)
 
         extra = getattr(tc_delta, "extra_content", None)
         if extra is None and hasattr(tc_delta, "model_extra"):

@@ -43,7 +43,7 @@ _LIKE_TOKEN_RE = re.compile(r'"[^"]+"|\S+')
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
 
 # Column list shared by every search route (snippet + metadata, never content).
-_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at AS session_started"
+_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, m.active, m.compacted, s.source, s.model, s.started_at AS session_started"
 _LIKE_SNIPPET_SQL = "substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet"
 _LIKE_ANY_COLUMN_SQL = (
     "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' OR m.tool_calls LIKE ? ESCAPE '\\')"
@@ -162,7 +162,10 @@ def _search_select_sql(snippet_sql: str, from_sql: str, where: List[str], order_
 def _search_filter_clauses(
     where: List[str], params: list, *, include_inactive: bool, source_filter: Optional[List[str]],
     exclude_sources: Optional[List[str]], role_filter: Optional[List[str]],
-    after_ts: Optional[int] = None, before_ts: Optional[int] = None) -> None:
+    after_ts: Optional[int] = None, before_ts: Optional[int] = None,
+    session_ids: Optional[Collection[str]] = None,
+    exclude_active_session_ids: Optional[Collection[str]] = None,
+    exclude_compaction_summaries: bool = False) -> None:
     """Append the visibility/source/role/session-start predicates every search route shares. Live
     rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
     rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
@@ -172,6 +175,29 @@ def _search_filter_clauses(
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
+    if session_ids is not None:
+        sid_list = [s for s in dict.fromkeys(session_ids) if s]
+        if not sid_list:
+            where.append("0")
+        else:
+            where.append(f"m.session_id IN ({','.join('?' for _ in sid_list)})")
+            params.extend(sid_list)
+    if exclude_active_session_ids:
+        act_list = [s for s in dict.fromkeys(exclude_active_session_ids) if s]
+        if act_list:
+            where.append(
+                f"(m.session_id NOT IN ({','.join('?' for _ in act_list)}) OR (m.active = 0 AND m.compacted = 1))"
+            )
+            params.extend(act_list)
+    if exclude_compaction_summaries:
+        where.append(
+            "NOT (COALESCE(m._compressed_summary, 0) = 1 "
+            "OR LTRIM(COALESCE(m.content, '')) LIKE '[CONTEXT COMPACTION%' "
+            "OR LTRIM(COALESCE(m.content, '')) LIKE '[CONTEXT SUMMARY]:%' "
+            "OR (substr(CAST(m.content AS BLOB), 1, 6) = CAST(char(0) || 'json:' AS BLOB) AND ("
+            "CAST(substr(CAST(m.content AS BLOB), 7) AS TEXT) LIKE '%[CONTEXT COMPACTION%' "
+            "OR CAST(substr(CAST(m.content AS BLOB), 7) AS TEXT) LIKE '%[CONTEXT SUMMARY]:%')))"
+        )
     if source_filter is not None:
         where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)
@@ -192,8 +218,11 @@ def _search_filter_clauses(
 class SessionSearchMixin:
     """See module docstring — mixin for SessionDB (Search cluster)."""
 
+    _SUPPORTS_SCOPED_DISCOVER_FILTERS = True
+
     _SEARCH_MESSAGE_RESULT_FIELDS = (
-        "id", "session_id", "role", "snippet", "timestamp", "tool_name", "source", "model", "session_started", "context"
+        "id", "session_id", "role", "snippet", "timestamp", "tool_name", "active", "compacted",
+        "source", "model", "session_started", "context",
     )
 
     @classmethod
@@ -1053,6 +1082,9 @@ class SessionSearchMixin:
         # No route selects full content; the pop guards any future one that does.
         for match in matches:
             match.pop("content", None)
+            if result_fields is None:
+                match.pop("active", None)
+                match.pop("compacted", None)
         if result_fields is not None:
             matches = [{field: match[field] for field in result_fields if field in match} for match in matches]
         return matches
@@ -1064,6 +1096,9 @@ class SessionSearchMixin:
         role_filter: List[str] = None, limit: int = 20, offset: int = 0, sort: str = None,
         include_inactive: bool = False, fields: Optional[Collection[str]] = None,
         after_ts: Optional[int] = None, before_ts: Optional[int] = None,
+        *, session_ids: Optional[Collection[str]] = None,
+        exclude_active_session_ids: Optional[Collection[str]] = None,
+        exclude_compaction_summaries: bool = False,
     ) -> List[Dict[str, Any]]:
         """:meth:`_search_messages_impl` plus one log line per slow search with the routing
         path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
@@ -1073,7 +1108,9 @@ class SessionSearchMixin:
             rows = self._search_messages_impl(
                 query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
                 limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
-                after_ts=after_ts, before_ts=before_ts)
+                after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
+                exclude_active_session_ids=exclude_active_session_ids,
+                exclude_compaction_summaries=exclude_compaction_summaries)
             return rows
         finally:
             elapsed_ms = (time.time() - started) * 1000.0
@@ -1087,6 +1124,9 @@ class SessionSearchMixin:
         role_filter: List[str] = None, limit: int = 20, offset: int = 0, sort: str = None,
         include_inactive: bool = False, fields: Optional[Collection[str]] = None,
         after_ts: Optional[int] = None, before_ts: Optional[int] = None,
+        *, session_ids: Optional[Collection[str]] = None,
+        exclude_active_session_ids: Optional[Collection[str]] = None,
+        exclude_compaction_summaries: bool = False,
     ) -> List[Dict[str, Any]]:
         """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
         Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -1103,7 +1143,9 @@ class SessionSearchMixin:
             return []
         filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                        exclude_sources=exclude_sources, role_filter=role_filter,
-                       after_ts=after_ts, before_ts=before_ts)
+                       after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
+                       exclude_active_session_ids=exclude_active_session_ids,
+                       exclude_compaction_summaries=exclude_compaction_summaries)
         # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
         # opt-in full-body path and scans canonical rows via LIKE.
         if role_filter and "tool" in role_filter:
@@ -1211,7 +1253,8 @@ class SessionSearchMixin:
         like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
         like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
         filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
-                                         "after_ts", "before_ts")}
+                                         "after_ts", "before_ts", "session_ids", "exclude_active_session_ids",
+                                         "exclude_compaction_summaries")}
         _search_filter_clauses(like_where, like_params, **filters)
         # instr() for the snippet uses the first search token.
         return self._like_rows(like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],

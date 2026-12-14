@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,8 +21,9 @@ from agent.message_metadata import (
 from agent.message_sanitization import _sanitize_surrogates, coalesce_tool_call_id
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
+    EPOCH_MAX, EPOCH_MIN,
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _ended_by_compression,
-    _json_or, _legacy_reset_child_sql, _placeholders, _sql_json_extract)
+    _json_or, _legacy_reset_child_sql, _placeholders, _preview_from_user_message, _sql_json_extract)
 from hermes_state_identity import (
     _absorbed_uids_json, _restore_identity_columns, _tool_call_uid_map, _tool_call_uid_or_none, _tool_call_uids_json)
 
@@ -32,16 +34,24 @@ _INSERT_MESSAGE_SQL = """INSERT INTO messages (session_id, role, content, tool_c
                    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
                    codex_message_items, platform_message_id, observed, _compressed_summary, active, api_content, display_kind,
-                   display_metadata, display_identity, message_uid, absorbed_message_uids, tool_call_uids,
+                   display_metadata, display_identity, is_model_only, message_uid, absorbed_message_uids, tool_call_uids,
                    tool_call_uid)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+# 单次 INSERT 直写 id 与 display_order，规避 AFTER INSERT 触发器的二次 SELECT + UPDATE 写放大。
+_INSERT_MESSAGE_WITH_ID_SQL = """INSERT INTO messages (id, session_id, role, content, tool_call_id,
+                   tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
+                   reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
+                   codex_message_items, platform_message_id, observed, _compressed_summary, active, api_content, display_kind,
+                   display_metadata, display_identity, is_model_only, message_uid, absorbed_message_uids, tool_call_uids,
+                   tool_call_uid, display_order)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 # Every column this module knows how to read: the ones it writes plus the three SQLite/compaction
 # owns. `_row_to_message_dict` drops raw bytes ONLY outside this set — a schema column keeps its
 # key (and its typed decoder) even when a row holds a BLOB, so no reader ever loses msg["content"].
 _MESSAGE_WRITE_COLUMNS = tuple(
     re.findall(r"\w+", _INSERT_MESSAGE_SQL.split("(", 1)[1].split(")", 1)[0])
 )
-_MESSAGE_SCHEMA_KEYS = frozenset(_MESSAGE_WRITE_COLUMNS) | {"id", "compacted", "display_order"}
+_MESSAGE_SCHEMA_KEYS = frozenset(_MESSAGE_WRITE_COLUMNS) | {"id", "compacted", "display_order", "is_model_only"}
 _BUMP_GENERATION_SQL = """
             INSERT INTO conversation_generations (source, session_key, generation)
             VALUES (?, ?, 1)
@@ -56,6 +66,15 @@ _DISPLAY_ACTIVE_CLAUSE = " AND (active = 1 OR compacted = 1)"
 # purpose: inside a correlated subquery it binds to the innermost ``messages`` alias.
 DISPLAY_VISIBLE_SQL = (
     f" AND COALESCE({_sql_json_extract('display_metadata', '$.' + MODEL_ONLY_DISPLAY_METADATA_KEY)}, 0) = 0")
+# 物化列 is_model_only 回填完成后，分页与统计直接走复合索引 idx_messages_display_page，免去每行 json_extract。
+DISPLAY_VISIBLE_INDEXED_SQL = " AND is_model_only = 0"
+_IS_MODEL_ONLY_BACKFILL_KEY = "is_model_only_backfill"
+_DISPLAY_IDENTITY_ORDER_SQL = (
+    "SELECT display_order FROM messages "
+    "WHERE session_id = ? AND (active = 1 OR compacted = 1) "
+    "AND display_identity = ? AND display_order IS NOT NULL "
+    "ORDER BY display_order LIMIT 1"
+)
 _DISPLAY_META_ROW_SQL = "SELECT display_metadata FROM messages WHERE id = ? AND session_id IN ({ids})" + _DISPLAY_ACTIVE_CLAUSE
 # A display row is indexed only when both halves are set; the read path backfills before projecting, so
 # the in-transaction delete fence must refuse (not project) any session this probe still matches.
@@ -266,6 +285,8 @@ class SessionMessagesMixin:
         encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
         encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
         display_metadata = self._encode_display_metadata(msg.get("display_metadata"))
+        decoded_display_metadata = self._decode_display_metadata(display_metadata) if display_metadata else None
+        is_model_only = 1 if (decoded_display_metadata or {}).get(MODEL_ONLY_DISPLAY_METADATA_KEY) else 0
         identity_row = {
             "role": role, "content": encoded_content, "timestamp": message_timestamp,
             "tool_call_id": msg.get("tool_call_id"), "tool_calls": encoded_tool_calls,
@@ -282,8 +303,60 @@ class SessionMessagesMixin:
             1 if msg.get("observed") else 0, 1 if msg.get("_compressed_summary") else 0, 1,
             _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
             display_metadata, self._display_identity(self._display_dedupe_key(identity_row)),
+            is_model_only,
             message_uid_or_none(msg), _absorbed_uids_json(msg),
             _tool_call_uids_json(msg), _tool_call_uid_or_none(msg))
+
+    @staticmethod
+    def _allocate_next_message_id(conn) -> Optional[int]:
+        """在写事务内预分配下一条 messages.id，使单次 INSERT 能直接写入 display_order。"""
+        try:
+            row = conn.execute(
+                "SELECT MAX("
+                "COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0), "
+                "COALESCE((SELECT MAX(id) FROM messages), 0))"
+            ).fetchone()
+            return int(row[0] or 0) + 1
+        except sqlite3.OperationalError:
+            return None
+
+    @staticmethod
+    def _resolve_insert_display_order(
+        conn,
+        session_id: str,
+        display_identity: bytes,
+        candidate_id: int,
+        seen_identities: Optional[Dict[bytes, int]] = None,
+    ) -> int:
+        """解析待插入行的 display_order：命中覆盖索引 idx_messages_display_identity 时复用最小首行 ID，否则即自身 id。"""
+        if seen_identities is not None and display_identity in seen_identities:
+            return seen_identities[display_identity]
+        existing = conn.execute(_DISPLAY_IDENTITY_ORDER_SQL, (session_id, display_identity)).fetchone()
+        order = int(existing[0]) if existing is not None and existing[0] is not None else candidate_id
+        if seen_identities is not None:
+            seen_identities[display_identity] = order
+        return order
+
+    def _insert_message_single_statement(
+        self,
+        conn,
+        session_id: str,
+        params: tuple,
+        *,
+        candidate_id: Optional[int] = None,
+        seen_identities: Optional[Dict[bytes, int]] = None,
+    ) -> int:
+        """以单条 INSERT 完成写入并直接填充 display_order，消除 AFTER INSERT 二次 UPDATE。"""
+        next_id = candidate_id if candidate_id is not None else self._allocate_next_message_id(conn)
+        if next_id is not None:
+            display_identity = params[22]
+            display_order = self._resolve_insert_display_order(
+                conn, session_id, display_identity, next_id, seen_identities=seen_identities
+            )
+            cur = conn.execute(_INSERT_MESSAGE_WITH_ID_SQL, (next_id, *params, display_order))
+            return int(cur.lastrowid if cur.lastrowid is not None else next_id)
+        cur = conn.execute(_INSERT_MESSAGE_SQL, params)
+        return int(cur.lastrowid)
 
     @staticmethod
     def _stamp_tool_call_uids(msg: Dict[str, Any], tool_calls: Any, batch_index: Dict[str, str]) -> None:
@@ -365,17 +438,38 @@ class SessionMessagesMixin:
         return msg
 
     @staticmethod
-    def _bump_session_counters(conn, session_id: str, inserted: int, tool_calls: int, *, unit: bool) -> None:
+    def _bump_session_counters(
+        conn, session_id: str, inserted: int, tool_calls: int, *, unit: bool,
+        latest_ts: Optional[float] = None,
+    ) -> None:
         """Bump sessions.* counters after an insert; *unit* bakes the ``+ 1`` literal into the SQL."""
         inc, params = ("1", ()) if unit else ("?", (inserted,))
+        ts_valid = (
+            isinstance(latest_ts, (int, float))
+            and not isinstance(latest_ts, bool)
+            and EPOCH_MIN <= latest_ts <= EPOCH_MAX
+        )
+        ts_clause = ""
+        ts_params: tuple = ()
+        if ts_valid:
+            # 与 _sql_freshest_of 语义完全一致：此前无消息且无心跳时用消息时间替换 started_at 兜底值，否则取较大值。
+            ts_val = float(latest_ts)
+            ts_clause = (
+                ", last_active_at = CASE "
+                "WHEN message_count = 0 AND last_activity_at IS NULL THEN ? "
+                "WHEN last_active_at IS NULL OR ? > last_active_at THEN ? "
+                "ELSE last_active_at END"
+            )
+            ts_params = (ts_val, ts_val, ts_val)
         if tool_calls > 0:
             conn.execute(
                 f"""UPDATE sessions SET message_count = message_count + {inc},
-                       tool_call_count = tool_call_count + ? WHERE id = ?""",
-                (*params, tool_calls, session_id))
+                       tool_call_count = tool_call_count + ?{ts_clause} WHERE id = ?""",
+                (*params, tool_calls, *ts_params, session_id))
         elif inserted > 0:
             conn.execute(
-                f"UPDATE sessions SET message_count = message_count + {inc} WHERE id = ?", (*params, session_id))
+                f"UPDATE sessions SET message_count = message_count + {inc}{ts_clause} WHERE id = ?",
+                (*params, *ts_params, session_id))
 
     def append_message(
         self, session_id: str, role: str, content: str = None, tool_name: str = None, tool_calls: Any = None,
@@ -404,8 +498,16 @@ class SessionMessagesMixin:
         def _do(conn):
             self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-            msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
-            self._bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
+            msg_id = self._insert_message_single_statement(conn, session_id, params)
+            self._bump_session_counters(
+                conn, session_id, 1, _tool_calls_count(tool_calls), unit=True,
+                latest_ts=message_timestamp,
+            )
+            preview_cand = _preview_from_user_message(params[2], params[20]) if role == "user" else ""
+            self._sync_session_materialized_on_message_write(
+                conn, session_id, latest_ts=message_timestamp,
+                has_user_message=(role == "user"), preview_candidate=preview_cand,
+            )
             return msg_id
         # THE critical write (failure aborts the turn): long patience so a sibling legitimately
         # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
@@ -440,8 +542,13 @@ class SessionMessagesMixin:
             if existing is not None:
                 return existing[0]
             self._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
-            msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
-            self._bump_session_counters(conn, session_id, 1, 0, unit=True)
+            msg_id = self._insert_message_single_statement(conn, session_id, params)
+            self._bump_session_counters(conn, session_id, 1, 0, unit=True, latest_ts=params[7])
+            preview_cand = _preview_from_user_message(params[2], params[20])
+            self._sync_session_materialized_on_message_write(
+                conn, session_id, latest_ts=params[7],
+                has_user_message=True, preview_candidate=preview_cand,
+            )
             return msg_id
 
         return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
@@ -478,7 +585,32 @@ class SessionMessagesMixin:
                 decode_row_fn=self._decoded_repair_row,
             )
             inserted, tool_calls_total = self._insert_message_rows(conn, session_id, inserted_rows)
-            self._bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
+            valid_ts = [
+                float(m["timestamp"]) for m in inserted_rows
+                if isinstance(m.get("timestamp"), (int, float))
+                and not isinstance(m.get("timestamp"), bool)
+                and EPOCH_MIN <= m["timestamp"] <= EPOCH_MAX
+            ]
+            latest_ts = max(valid_ts) if valid_ts else None
+            has_user = any(m.get("role") == "user" for m in inserted_rows)
+            preview_cand = ""
+            if has_user:
+                for m in inserted_rows:
+                    if m.get("role") == "user":
+                        cand = _preview_from_user_message(
+                            self._encode_content(m.get("content")), m.get("display_kind")
+                        )
+                        if cand:
+                            preview_cand = cand
+                            break
+            self._bump_session_counters(
+                conn, session_id, inserted, tool_calls_total, unit=False, latest_ts=latest_ts,
+            )
+            if inserted > 0:
+                self._sync_session_materialized_on_message_write(
+                    conn, session_id, latest_ts=latest_ts,
+                    has_user_message=has_user, preview_candidate=preview_cand,
+                )
             return inserted
         return self._execute_transcript_write(_do, messages, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
@@ -752,6 +884,8 @@ class SessionMessagesMixin:
         now_ts = time.time()
         inserted = tool_calls_total = 0
         batch_tool_index: Dict[str, str] = {}
+        next_id = self._allocate_next_message_id(conn)
+        seen_identities: Dict[bytes, int] = {}
         for msg in messages:
             role = msg.get("role", "unknown")
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
@@ -761,15 +895,23 @@ class SessionMessagesMixin:
             # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
             stamp_message_uid(msg)
             self._stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
-            cur = conn.execute(_INSERT_MESSAGE_SQL, self._message_row_params(
-                session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
+            params = self._message_row_params(
+                session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant")
+            row_id = self._insert_message_single_statement(
+                conn,
+                session_id,
+                params,
+                candidate_id=next_id,
+                seen_identities=seen_identities,
+            )
+            if next_id is not None:
+                next_id = max(next_id, row_id) + 1
             # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
             # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
             # the generated timestamp exists only in SQLite, every copy receives a new identity and renders
             # as another logical message.
             msg["timestamp"] = message_timestamp
-            if cur.lastrowid is not None:
-                msg["_row_id"] = cur.lastrowid
+            msg["_row_id"] = row_id
             inserted += 1
             tool_calls_total += _tool_calls_count(tool_calls)
             now_ts = max(now_ts, message_timestamp) + 1e-6
@@ -847,6 +989,7 @@ class SessionMessagesMixin:
             inserted, inserted_tool_calls = self._insert_message_rows(conn, session_id, messages[kept:])
             conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
                          (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
+            self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
         self._execute_transcript_write(_do, messages)
 
     @classmethod
@@ -1069,6 +1212,7 @@ class SessionMessagesMixin:
         conn.execute(
             f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
             (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
+        self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
         return inserted
 
     def archive_and_compact(self, session_id: str, compacted_messages: List[Dict[str, Any]],
@@ -1154,6 +1298,7 @@ class SessionMessagesMixin:
             self._reconcile_display_orders(conn, session_id)
             conn.execute(f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
                 (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
+            self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
             return inserted
         return self._execute_transcript_write(_do, compacted_messages)
 
@@ -1220,9 +1365,18 @@ class SessionMessagesMixin:
         raw keystrokes, and the turn must not append a second row for the same input."""
         if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
             return 0
-        return self._write_rowcount(
-            "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
-            (self._encode_content(content), row_id, session_id))
+        encoded = self._encode_content(content)
+        def _do(conn):
+            rowcount = conn.execute(
+                "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",
+                (encoded, row_id, session_id),
+            ).rowcount
+            if rowcount is None or rowcount < 0:
+                rowcount = conn.execute("SELECT changes()").fetchone()[0]
+            if rowcount > 0:
+                self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
+            return rowcount
+        return self._execute_write(_do)
 
     def deactivate_message(self, session_id: str, row_id: int) -> int:
         """Deactivate ONE known row (id-addressed, idempotent; returns the affected row count). Used by
@@ -1410,6 +1564,7 @@ class SessionMessagesMixin:
         msg = dict(row)
         msg.pop("display_identity", None)
         msg.pop("display_order", None)
+        msg.pop("is_model_only", None)
         if summary_flag and msg.pop("_compressed_summary", 0):
             msg["_compressed_summary"] = True
         msg["content"] = self._decode_content(msg["content"])
@@ -1429,14 +1584,57 @@ class SessionMessagesMixin:
         return msg
 
     @staticmethod
+    def _display_visible_clause(conn, *, alias: str = "") -> str:
+        """若库已完成 is_model_only 物化回填，直接命中 idx_messages_display_page 复合索引；否则兼容旧库回退 json_extract。"""
+        prefix = f"{alias}." if alias else ""
+        try:
+            row = conn.execute(
+                "SELECT value FROM state_meta WHERE key = ? LIMIT 1",
+                (_IS_MODEL_ONLY_BACKFILL_KEY,),
+            ).fetchone()
+            if row is not None and row[0] == "1":
+                return f" AND {prefix}is_model_only = 0"
+        except sqlite3.Error:
+            pass
+        return DISPLAY_VISIBLE_SQL
+
+    @staticmethod
     def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = None,
-                                offset: int = 0, latest: bool = False):
+                                offset: int = 0, latest: bool = False,
+                                since_row_id: Optional[int] = None):
         """One display-history projection for normal reads and transactional verification."""
         direction = "DESC" if latest else "ASC"
+        visible_outer = SessionMessagesMixin._display_visible_clause(conn)
+        visible_cand = SessionMessagesMixin._display_visible_clause(conn, alias="candidate")
+        if since_row_id is not None:
+            # 增量拉取先按 idx_messages_session_id 只扫描 id > since_row_id 的极少数新行定位变更组，做到 O(delta) 而非全会话分组。
+            return conn.execute(
+                f"""WITH changed_orders AS (
+                       SELECT DISTINCT display_order
+                       FROM messages INDEXED BY idx_messages_session_id
+                       WHERE session_id = ? AND id > ?
+                         AND (active = 1 OR compacted = 1){visible_outer}
+                   ),
+                   reps AS (
+                       SELECT co.display_order,
+                              (SELECT candidate.id FROM messages AS candidate
+                               WHERE candidate.session_id = ?
+                                 AND candidate.display_order = co.display_order
+                                 AND (candidate.active = 1 OR candidate.compacted = 1){visible_cand}
+                               ORDER BY candidate.active DESC, candidate.id DESC LIMIT 1) AS chosen_id
+                       FROM changed_orders AS co
+                   )
+                   SELECT chosen.* FROM reps
+                   JOIN messages AS chosen ON chosen.id = reps.chosen_id
+                   WHERE chosen.id > ?
+                   ORDER BY reps.display_order ASC
+                   LIMIT ? OFFSET ?""",
+                (session_id, int(since_row_id), session_id, int(since_row_id), -1 if limit is None else limit, offset),
+            ).fetchall()
         return conn.execute(
             f"""WITH page AS (
                    SELECT display_order FROM messages
-                   WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}
+                   WHERE session_id = ? AND (active = 1 OR compacted = 1){visible_outer}
                    GROUP BY display_order ORDER BY display_order {direction}
                    LIMIT ? OFFSET ?
                )
@@ -1445,7 +1643,7 @@ class SessionMessagesMixin:
                    SELECT candidate.id FROM messages AS candidate
                    WHERE candidate.session_id = ?
                      AND candidate.display_order = page.display_order
-                     AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}
+                     AND (candidate.active = 1 OR candidate.compacted = 1){visible_cand}
                    ORDER BY candidate.active DESC, candidate.id DESC LIMIT 1
                )
                ORDER BY page.display_order ASC""",
@@ -1456,10 +1654,15 @@ class SessionMessagesMixin:
         """Rows a display read of this segment paints: one per ``display_order`` group of
         ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
         backfills them), so the count is zero exactly when the read paints nothing."""
-        row = self._read_one(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages"
-            f" WHERE session_id = ?{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL})", (session_id,))
-        return int(row[0])
+        def _count(conn):
+            visible = self._display_visible_clause(conn)
+            row = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages"
+                f" WHERE session_id = ?{_DISPLAY_ACTIVE_CLAUSE}{visible})",
+                (session_id,),
+            ).fetchone()
+            return int(row[0])
+        return self._read_retrying_ioerr(_count)
 
     def _display_messages_from_conn(self, conn, session_id: str) -> Optional[List[Dict[str, Any]]]:
         """Exact display snapshot on an already-held transaction; None means fail closed."""
@@ -1477,12 +1680,38 @@ class SessionMessagesMixin:
         """Audit: every row; display: active plus compaction-archived (never Undo/Rewind rows); default: live."""
         return "" if include_inactive else (_DISPLAY_ACTIVE_CLAUSE if include_compacted else " AND active = 1")
 
+    def latest_visible_message_row_id(
+        self, session_id: str, *, include_compacted: bool = False, include_ancestors: bool = False
+    ) -> Optional[int]:
+        """按索引快速读取会话（或压缩谱系）最新一条可见消息的物理行 id，供增量同步与 ETag 使用。"""
+        if not session_id:
+            return None
+        session_ids = self._resume_lineage_ids(session_id) if include_ancestors else [session_id]
+        active_clause = _DISPLAY_ACTIVE_CLAUSE if include_compacted else " AND active = 1"
+        def _probe(conn):
+            visible = self._display_visible_clause(conn) if include_compacted else ""
+            latest: Optional[int] = None
+            for sid in reversed(session_ids):
+                row = conn.execute(
+                    f"SELECT MAX(id) FROM messages INDEXED BY idx_messages_session_id "
+                    f"WHERE session_id = ?{active_clause}{visible}",
+                    (sid,),
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    val = int(row[0])
+                    if latest is None or val > latest:
+                        latest = val
+            return latest
+        return self._read_retrying_ioerr(_probe)
+
     def get_messages(self, session_id: str, include_inactive: bool = False, include_compacted: bool = False,
                      limit: Optional[int] = None, offset: int = 0, latest: bool = False,
-                     after_id: Optional[int] = None, include_ancestors: bool = False) -> List[Dict[str, Any]]:
+                     after_id: Optional[int] = None, include_ancestors: bool = False,
+                     since_row_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """Load messages in insertion order (id, never timestamp: clocks regress). ``include_inactive``:
         rewind rows too; ``include_compacted``: compaction-archived display history (not rewind rows).
-        ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging.
+        ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging;
+        ``since_row_id``: incremental fetch of visible rows strictly after *since_row_id* in chronological order.
         ``include_ancestors``: also load the compression lineage (root → tip, branch sessions exempt),
         mirroring ``get_messages_as_conversation(include_ancestors=True)`` — after a compression rotation
         the full transcript spans parent sessions, not just the child continuation (#51058)."""
@@ -1492,39 +1721,75 @@ class SessionMessagesMixin:
             raise ValueError("after_id is incompatible with include_compacted (deduped display reads use offset paging)")
         if after_id is not None and include_ancestors:
             raise ValueError("after_id is incompatible with include_ancestors (merged-lineage reads use offset paging)")
+        if since_row_id is not None and after_id is not None:
+            raise ValueError("since_row_id is incompatible with after_id")
         active_clause = self._active_clause(include_inactive, include_compacted)
         # Ancestor expansion uses the resume lineage (explicit /branch copies stay single-session).
         session_ids = self._resume_lineage_ids(session_id) if include_ancestors else [session_id]
         if len(session_ids) > 1:
+            if since_row_id is not None:
+                # 多段谱系增量轮询先做 O(1) 存在性探针：无新增行时直接短路返回，避免扫描历史段。
+                has_newer = self._read_one(
+                    f"SELECT 1 FROM messages WHERE session_id IN ({_placeholders(session_ids)}) "
+                    f"AND id > ?{active_clause} LIMIT 1",
+                    (*session_ids, int(since_row_id)),
+                )
+                if has_newer is None:
+                    return []
             # Multi-segment lineage: dedupe-then-page on the merged display set, matching the
             # canonical multi-segment projection in get_messages_as_conversation(include_ancestors=True).
             # (display_order is per-segment and not comparable across segments, so the per-segment
             # display_order paging below does not apply across a lineage.)
             rows = self._dedupe_display_generations(self._read_all(
                 f"SELECT * FROM messages WHERE session_id IN ({_placeholders(session_ids)})" + active_clause + " ORDER BY id ASC", session_ids))
-            rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
+            if since_row_id is not None:
+                rows = [r for r in rows if r["id"] > int(since_row_id)]
+                rows = rows[offset:][:limit]
+            else:
+                rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
         elif include_compacted and not include_inactive and self._ensure_display_order(session_id):
             # _read_retrying_ioerr: mode=ro pooled readers see a transient IOERR mid-checkpoint (#100871).
             rows = self._read_retrying_ioerr(
                 lambda conn: self._display_rows_from_conn(
-                    conn, session_id, limit=limit, offset=offset, latest=latest))
+                    conn, session_id, limit=limit, offset=offset,
+                    latest=False if since_row_id is not None else latest,
+                    since_row_id=since_row_id))
         elif include_compacted:
             # Read-only legacy stores cannot persist display identities; keep only fixed-width
             # identities and representative ids while scanning, then fetch the selected payloads.
-            rows = self._legacy_display_page(
-                session_id, active_clause=active_clause, limit=limit, offset=offset, latest=latest)
+            if since_row_id is not None:
+                all_rows = self._legacy_display_page(
+                    session_id, active_clause=active_clause, limit=None, offset=0, latest=False)
+                rows = [r for r in all_rows if r["id"] > int(since_row_id)][offset:][:limit]
+            else:
+                rows = self._legacy_display_page(
+                    session_id, active_clause=active_clause, limit=limit, offset=offset, latest=latest)
         else:
+            cursor_id = int(since_row_id) if since_row_id is not None else after_id
+            use_latest = False if since_row_id is not None else latest
             sql = (f"SELECT * FROM messages WHERE session_id = ?{active_clause}"
-                f"{' AND id > ?' if after_id is not None else ''} ORDER BY id {'DESC' if latest else 'ASC'}")
-            params: list = [session_id] if after_id is None else [session_id, after_id]
+                f"{' AND id > ?' if cursor_id is not None else ''} ORDER BY id {'DESC' if use_latest else 'ASC'}")
+            params: list = [session_id] if cursor_id is None else [session_id, cursor_id]
             if limit is not None or offset:
                 # SQLite's OFFSET requires LIMIT; -1 means "no limit".
                 sql += " LIMIT ? OFFSET ?"
                 params.extend([-1 if limit is None else limit, offset])
             rows = self._read_all(sql, params)
-            if latest:
+            if use_latest:
                 rows.reverse()
         return [self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True) for row in rows]
+
+    def get_lineage_user_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        """按压缩谱系顺序读取有效用户消息（过滤大体积工具输出与助手长文，保留压缩去重与原地修改语义）。"""
+        session_ids = self._resume_lineage_ids(session_id)
+        if not session_ids:
+            return []
+        rows = self._dedupe_display_generations(self._read_all(
+            f"SELECT * FROM messages WHERE session_id IN ({_placeholders(session_ids)}) "
+            f"AND role = 'user' AND (active = 1 OR compacted = 1) ORDER BY id ASC",
+            session_ids,
+        ))
+        return [self._row_to_message_dict(row, warn_context="get_lineage_user_messages", summary_flag=True) for row in rows]
 
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
         """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
@@ -1740,6 +2005,30 @@ class SessionMessagesMixin:
                     "see repair_message_sequence", repaired, session_id)
         return messages
 
+    def get_resume_conversations_with_prefix(
+        self, session_id: str,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """单次查询同时生成模型历史、完整展示历史与祖先展示前缀，避免恢复会话时重复扫描整条压缩谱系。"""
+        session_ids = self._resume_lineage_ids(session_id)
+        rows = self._fetch_conversation_rows(session_ids, _DISPLAY_ACTIVE_CLAUSE, with_session_id=True)
+        model_history = self._rows_to_conversation(
+            [r for r in rows if r["session_id"] == session_id and r["active"]], session_id=session_id,
+            include_ancestors=False, repair_alternation=True, include_row_ids=True, include_summary_markers=True)
+        deduped = self._dedupe_display_generations(rows)
+        display_history = self._rows_to_conversation(
+            deduped, session_id=session_id,
+            include_ancestors=True, repair_alternation=False, include_row_ids=True)
+        if len(session_ids) <= 1:
+            ancestor_prefix: List[Dict[str, Any]] = []
+        else:
+            ancestor_ids = {int(row["id"]) for row in deduped if row["session_id"] != session_id and row["id"] is not None}
+            ancestor_prefix = (
+                [{k: v for k, v in message.items() if k != "_row_id"}
+                 for message in display_history if message.get("_row_id") in ancestor_ids]
+                if ancestor_ids else []
+            )
+        return model_history, display_history, ancestor_prefix
+
     def get_resume_conversations(self, session_id: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """``(model_history, display_history)`` for a resume from ONE SELECT; byte-identical to the separate
         reads. model: the tip's active rows, alternation-repaired, summary marker kept for pre-compress
@@ -1751,38 +2040,24 @@ class SessionMessagesMixin:
         read as deleted even though every row is still on disk, and the REST transcript read (which has
         always included them) disagreed with this one about the same session (#92080).
         """
-        rows = self._fetch_conversation_rows(
-            self._resume_lineage_ids(session_id), _DISPLAY_ACTIVE_CLAUSE, with_session_id=True)
-        # The model projection stays active-only: it is the compressed working context.
-        model_history = self._rows_to_conversation(
-            [r for r in rows if r["session_id"] == session_id and r["active"]], session_id=session_id,
-            include_ancestors=False, repair_alternation=True, include_row_ids=True, include_summary_markers=True)
-        display_history = self._rows_to_conversation(
-            self._dedupe_display_generations(rows), session_id=session_id,
-            include_ancestors=True, repair_alternation=False, include_row_ids=True)
+        model_history, display_history, _prefix = self.get_resume_conversations_with_prefix(session_id)
         return model_history, display_history
 
     def _resume_lineage_ids(self, session_id: str) -> List[str]:
-        """Session ids a display resume materializes: the VERIFIED compression lineage (root → tip; each
-        hop's parent ended ``compression`` and the child is a genuine continuation), or the session alone
-        for anything else — an explicit ``/branch`` copy, an API fork, a reset child, or a plain session.
-        The raw parent walker ``_session_lineage_root_to_tip`` is intentionally NOT used here: it crosses
-        fork/reset boundaries and misclassifies API forks (parent ended ``branched``, no marker) as
-        compression lineages. Shared with the resume guard so it counts exactly what a resume loads."""
+        """返回恢复会话所需的已验证压缩谱系 ID 列表（根到末端），轻量查询会话元数据避免连接系统提示词表。"""
         if not session_id:
             return [session_id]
-        session = self.get_session(session_id)
+        getter = self.get_session_light if hasattr(self, "get_session_light") and "get_session" not in self.__dict__ else self.get_session
+        session = getter(session_id)
         if not session or self._is_explicit_fork_child_row(session):
             return [session_id]
-        # _is_compression_child_row is the per-hop gate: the child must not be an explicit
-        # branch/delegate/tool child AND its parent must have ended 'compression'.
         chain = [session_id]
         current = session
         seen = {session_id}
-        while len(chain) < 100:  # defensive bound, same as _session_lineage_root_to_tip
+        while len(chain) < 100:
             if not self._is_compression_child_row(current):
                 break
-            parent = self.get_session(current["parent_session_id"])
+            parent = getter(current["parent_session_id"])
             if not parent or parent["id"] in seen:
                 break
             seen.add(parent["id"])
@@ -1957,6 +2232,7 @@ class SessionMessagesMixin:
                 "UPDATE sessions SET rewind_count = COALESCE(rewind_count, 0) + 1 WHERE id = ?", (session_id,))
             message_count, tool_call_count = self._active_transcript_counts(conn, session_id)
             conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (message_count, tool_call_count, session_id))
+            self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
             head_id = conn.execute(
                 "SELECT MAX(id) FROM messages WHERE session_id = ? AND active = 1", (session_id,)).fetchone()[0]
             return target_row, ids, head_id, replacement
@@ -2042,6 +2318,7 @@ class SessionMessagesMixin:
         def _do(conn):
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute(_RESET_COUNTERS_SQL, (session_id,))
+            self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
         self._execute_write(_do)
 
     def purge_stale_tool_call_markers(self, *, dry_run: bool = False, backup: bool = True) -> Dict[str, Any]:

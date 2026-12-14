@@ -1073,14 +1073,18 @@ def _commit_tool_result(
     error_preview: Callable[[Any], Any] = lambda result: result,
     success_log_chars: Optional[int] = None,
     verbose_text: Callable[[Any], Any] = lambda result: result,
+    defer_flush: bool = False,
 ):
     """Observe (``observed`` results only) and log the outcome; mark the tool done; persist/
     spill, hint, wrap and append the result; flush the session DB; project ``tool.completed``.
 
     Blocked calls never ran, so they are neither guardrail-observed nor fed to the file-
     mutation verifier; ``success_log_chars`` (sequential path) also logs the completion line.
-    Returns ``(persisted_result, display_result, risk_metadata)`` (``display_result`` =
-    pre-persist content for UI previews) or ``None`` when the flush failed (stop the batch).
+    When ``defer_flush=True`` (concurrent tool batch), the caller performs one batched
+    ``_flush_session_db_after_tool_progress`` transaction and projects ``tool.completed``
+    strictly after commit. Returns ``(persisted_result, display_result, risk_metadata)``
+    (``display_result`` = pre-persist content for UI previews) or ``None`` when the flush
+    failed (stop the batch).
     """
     function_name, function_args, tool_call_id, effective_task_id = ref.name, ref.args, ref.call_id, ref.task_id
     from hermes_cli.observability.shared_metrics_harness import observe_tool_outcome
@@ -1151,16 +1155,17 @@ def _commit_tool_result(
         except Exception as callback_error:
             logging.debug("Tool result metadata callback error: %s", callback_error)
     messages.append(tool_message)
-    if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
-        return None
+    if not defer_flush:
+        if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
+            return None
 
-    if not blocked:
-        # ``tool.completed`` projects AFTER the canonical append + flush so resume can
-        # reconstruct the result even if the UI bridge dies mid-projection.
-        _safe_callback(
-            agent.tool_progress_callback, "Tool progress",
-            "tool.completed", function_name, None, None, duration=tool_duration, is_error=is_error, result=function_result,
-        )
+        if not blocked:
+            # ``tool.completed`` projects AFTER the canonical append + flush so resume can
+            # reconstruct the result even if the UI bridge dies mid-projection.
+            _safe_callback(
+                agent.tool_progress_callback, "Tool progress",
+                "tool.completed", function_name, None, None, duration=tool_duration, is_error=is_error, result=function_result,
+            )
     if isinstance(function_result, str) and len(function_result) >= _LARGE_TOOL_RESULT_TRIM_CHARS:
         agent._trim_after_tool_batch = True
     return persisted_result, function_result, tool_message.get("_tool_output_risk")
@@ -1520,8 +1525,8 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
 
 
 def _append_batch_results(agent, messages: list, effective_task_id: str, batch: _ConcurrentBatch, budget: BudgetConfig) -> bool:
-    """Append every slot's result in original call order; returns False at the first
-    failed flush (the caller must stop the batch)."""
+    """按原调用顺序批量追加所有并发工具结果并合并为单次事务落库，提交成功后按序发射全部 tool.completed 回调。"""
+    pending_emissions = []
     for i, pc in enumerate(batch.parsed_calls):
         r = batch.results[i]
         # A worker may finish between the deadline snapshot and this loop;
@@ -1541,11 +1546,29 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             budget=budget, tool_duration=tool_duration, is_error=is_error, blocked=blocked,
             effect_disposition=effect_disposition, observed=r is not None,
             error_preview=lambda res: _multimodal_text_summary(res)[:200],
+            defer_flush=True,
         )
         if committed is None:
             return False
         _persisted, display_function_result, risk_metadata = committed
+        pending_emissions.append((i, ref, display_function_result, tool_duration, is_error, blocked, risk_metadata))
 
+    if not pending_emissions:
+        return True
+
+    # 整批并发工具结果合并为单次事务刷盘（synchronous=FULL），保持持久化栅栏在 tool.completed 回调之前。
+    if not _flush_session_db_after_tool_progress(
+        agent, messages, stage=f"concurrent tool batch ({len(pending_emissions)})"
+    ):
+        return False
+
+    for i, ref, display_function_result, tool_duration, is_error, blocked, risk_metadata in pending_emissions:
+        if not blocked:
+            _safe_callback(
+                agent.tool_progress_callback, "Tool progress",
+                "tool.completed", ref.name, None, None,
+                duration=tool_duration, is_error=is_error, result=display_function_result,
+            )
         if agent._should_emit_quiet_tool_messages():
             cute_msg = _get_cute_tool_message_impl(ref.name, ref.args, tool_duration, result=display_function_result)
             agent._safe_print(f"  {cute_msg}")

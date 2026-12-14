@@ -739,7 +739,10 @@ def recover_after_classification(
         # rather than the route default. A relay that does not know the field at all keeps the
         # drop (a floor would 400 the same way).
         from agent.error_classifier import is_reasoning_required_rejection
-        agent._reasoning_floor_required = is_reasoning_required_rejection(str(api_error))
+        agent._reasoning_floor_required = (
+            bool(classified.error_context.get("reasoning_floor_required"))
+            or is_reasoning_required_rejection(str(api_error))
+        )
         try:
             from hermes_cli.models_reasoning_caps import refresh_reasoning_caps_async
             refresh_reasoning_caps_async(agent.provider)

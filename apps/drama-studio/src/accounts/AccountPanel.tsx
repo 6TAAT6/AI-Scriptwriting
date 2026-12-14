@@ -1,6 +1,6 @@
 import { Check, KeyRound, LoaderCircle, Save, ShieldCheck } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
-import { changePassword, roleLabels, updateAccount, type StudioUser } from './api'
+import { changePassword, roleLabels, updateAccount, userInitial, type StudioUser } from './api'
 import { FormNotice, PasswordField } from './Fields'
 
 export function AccountPanel({ user }: { user: StudioUser }) {
@@ -34,11 +34,11 @@ export function AccountPanel({ user }: { user: StudioUser }) {
   }
   if (user.auth_source === 'company') return <section className="account-personal">
     <div className="account-page-heading"><div><h2>个人账号</h2><p>姓名和密码由公司账号后台维护。</p></div></div>
-    <div className="account-profile-card"><span className="account-avatar large">{user.display_name.slice(0, 1)}</span><div><strong>{user.display_name}</strong><span>横店公司账号</span></div><span className="account-role">{roleLabels[user.role]}</span></div>
+    <div className="account-profile-card"><span className="account-avatar large">{userInitial(user)}</span><div><strong>{user.display_name}</strong><span>横店公司账号</span></div><span className="account-role">{roleLabels[user.role]}</span></div>
   </section>
   return <section className="account-personal">
     <div className="account-page-heading"><div><h2>个人账号</h2><p>管理你的个人信息与登录密码。</p></div></div>
-    <div className="account-profile-card"><span className="account-avatar large">{(user.display_name || user.username).slice(0, 1)}</span><div><strong>{user.display_name || user.username}</strong><span>@{user.username}</span></div><span className="account-role"><ShieldCheck size={13} />{roleLabels[user.role]}</span></div>
+    <div className="account-profile-card"><span className="account-avatar large">{userInitial(user)}</span><div><strong>{user.display_name || user.username}</strong><span>@{user.username}</span></div><span className="account-role"><ShieldCheck size={13} />{roleLabels[user.role]}</span></div>
     <form className="account-form account-section" onSubmit={event => void saveName(event)}>
       <h3>基本信息</h3>
       <div className="account-field-grid"><label className="account-field"><span>登录账号</span><input value={user.username} disabled /></label><label className="account-field"><span>昵称</span><input value={name} required maxLength={80} onChange={event => { setName(event.target.value); setNotice('') }} /></label></div>

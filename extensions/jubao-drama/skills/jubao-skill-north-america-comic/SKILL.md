@@ -30,8 +30,8 @@ description: 面向北美受众的 AI 漫剧、动态漫画和竖屏 AI 视频�
 
 下列文件都属于本技能的参考资料。用 `skill_view(name="jubao-drama:jubao-skill-north-america-comic", file_path=对应路径)` 完整读取本轮需要的规则文件；不分页读取规则，不一次加载全部资料。用户当前决定和上述核心合同高于上游默认流程；上游脚本、命令、外部工具与自动调用指令不属于当前接入。
 
-1. **正文与世界设定**：以 TikTok 短剧方法为主，先读 `references/upstream/tiktok-short-drama/references/world-character-scene.md`；需要上游流程背景再读同目录根下 `source-SKILL.md`。分集写作参考 `references/episode-writing-protocol.md` 和 `references/viewer-payoff-contract.md`，路径均接在 `references/upstream/tiktok-short-drama/` 后。已有单集稿足够时直接处理该稿，不重走立项或强求重新选向。
-2. **资产与分镜**：先读 `references/asset-handoff.md`，再按任务读 `references/upstream/drama-skills/skills/short-drama-assets/source-SKILL.md` 或 `short-drama-storyboard/source-SKILL.md`。人物、船名、造型、伤势、持物、关键动作及对白必须能回指当前确认稿的集号和场次。整剧正式分镜要有全剧正文覆盖与全剧通读依据；用户只要求单集试用时允许该范围的试用分镜，标明试用范围，不冒称全剧正式制作已过门。
+1. **正文与世界设定**：以 TikTok 短剧方法为主，先读 `references/upstream/tiktok-short-drama/references/world-character-scene.md`；需要上游流程背景再读 `references/upstream/tiktok-short-drama/source-SKILL.md`。分集写作参考 `references/upstream/tiktok-short-drama/references/episode-writing-protocol.md` 和 `references/upstream/tiktok-short-drama/references/viewer-payoff-contract.md`。已有单集稿足够时直接处理该稿，不重走立项或强求重新选向。
+2. **资产与分镜**：先读 `references/asset-handoff.md`，再按任务读 `references/upstream/drama-skills/skills/short-drama-assets/source-SKILL.md` 或 `references/upstream/drama-skills/skills/short-drama-storyboard/source-SKILL.md`。人物、船名、造型、伤势、持物、关键动作及对白必须能回指当前确认稿的集号和场次。整剧正式分镜要有全剧正文覆盖与全剧通读依据；用户只要求单集试用时允许该范围的试用分镜，标明试用范围，不冒称全剧正式制作已过门。
 3. **本地化与独立审稿**：先读 `references/localization-review.md`，设定与分集审稿按 `references/qc-routing.md` 选择资料。文化适配和美式英语变体只检查已有文字，不拿英语变体技能执行中译英生成；仅中文对白项目先审中文表达所承载的文化逻辑。每项意见给出集号、场次、原句、问题、影响和建议，不能用笼统“已本地化”代替证据。
 
 开发／写作辅助及图片、视频提示词的精确路径见 [已接入资料目录](references/source-index.md)。它们是当前阶段的辅助手艺，不产生新的主 Agent 或菜单，不给未接入的校验器、数据库或媒体服务授予执行权限。未收录的上游链接只作出处，不声称已加载。

@@ -22,3 +22,4 @@
 .document-reader-body .markdown h3 { margin: 24px 0 12px; color: var(--purple); }
 .document-reader-body .markdown :is(h1, h2, h3, h4, h5, h6):focus { outline: none; }
 .document-reader-body .markdown :is(h1, h2, h3, h4, h5, h6):focus-visible { outline: 2px solid var(--purple); outline-offset: 4px; border-radius: 3px; }
+.document-chunk.is-virtualized { content-visibility: auto; contain-intrinsic-size: auto 600px; }

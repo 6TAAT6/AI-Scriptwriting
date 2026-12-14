@@ -36,10 +36,16 @@ export function AuthGate({ children, onAuthenticated, onLogout }: AuthGateProps)
       const current = ++generation
       const params = new URLSearchParams(window.location.hash.slice(1))
       const launch = params.get('launch'), ticket = params.get('ticket'), state = params.get('state')
+      const companyIntent = params.get('company_login')
       setLoading(true); setError('')
-      if (launch || ticket) {
+      if (launch || ticket || companyIntent) {
         clearAuthentication()
         window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      }
+      if (companyIntent === '1' || companyIntent === 'switch') {
+        void startCompanyLogin(companyIntent === 'switch')
+          .catch(reason => { if (mounted && current === generation) { setError(reason instanceof Error ? reason.message : '公司登录暂不可用。'); setLoading(false) } })
+        return
       }
       const request = launch ? launchCompanyLogin(launch) : ticket ? completeCompanyLogin(ticket, state || '') : loadCurrentUser()
       void request.catch(reason => { if (mounted && current === generation) setError(reason instanceof Error ? reason.message : '账号信息读取失败。') })
@@ -68,12 +74,14 @@ export function AuthGate({ children, onAuthenticated, onLogout }: AuthGateProps)
   if (loading) return <main className="studio-login account-loading"><Brand /><p role="status"><LoaderCircle className="account-spin" size={17} />正在打开工作区…</p></main>
   if (user?.activation_required && user.auth_source === 'company') return <CompanyActivation user={user} />
   if (user) return <>{children}</>
-  if (companyEnabled && !developerLogin) return <CompanyLoginLanding initialError={error} switchAccount={switchCompany} onStart={startCompanyLogin} onDeveloperLogin={() => setDeveloperLogin(true)} />
+  if (companyEnabled && !developerLogin) return <CompanyLoginLanding initialError={error} notice={notice} switchAccount={switchCompany} onStart={startCompanyLogin} onDeveloperLogin={() => setDeveloperLogin(true)} />
   return <LoginForm initialError={error} notice={notice} companyEnabled={false} onBack={companyEnabled ? () => setDeveloperLogin(false) : undefined} />
 }
 
-export function CompanyLoginLanding({ initialError = '', switchAccount = false, onStart = startCompanyLogin, onDeveloperLogin }: {
+export function CompanyLoginLanding({ initialError = '', notice = '', switchAccount = false, onStart = startCompanyLogin, onDeveloperLogin }: {
   initialError?: string
+  /** 维护结束、登录过期等需要重新登录的原因；与本地登录表单共用同一提示来源。 */
+  notice?: string
   switchAccount?: boolean
   onStart?: (switchAccount?: boolean) => Promise<unknown>
   onDeveloperLogin: () => void
@@ -86,7 +94,7 @@ export function CompanyLoginLanding({ initialError = '', switchAccount = false, 
       <div className="login-icon" aria-hidden="true"><img src="/jubao-mark.png" alt="" /><img className="login-icon-dark" src={markDark} alt="" /></div>
       <h1 id="login-title">欢迎回来</h1><div className="login-environment"></div>
       <p className="login-description" role="status">登录巨豹智能体</p>
-      <FormNotice error={error} />
+      <FormNotice error={error || notice} />
       <button type="button" className="primary-button login-submit" onClick={start}>{error ? '重新登录' : '登录'}</button>
       <button type="button" className="developer-login-link" onClick={onDeveloperLogin}>开发人员登录</button>
     </section>

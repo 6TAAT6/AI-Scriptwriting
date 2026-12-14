@@ -17,9 +17,15 @@ so the next ``t()`` sees the new layer.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import re
+import stat
+import tempfile
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
@@ -70,17 +76,118 @@ def non_text_leaves(node: Any, prefix: str = "") -> list[str]:
     return [] if isinstance(node, str) else [prefix or "<root>"]
 
 
+_parsed_locale_lock = threading.Lock()
+_parsed_locale_cache: dict[str, dict[str, str]] = {}
+
+
+_LOCALE_CACHE_FORMAT_VERSION = 1
+
+
+def _locale_disk_cache_dir() -> Path | None:
+    """返回当前系统用户私有的只读词典解析缓存目录；属主、类型或 0700 权限不符时拒绝使用。"""
+    with suppress(OSError, AttributeError):
+        uid = os.getuid()
+        cache_dir = Path(tempfile.gettempdir()) / f"hermes-i18n-cache-{uid}"
+        cache_dir.mkdir(mode=0o700, exist_ok=True)
+        info = cache_dir.lstat()
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700:
+            return cache_dir
+    return None
+
+
+def _read_trusted_locale_cache(cache_dir: Path, digest: str) -> dict[str, str] | None:
+    """通过已验证目录文件描述符、非阻塞打开与 O_NOFOLLOW 安全读取单链接私有缓存条目。"""
+    uid = os.getuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = os.open(cache_dir, dir_flags)
+    try:
+        dir_info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != uid or stat.S_IMODE(dir_info.st_mode) != 0o700:
+            return None
+        entry_name = f"{digest}.json"
+        pre_info = os.stat(entry_name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(pre_info.st_mode):
+            return None
+        file_fd = os.open(entry_name, file_flags, dir_fd=dir_fd)
+        with os.fdopen(file_fd, "rb") as handle:
+            finfo = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(finfo.st_mode)
+                or (finfo.st_dev, finfo.st_ino) != (pre_info.st_dev, pre_info.st_ino)
+                or finfo.st_uid != uid
+                or finfo.st_nlink != 1
+                or stat.S_IMODE(finfo.st_mode) != 0o600
+                or finfo.st_size <= 0
+                or finfo.st_size > 8 * 1024 * 1024
+            ):
+                return None
+            raw = handle.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                return None
+    finally:
+        os.close(dir_fd)
+    payload = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != _LOCALE_CACHE_FORMAT_VERSION
+        or payload.get("sha256") != digest
+    ):
+        return None
+    entries = payload.get("entries")
+    if isinstance(entries, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in entries.items()):
+        return entries
+    return None
+
+
 def parse_locale_file(path: Path) -> dict[str, str]:
-    """Parse one locale YAML into a flat catalog. Raises on unreadable/unparseable input or a non-mapping
-    document — the strict form for registration and validation."""
+    """解析单个语言 YAML 为扁平键值表，并基于文件内容哈希复用受信任的内存与本机 JSON 缓存。"""
+    target = Path(path)
+    raw_bytes = target.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    with _parsed_locale_lock:
+        cached = _parsed_locale_cache.get(digest)
+        if cached is not None:
+            return dict(cached)
+
+    cache_dir = _locale_disk_cache_dir()
+    if cache_dir is not None:
+        with suppress(OSError, ValueError, TypeError):
+            loaded = _read_trusted_locale_cache(cache_dir, digest)
+            if loaded is not None:
+                with _parsed_locale_lock:
+                    _parsed_locale_cache[digest] = loaded
+                return dict(loaded)
+
     import hermes_yaml as yaml
-    with Path(path).open("r", encoding="utf-8-sig") as handle:
-        data = yaml.safe_load(handle)
+    data = yaml.safe_load(raw_bytes.decode("utf-8-sig"))
     if data is None:
         return {}
     if not isinstance(data, Mapping):
         raise ValueError(f"{path}: top level must be a mapping, got {type(data).__name__}")
-    return flatten(data)
+    flat = flatten(data)
+    with _parsed_locale_lock:
+        _parsed_locale_cache[digest] = flat
+    if cache_dir is not None:
+        with suppress(OSError):
+            uid = os.getuid()
+            dir_info = cache_dir.lstat()
+            if stat.S_ISDIR(dir_info.st_mode) and dir_info.st_uid == uid and stat.S_IMODE(dir_info.st_mode) == 0o700:
+                fd, tmp_name = tempfile.mkstemp(prefix=".locale-", suffix=".tmp", dir=str(cache_dir))
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            {"v": _LOCALE_CACHE_FORMAT_VERSION, "sha256": digest, "entries": flat},
+                            handle,
+                            ensure_ascii=False,
+                        )
+                    os.replace(tmp_name, cache_dir / f"{digest}.json")
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    raise
+    return dict(flat)
 
 
 def load_locale_source(source: Any) -> dict[str, str]:

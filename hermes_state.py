@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -497,6 +498,8 @@ class SessionDB(
     _IMPORT_MAX_SESSION_BYTES, _IMPORT_MAX_TOTAL_BYTES = 5 * 1024 * 1024, 25 * 1024 * 1024
     # Accounting workers retire when idle so a bound-method target can't keep an abandoned SessionDB alive.
     _TOKEN_WRITER_IDLE_SECONDS = 30.0
+    # 后台维护线程（PASSIVE checkpoint 与 FTS 增量归并）空闲自动回收时长，避免持有废弃句柄引用。
+    _MAINT_WORKER_IDLE_SECONDS = 30.0
 
     @staticmethod
     def _store_system_prompt(conn, system_prompt: Optional[str]) -> Optional[str]:
@@ -631,10 +634,21 @@ class SessionDB(
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
         self._token_atexit_hook: Optional[Callable[[], None]] = None
+        # 后台维护线程状态（仅执行 PASSIVE checkpoint 与增量 FTS merge，严禁在热写路径同步阻塞或执行 TRUNCATE）。
+        self._maint_cond = threading.Condition(threading.Lock())
+        self._maint_thread: Optional[threading.Thread] = None
+        self._maint_stop = self._maint_busy = False
+        self._maint_checkpoint_pending = self._maint_fts_merge_pending = False
         # Opened via hermes_state_registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via hermes_state_registry.acquire(). Makes close() a no-op so the
         # registry (not individual callers) controls the connection lifecycle (#90837).
         self._shared_registry_owned = False
+        # 由 hermes_state_registry 只读 LRU 池托管时，close() 归还句柄而非立即物理关闭。
+        self._ro_pool_owned = False
+        self._ro_pool_key: Optional[tuple] = None
+        self._ro_pool_schema_version: Optional[int] = None
+        self._ro_pool_epoch: int = 0
+        self._ro_last_data_version: Optional[int] = None
         initialization_complete = False
         try:
             if read_only:
@@ -709,35 +723,73 @@ class SessionDB(
             # (howtocorrupt §2.2); these survive it. Lifted in close().
             self._wal_lock_guard = _lockguard.hold(self.db_path)
 
+    _ro_fts_probe_cache: Dict[tuple, tuple] = {}
+    _ro_fts_probe_lock = threading.Lock()
+
     def _open_read_only(self) -> None:
-        """Read-only attach for cross-profile aggregation: no schema init, NO write
-        lock (sidebar polling never contends with that profile's backend); the DB
-        must exist. FTS flags are probed with SELECTs only, and the connection is
-        closed on ANY probe failure (malformed schema raises DatabaseError) so a
-        leaked tracked connection cannot block the forensic backup the writable heal takes next."""
+        """只读附加数据库连接，并在同一文件节点与 schema_version 一致时复用 FTS 能力探测结果。"""
+        def _stat_id():
+            try:
+                st = self.db_path.stat()
+                return (str(self.db_path), st.st_dev, st.st_ino) if st.st_size > 0 else None
+            except OSError:
+                return None
+
         for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
             try:
+                before_id = _stat_id()
                 self._conn = conn = self._connect_read_only(timeout=_READ_BUSY_TIMEOUT_S)
                 try:
                     apply_database_pragmas(conn, db_label="state.db")
-                    cursor = conn.cursor()
-                    self._fts_enabled = self._fts_table_probe(cursor, "messages_fts") is True
-                    if self._fts_enabled:
-                        self._trigram_available = (
-                            self._fts_table_probe(cursor, "messages_fts_trigram") is True
-                        )
+                    schema_ver = None
+                    if before_id is not None:
+                        try:
+                            row = conn.execute("PRAGMA schema_version").fetchone()
+                            if row is not None:
+                                schema_ver = int(row[0])
+                        except (sqlite3.Error, TypeError, ValueError):
+                            pass
+                    probe_key = (*before_id, schema_ver) if before_id is not None and schema_ver is not None else None
+                    cached_fts = None
+                    if probe_key is not None and _stat_id() == before_id:
+                        with self._ro_fts_probe_lock:
+                            cached_fts = self._ro_fts_probe_cache.get(probe_key)
+                    if cached_fts is not None:
+                        self._fts_enabled, self._trigram_available = cached_fts
+                    else:
+                        cursor = conn.cursor()
+                        self._fts_enabled = self._fts_table_probe(cursor, "messages_fts") is True
+                        if self._fts_enabled:
+                            self._trigram_available = (
+                                self._fts_table_probe(cursor, "messages_fts_trigram") is True
+                            )
+                        post_ver = None
+                        if before_id is not None:
+                            try:
+                                row = conn.execute("PRAGMA schema_version").fetchone()
+                                if row is not None:
+                                    post_ver = int(row[0])
+                            except (sqlite3.Error, TypeError, ValueError):
+                                pass
+                        if (
+                            before_id is not None
+                            and schema_ver is not None
+                            and post_ver == schema_ver
+                            and _stat_id() == before_id
+                        ):
+                            with self._ro_fts_probe_lock:
+                                if len(self._ro_fts_probe_cache) > 512:
+                                    self._ro_fts_probe_cache.clear()
+                                self._ro_fts_probe_cache[(*before_id, schema_ver)] = (
+                                    self._fts_enabled,
+                                    self._trigram_available,
+                                )
                 except BaseException:
                     self._conn = None
                     self._close_connection_quietly(conn)
                     raise
                 return
             except sqlite3.OperationalError as ioerr:
-                # In-flight WAL checkpoint/reset/frame-flush on the writer side can surface
-                # SQLITE_IOERR to a mode=ro reader (it can't do the -shm recovery the read
-                # needs). Closes in milliseconds: retry a bounded number of times before
-                # classifying the store as failed (#100436; see _READ_ONLY_IOERR_RETRY_ATTEMPTS).
-                # A lock is NOT retried here: the connection already waited _READ_BUSY_TIMEOUT_S,
-                # and a retry would multiply that wait on blocking callers (TUI, `hermes status`).
                 transient = _DISK_IO_ERROR_MARKER in str(ioerr).lower()
                 if attempt >= _READ_ONLY_IOERR_RETRY_ATTEMPTS or not transient:
                     raise
@@ -1030,12 +1082,15 @@ class SessionDB(
                         except Exception:
                             pass
                         raise
-                # Success — periodic best-effort checkpoint + FTS merge.
+                # 成功提交后递增进程内写代数，并按周期向后台维护线程投递非阻塞任务（绝不在热写路径同步执行 checkpoint/FTS merge）。
+                with suppress(Exception):
+                    from hermes_state_registry import bump_db_write_epoch
+                    bump_db_write_epoch(self.db_path)
                 self._write_count += 1
-                if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
-                if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
-                    self._try_incremental_merge_fts()
+                need_checkpoint = self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0
+                need_fts_merge = self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0
+                if need_checkpoint or need_fts_merge:
+                    self._schedule_maintenance(checkpoint=need_checkpoint, fts_merge=need_fts_merge)
                 return result
             except SessionCompressionInProgressError:
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
@@ -1457,6 +1512,102 @@ class SessionDB(
             return "a deleted WAL generation (split-brain)"
         return None
 
+    def _schedule_maintenance(self, *, checkpoint: bool = False, fts_merge: bool = False) -> None:
+        """向独立后台维护线程投递 PASSIVE WAL checkpoint 或 FTS 增量归并请求，热路径零阻塞返回。"""
+        if not (checkpoint or fts_merge) or self.read_only:
+            return
+        with self._maint_cond:
+            if self._maint_stop:
+                return
+            if checkpoint:
+                self._maint_checkpoint_pending = True
+            if fts_merge:
+                self._maint_fts_merge_pending = True
+            thread = self._maint_thread
+            if thread is None or not thread.is_alive():
+                db_ref = weakref.ref(self)
+                thread = threading.Thread(
+                    target=self._maintenance_worker_entry,
+                    args=(db_ref,),
+                    name="session-db-maintenance",
+                    daemon=True,
+                )
+                self._maint_thread = thread
+                thread.start()
+            self._maint_cond.notify()
+
+    @staticmethod
+    def _maintenance_worker_entry(db_ref: "weakref.ReferenceType[SessionDB]") -> None:
+        """后台维护线程主循环：通过弱引用访问 SessionDB，空闲超时自动退出且仅执行 PASSIVE checkpoint。"""
+        while True:
+            db = db_ref()
+            if db is None:
+                return
+            with db._maint_cond:
+                while not (
+                    db._maint_stop
+                    or db._maint_checkpoint_pending
+                    or db._maint_fts_merge_pending
+                ):
+                    if not db._maint_cond.wait(timeout=db._MAINT_WORKER_IDLE_SECONDS):
+                        # 空闲超时且无待处理任务时自动回收线程，不钉死句柄对象。
+                        if not (db._maint_checkpoint_pending or db._maint_fts_merge_pending):
+                            if db._maint_thread is threading.current_thread():
+                                db._maint_thread = None
+                            return
+                if db._maint_stop:
+                    db._maint_checkpoint_pending = False
+                    db._maint_fts_merge_pending = False
+                    db._maint_busy = False
+                    db._maint_cond.notify_all()
+                    return
+                run_checkpoint = db._maint_checkpoint_pending
+                run_fts_merge = db._maint_fts_merge_pending
+                db._maint_checkpoint_pending = False
+                db._maint_fts_merge_pending = False
+                db._maint_busy = True
+            try:
+                if run_checkpoint:
+                    db._try_wal_checkpoint()
+                if run_fts_merge:
+                    db._try_incremental_merge_fts()
+            except Exception:
+                logger.debug("Background SessionDB maintenance pass failed", exc_info=True)
+            finally:
+                with db._maint_cond:
+                    db._maint_busy = False
+                    db._maint_cond.notify_all()
+            del db
+
+    def flush_maintenance(self, timeout: float = 5.0) -> bool:
+        """等待当前已投递的后台维护任务（PASSIVE checkpoint / FTS merge）执行完毕。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._maint_cond:
+            while (
+                self._maint_busy
+                or self._maint_checkpoint_pending
+                or self._maint_fts_merge_pending
+            ) and not self._maint_stop:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._maint_cond.wait(timeout=remaining)
+            return True
+
+    def _stop_maintenance_worker(self, timeout: float = 2.0) -> None:
+        """在关闭数据库连接前安全停止后台维护线程，避免 close() 与后台维护争抢连接。"""
+        with self._maint_cond:
+            self._maint_stop = True
+            self._maint_checkpoint_pending = False
+            self._maint_fts_merge_pending = False
+            thread = self._maint_thread
+            self._maint_cond.notify_all()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._maint_cond:
+            if self._maint_thread is thread:
+                self._maint_thread = None
+
     def _try_wal_checkpoint(self) -> None:
         """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
         TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
@@ -1512,7 +1663,12 @@ class SessionDB(
             from hermes_state_registry import release
             release(self)
             return
+        if self._ro_pool_owned:
+            from hermes_state_registry import release_readonly
+            release_readonly(self)
+            return
         self._stop_token_writer()
+        self._stop_maintenance_worker()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:
             atexit.unregister(hook)
@@ -1617,6 +1773,14 @@ class SessionDB(
     )
 
     # ── Meta key/value (scheduler bookkeeping) ──
+
+    def get_data_version(self) -> Optional[int]:
+        """读取 SQLite ``PRAGMA data_version``，用于跨进程写变更探测与只读缓存强失效。"""
+        try:
+            row = self._read_one("PRAGMA data_version")
+            return int(row[0]) if row is not None and row[0] is not None else None
+        except Exception:
+            return None
 
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its

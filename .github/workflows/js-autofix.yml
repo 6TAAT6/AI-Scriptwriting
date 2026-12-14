@@ -58,6 +58,7 @@ concurrency:
 jobs:
   generate-patch:
     name: Generate eslint --fix patch
+    if: github.repository == 'NousResearch/hermes-agent' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

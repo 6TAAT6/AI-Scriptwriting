@@ -616,11 +616,10 @@ def test_execute_tool_calls_concurrent_flushes_each_tool_result_in_order():
     # Results appended in deterministic order.
     assert [m["tool_call_id"] for m in messages] == ["c1", "c2"]
 
-    # Each tool result was flushed exactly once, in append order, with the
-    # running tool count growing by one each time (1 then 2).  Removing either
-    # production flush call breaks one of these assertions.
-    assert flushed_tool_ids == ["c1", "c2"]
-    assert flush_lengths == [1, 2]
+    # Wave 2 并发工具结果单事务批量落盘：同一并发批次内的全部工具结果先按原序追加，
+    # 再通过单次 _flush_messages_to_session_db 一次性提交（将 K 次 synchronous=FULL fsync 合并为 1 次）。
+    assert flushed_tool_ids == ["c2"]
+    assert flush_lengths == [2]
 
 
 def test_empty_final_response_updates_already_flushed_blank_assistant_row(tmp_path):

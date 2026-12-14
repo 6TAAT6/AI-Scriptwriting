@@ -219,6 +219,8 @@ class TestCheckpointFrequency:
                 "INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)",
                 (f"sess_{_i}", "test", _time.time()),
             ))
+        # checkpoint 已迁出到后台维护线程，等待后台 PASSIVE checkpoint 完成。
+        assert db.flush_maintenance(timeout=5.0) is True
 
         assert call_count[0] == 1, (
             f"Expected 1 checkpoint after {n} writes, got {call_count[0]}"

@@ -254,7 +254,9 @@ it('退出账号清空草稿和审批，旧账号迟到的列表不能进入新�
   let resolveList!: (value: { sessions: { id: string; title: string }[] }) => void
   const api: WorkspaceApi = {
     profile: 'account-a', materials: async () => ({ project: null, sources: [] }),
-    rpc: (() => new Promise(resolve => { resolveList = resolve })) as WorkspaceApi['rpc']
+    rpc: ((method) => method === 'session.list'
+      ? new Promise(resolve => { resolveList = resolve })
+      : Promise.resolve({ sessions: [] })) as WorkspaceApi['rpc']
   }
   const workspace = new Workspace(api)
   workspace.editComposer({ text: '甲账号的未发送原稿' })

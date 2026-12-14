@@ -141,6 +141,11 @@ def _save(args, session_id, agent_id, *, automatic_capture=False):
         raise ValueError("请提供稿件名称和完整内容，单份最多一百万字符")
     if not isinstance(kind, str) or kind not in _KINDS:
         raise ValueError("稿件类型必须是 script、outline、analysis、novel、document 或 internal")
+    if agent_id == "novel-1-2" and kind == "novel":
+        from .agent_delivery import NOVEL_CHAPTER_REQUIRED, novel_chapter_body
+        content = novel_chapter_body(content)
+        if not content:
+            raise ValueError(NOVEL_CHAPTER_REQUIRED)
     name = _name_for_episodes(name.strip(), content, kind)
     from .requirement_control import _current
     digest = hashlib.sha256(content.encode()).hexdigest()
@@ -352,7 +357,9 @@ def _document_action(args, session_id, *, quality_checker=None, automatic_captur
                                    else requirement_delivery.public_report(quality))
         if action != "read":
             from .requirement_revision import guidance
-            result.update(ok=True, saved=True, next=guidance(quality,session_id,offer_revision=action == "save" and not defer_revision and not automatic_capture))
+            # 正文已入库即 saved；ok 表示整次交付（含 Word）完成，导出失败时保持 false，由工具包装给出重试指引。
+            result.update(ok=document["export_status"] != "failed", saved=True,
+                          next=guidance(quality,session_id,offer_revision=action == "save" and not defer_revision and not automatic_capture))
     if action == "read":
         result.update(document_page(document, args))
     receipt = next((row for row in project["exports"] if row["artifact_id"] == identifier), None)

@@ -19,9 +19,13 @@ test('创作资料面板可用左边界拖动调整宽度并保留可访问拖�
   expect(handle.getAttribute('aria-valuenow')).toBe('278')
   fireEvent.pointerDown(handle, { button: 0, clientX: 746 })
   fireEvent.pointerMove(window, { clientX: 600 })
+  // 拖拽过程中直接更新 CSS 变量，不提前写 localStorage。
+  expect(panel.getAttribute('style')).toContain('--inspector-width: 424px')
+  expect(localStorage.getItem('drama-studio:inspector-width')).toBe('278')
   fireEvent.pointerUp(window)
   expect(panel.getAttribute('style')).toContain('--inspector-width: 424px')
   expect(handle.getAttribute('aria-valuenow')).toBe('424')
+  expect(localStorage.getItem('drama-studio:inspector-width')).toBe('424')
 })
 
 

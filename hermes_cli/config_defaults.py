@@ -44,9 +44,16 @@ DEFAULT_CONFIG = {
     # weak-fsync/shared filesystems where WAL is not crash-safe (macOS virtiofs, NFS, SMB).
     "database": {
         "journal_mode": "wal",
-        # WAL sizing pragmas (ints). None = SQLite defaults (autocheckpoint 1000 pages, no limit).
+        # WAL sizing pragmas (ints). None = SQLite defaults (autocheckpoint 1000 pages).
         "wal_autocheckpoint": None,
-        "journal_size_limit": None,
+        "journal_size_limit": 67108864,  # 64 MiB
+        # 纯读提速与内存缓存参数（全部归入 config.yaml，不新增非敏感环境变量）
+        "cache_size": -65536,            # 64 MiB 页面缓存
+        "mmap_size": 268435456,          # 256 MiB 内存映射只读加速
+        "temp_store": 2,                 # MEMORY
+        # 未显式指定时由 WAL 伴随护栏（_apply_wal_companions）与 studio profiles 默认启用 FULL；
+        # 保持 None 以兼容客座连接（DELETE 模式）不覆盖调用方既有同步级别的契约。
+        "synchronous": None,
     },
     # Soft fd limit for long-running server processes; clamped to OS hard limit. 0/false/null = off.
     "runtime": {"nofile_soft_limit": 4096},
@@ -2304,6 +2311,9 @@ DEFAULT_CONFIG = {
         # index matches instead of LIKE scans. True = use when present (inert otherwise); False =
         # never load/serve it. Bridged to HERMES_CJK_FTS.
         "cjk_fts": True,
+        # 是否维护 messages_fts_trigram 三元组索引。默认 True（保留 CLI/代码任意子串检索）；
+        # 设为 False 且 messages_fts_cjk 可用时，写入路径跳过 trigram 索引以降低写放大。
+        "trigram_fts": True,
         # Slow session-search threshold (ms): searches at/above it log one INFO line with the
         # routing path (fts_cjk / fts5 / trigram / like_scan). 0 logs every search. Bridged to
         # HERMES_SEARCH_SLOW_MS.

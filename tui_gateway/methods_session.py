@@ -146,10 +146,17 @@ def _auto_resume_denied_source(row: dict) -> bool:
     return source in _LISTING_DENY_SOURCES or source == "unknown"
 
 
+def _listing_rows_with_raw_count(db, limit: int, **kwargs) -> tuple[list, int]:
+    """返回过滤 deny-list 后的会话列表与底层 SQL 返回的原始行数，供精确窗口按需扩容判断。"""
+    kwargs.setdefault("source", None)
+    rows = db.list_sessions_rich(limit=limit, order_by_last_active=True, compact_rows=True, **kwargs)
+    return [row for row in rows if not _denied_source(row)], len(rows)
+
+
 def _listing_rows(db, limit: int, **kwargs) -> list:
     """Human-facing ``list_sessions_rich`` rows (most recent first), deny-list applied."""
-    rows = db.list_sessions_rich(source=None, limit=limit, order_by_last_active=True, compact_rows=True, **kwargs)
-    return [row for row in rows if not _denied_source(row)]
+    rows, _raw_count = _listing_rows_with_raw_count(db, limit, **kwargs)
+    return rows
 
 
 def _snapshot_sessions(rid):
@@ -571,6 +578,7 @@ def _(rid, params: dict, db) -> dict:
         if title_lookup := _str_param(params, "title"):
             return _session_list_by_title(rid, db, title_lookup)
         limit = int(params.get("limit", 200) or 200)
+        offset = max(0, int(params.get("offset", 0) or 0))
         # Over-fetch: per-source filtering + tip merging must not leave us short. ``include_hidden`` is for
         # surfaces that OWN hidden sessions (Bots pane, pickers).
         from pathlib import Path
@@ -581,8 +589,19 @@ def _(rid, params: dict, db) -> dict:
         # A store without a path has no profile config to read, so it keeps the default shape.
         db_path = getattr(db, "db_path", None)
         include_subagents = bool(db_path) and show_subagent_sessions(Path(db_path).parent)
-        rows = _listing_rows(db, max(limit * 2, 200), include_hidden=_flag(params, "include_hidden"),
-                             include_subagents=include_subagents)[:limit]
+        include_hidden = _flag(params, "include_hidden")
+        needed = max(offset + limit, 1)
+        # 按请求窗口精确拉取（附带少量余量覆盖 deny-list 过滤），不再无条件硬拉 200 行。
+        fetch_limit = needed + min(max(limit, 8), 32)
+        filtered, raw_count = _listing_rows_with_raw_count(
+            db, fetch_limit, include_hidden=include_hidden, include_subagents=include_subagents,
+        )
+        if len(filtered) < offset + limit and raw_count >= fetch_limit:
+            expanded = min(max(needed * 2, fetch_limit * 2), 1000)
+            filtered, _ = _listing_rows_with_raw_count(
+                db, expanded, include_hidden=include_hidden, include_subagents=include_subagents,
+            )
+        rows = filtered[offset:offset + limit]
         # No live_message_count here on purpose: the bulk listing serves rows whose open
         # paths never demand history (expectHistory defaults false); the count is a
         # per-session scan and would turn one listing call into hundreds of them.
@@ -597,10 +616,14 @@ def _(rid, params: dict) -> dict:
     plus ``source='unknown'`` guard placeholders, #54320); errors fold into ``session_id: null``."""
     with _profile_db(params) as db:
         try:
-            # Generous over-fetch: many denied rows must not yield a false "none".
-            rows = ([row for row in _listing_rows(db, 200)
-                     if not _auto_resume_denied_source(row)]
-                    if db is not None else [])
+            # 优先拉取极小窗口（16 行），仅当全部被过滤且仍有更多行时再扩大到 200 行。
+            rows = []
+            if db is not None:
+                first_batch, raw_count = _listing_rows_with_raw_count(db, 16)
+                rows = [row for row in first_batch if not _auto_resume_denied_source(row)]
+                if not rows and raw_count >= 16:
+                    fallback_batch, _ = _listing_rows_with_raw_count(db, 200)
+                    rows = [row for row in fallback_batch if not _auto_resume_denied_source(row)]
             for row in rows[:1]:
                 return _ok(rid, {"session_id": row.get("id"), "title": row.get("title") or "",
                                  "started_at": row.get("started_at") or 0, "source": row.get("source") or ""})
@@ -640,6 +663,7 @@ class _Resume:
     to close (handler ``finally``) until handed to the hydration worker or the agent."""
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
+    include_tool_results = False
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -653,6 +677,7 @@ class _Resume:
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
         # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
         self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
+        self.include_tool_results = _flag(params, "include_tool_results")
 
     def mint(self, prompts: bool = True) -> tuple:
         """``(runtime sid, source, cwd)`` for the live record this resume registers (+ gateway prompts on)."""
@@ -718,20 +743,36 @@ class _Resume:
         return self.db.get_messages_as_conversation(self.target, repair_alternation=repair, include_row_ids=True)
 
     def messages(self, display: list) -> list:
-        return [] if self.omit_messages else _history_to_messages(
-            display, profile_home=self.profile_home, image_urls=self.inline_images)
+        return self.messages_with_meta(display)[0]
+
+    def messages_with_meta(self, display: list) -> tuple[list, bool, bool]:
+        if self.omit_messages:
+            return [], False, False
+        return _history_to_messages_with_meta(
+            display,
+            profile_home=self.profile_home,
+            image_urls=self.inline_images,
+            include_tool_results=self.include_tool_results,
+        )
 
     def read_history(self) -> tuple:
-        """One lineage SELECT, two projections: model-fed copy alternation-repaired (healed once
-        here instead of every turn's pre-request repair), display copy verbatim."""
+        """单次读取谱系并同时缓存祖先展示前缀，避免恢复压缩会话时二次全量查询数据库。"""
         self.db.reopen_session(self.target)
         if self.omit_messages:
+            self._cached_ancestor_prefix = []
             return self.child_history(repair=True), []
-        return self.db.get_resume_conversations(self.target)
+        raw, display, prefix = _read_resume_lineage_with_prefix(self.db, self.target)
+        self._cached_ancestor_prefix = prefix
+        return raw, display
 
     def display_prefix(self) -> list:
-        """Ancestor display rows (model-fed history drops a dangling tool-call tail — display keeps it)."""
-        return [] if self.omit_messages else self.db.get_ancestor_display_prefix(self.target)
+        """返回祖先展示前缀；若 read_history 已单次算出则直接复用。"""
+        if self.omit_messages:
+            return []
+        cached = getattr(self, "_cached_ancestor_prefix", None)
+        if cached is not None:
+            return cached
+        return self.db.get_ancestor_display_prefix(self.target)
 
 
 def _find_live_unpersisted(needle: str, home) -> str:
@@ -758,16 +799,23 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
                 _rebind_live_transport(live_sid, live, transport)
         else:
             _cancel_ws_orphan_reap(live_sid)
-    messages = ctx.messages(live.get("history") or [])  # count the wire, as every other resume path does
+    messages, tool_complete, budget_omitted = ctx.messages_with_meta(live.get("history") or [])
     # The chat's own pick, not the profile default: a warm reattach that reported `_resolve_model()` flipped the
     # Desktop picker on every reload while the session was still live, and back once it had been dropped.
     model, provider = _live_session_identity(live)
-    return _ok(ctx.rid, _attach_todo_state({
+    payload = {
         "session_id": live_sid, "stored_session_id": str(live.get("session_key") or ""),
         "message_count": len(messages), "messages": messages,
         "info": {"model": model, "provider": provider, "lazy": True,
                  "desktop_contract": DESKTOP_BACKEND_CONTRACT,
-                 "profile_name": profile_name_for_home(live.get("profile_home")) or _response_profile_name(ctx.profile)}}, live))
+                 "profile_name": profile_name_for_home(live.get("profile_home")) or _response_profile_name(ctx.profile)},
+    }
+    if budget_omitted:
+        payload["messages_omitted"] = True
+    if ctx.include_tool_results:
+        payload["tool_results_complete"] = bool(not ctx.omit_messages and not budget_omitted and tool_complete)
+    attached = _attach_todo_state(payload, live)
+    return _ok(ctx.rid, _cap_resume_payload_wire_bytes(attached, include_tool_results=ctx.include_tool_results))
 
 
 def _resume_adopt_stranded(ctx: _Resume) -> None:
@@ -904,11 +952,13 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
     payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
                                     transport=current_transport() or _stdio_transport,
-                                    inline_images=ctx.inline_images)
+                                    inline_images=ctx.inline_images,
+                                    include_tool_results=ctx.include_tool_results)
     payload["resumed"] = ctx.target
     if ctx.defer_history:
         payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
-                       message_count=int(session.get("resume_message_count") or payload["message_count"]))
+                       message_count=int(session.get("resume_message_count") or payload["message_count"]),
+                       **({"tool_results_complete": False} if ctx.include_tool_results else {}))
     # A lazy watch session never owns a run loop — overlay the child-run registry.
     if session.get("agent") is None and _child_run_active(ctx.target, ctx.profile_home):
         payload.update(running=True, status="streaming")
@@ -921,17 +971,28 @@ def _resume_response(
     status: str = "idle", hydrating: bool | None = None, started_at=None, auto_continue=None,
 ) -> dict:
     """Common resume payload; omit_messages counts ``count_source`` (client still learns the stored size)."""
+    tool_complete = False
+    budget_omitted = False
     if messages is None:
-        messages = ctx.messages(display)
+        messages, tool_complete, budget_omitted = ctx.messages_with_meta(display)
+    elif ctx.include_tool_results and not ctx.omit_messages and not hydrating:
+        tool_complete = not any(
+            isinstance(r, dict) and r.get("role") == "tool" and r.get("content_omitted") for r in messages
+        )
     if message_count is None:
-        message_count = len(count_source) if ctx.omit_messages else len(messages)
+        message_count = len(count_source) if (ctx.omit_messages or budget_omitted) and count_source is not None else (
+            len(count_source) if ctx.omit_messages else len(messages)
+        )
     payload = {"session_id": sid, "resumed": ctx.target, "message_count": message_count, "messages": messages,
-               **({"messages_omitted": ctx.omit_messages} if hydrating is None else {"hydrating": hydrating}),
+               **({"messages_omitted": bool(ctx.omit_messages or budget_omitted)} if hydrating is None else {"hydrating": hydrating}),
+               **({"tool_results_complete": bool(not ctx.omit_messages and not hydrating and not budget_omitted and tool_complete)}
+                  if ctx.include_tool_results else {}),
                "info": info, "inflight": None, "running": running, "session_key": ctx.target,
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
         payload["auto_continue"] = auto_continue
-    return _ok(ctx.rid, _attach_todo_state(payload, record))
+    attached = _attach_todo_state(payload, record)
+    return _ok(ctx.rid, _cap_resume_payload_wire_bytes(attached, include_tool_results=ctx.include_tool_results))
 
 
 def _resume_lazy(ctx: _Resume) -> dict:

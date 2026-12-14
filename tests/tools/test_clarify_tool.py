@@ -384,3 +384,125 @@ class TestRegistryBatchPassThrough:
         ))
         assert seen["questions"][0]["question"] == "Go?"
         assert result["responses"][0]["user_response"] == "yes"
+
+
+class TestClarifyStructuredChoicesCompat:
+    """回归守卫：兼容主流模型常传的 {label, description} 选项对象与 options/multiSelect 别名。"""
+
+    def test_online_qwen_and_gemini_label_description_objects(self):
+        seen = []
+
+        def cb(questions):
+            seen.extend(questions)
+            return _reply({"q0": questions[0]["choices"][0], "q1": questions[1]["choices"][1]})
+
+        payload = [
+            {
+                "header": "第1项锁定",
+                "question": "第 1 项题材类型：「穿越 + 修仙 + 带货系统」，是否确认锁定？",
+                "choices": [
+                    {
+                        "label": "确认，锁定这一项",
+                        "description": "题材类型按「穿越+修仙+带货系统」写入规格与正典，接着问第2项卖点/爽点",
+                    },
+                    {
+                        "label": "方向对，细节我要改",
+                        "description": "选题材方向对，但表述要改",
+                    },
+                ],
+            },
+            {
+                "question": "男主「处理掉系统」的处理对象，本书按哪个口径定？",
+                "choices": [
+                    {
+                        "label": "A：处理对象=原书剧情惯性，全书仍无系统",
+                        "description": "推荐。男主追查她身份时拼出一条规律",
+                    },
+                    {
+                        "label": "B：真的给女主加一个系统",
+                        "description": "爽点最直白，但推翻已锁定规则",
+                    },
+                ],
+                "multi_select": False,
+            },
+        ]
+        result = _ask(cb, payload)
+        assert "error" not in result
+        assert seen[0]["choices_offered"] == [
+            "确认，锁定这一项：题材类型按「穿越+修仙+带货系统」写入规格与正典，接着问第2项卖点/爽点",
+            "方向对，细节我要改：选题材方向对，但表述要改",
+        ]
+        assert seen[0]["choices"][0].endswith("(Recommended)")
+        assert result["responses"][0]["user_response"] == (
+            "确认，锁定这一项：题材类型按「穿越+修仙+带货系统」写入规格与正典，接着问第2项卖点/爽点"
+        )
+        assert result["responses"][1]["user_response"] == (
+            "B：真的给女主加一个系统：爽点最直白，但推翻已锁定规则"
+        )
+
+    def test_english_object_choices_and_field_aliases(self):
+        seen = {}
+
+        def cb(questions):
+            seen["q"] = questions[0]
+            return _reply({"q0": [questions[0]["choices"][0]]})
+
+        result = _ask(cb, [{
+            "prompt": "Select deployment target",
+            "options": [
+                {"title": "Staging", "detail": "Safe isolated verification"},
+                {"text": "Production"},
+            ],
+            "multiSelect": True,
+        }])
+        assert "error" not in result
+        assert seen["q"]["question"] == "Select deployment target"
+        assert seen["q"]["multi_select"] is True
+        assert seen["q"]["choices_offered"] == [
+            "Staging — Safe isolated verification",
+            "Production",
+        ]
+        assert result["responses"][0]["user_response"] == ["Staging — Safe isolated verification"]
+
+    def test_options_string_array_and_is_multi_select_contract(self):
+        """守卫 options 纯字符串数组与 is_multi_select 布尔入参契约。"""
+        seen = []
+
+        def cb(questions):
+            seen.extend(questions)
+            return _reply({
+                "q0": [questions[0]["choices"][0], questions[0]["choices"][1]],
+                "q1": questions[1]["choices"][1],
+            })
+
+        result = _ask(cb, [
+            {
+                "question": "选择要纳入大纲的冲突线索",
+                "options": ["真假千金身份反转", "家族秘宝争夺", "师门追杀危机"],
+                "is_multi_select": True,
+            },
+            {
+                "question": "确定叙事视角",
+                "options": ["女主第一人称", "第三人称有限视角"],
+                "is_multi_select": False,
+            },
+        ])
+        assert "error" not in result
+        assert seen[0]["multi_select"] is True
+        assert seen[0]["choices_offered"] == ["真假千金身份反转", "家族秘宝争夺", "师门追杀危机"]
+        assert seen[0]["choices"][0] == "真假千金身份反转 (Recommended)"
+        assert result["responses"][0]["user_response"] == ["真假千金身份反转", "家族秘宝争夺"]
+        assert seen[1]["multi_select"] is False
+        assert seen[1]["choices_offered"] == ["女主第一人称", "第三人称有限视角"]
+        assert result["responses"][1]["user_response"] == "第三人称有限视角"
+
+    def test_invalid_choice_objects_still_rejected(self):
+        for bad_choices in ([{}], [{"id": 1}], [123]):
+            result = _ask(lambda questions: _reply({}), [{"question": "Pick?", "choices": bad_choices}])
+            assert "error" in result and "must be a list of strings" in result["error"]
+
+        blank_obj = _ask(
+            lambda questions: _reply({}),
+            [{"question": "Pick?", "choices": [{"label": "   ", "description": "ignored"}]}],
+        )
+        assert "error" in blank_obj and "blank" in blank_obj["error"]

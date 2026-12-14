@@ -30,6 +30,15 @@ class _Reply(NamedTuple):
 
 
 _LATEST: dict[tuple[str, str], _Reply] = {}
+# 同会话最近一条已流式展示给用户但尚未成功保存的稿件正文（仅在有效正文时写入，真实入库后立刻清空）。
+_UNSAVED_REPLY: dict[tuple[str, str], _Reply] = {}
+# 记录每次响应是否输出了非空文本（不会被同响应第一次消费 _LATEST 清掉，防同响应并发二次保存误触发空回复回退）。
+_RESPONSE_HAS_TEXT: dict[tuple[str, str], tuple[str, str, bool]] = {}
+# 正在执行工具调用的活动会话引用计数，避免其文本证据被其他会话逐出。
+_ACTIVE_EVIDENCE: dict[tuple[str, str], int] = {}
+# fail-closed 请求生命周期令牌：仅在一次非截断的 post_api_request 正常落位时授予，下一次 pre_api_request 消费；
+# 若中间发生工具截断重试/长度重试跳过 post_api_request（即便被大量并发会话冲刷），令牌缺失即立即作废旧待承接稿与核验稿。
+_CLEAN_AFTER_REQUEST: dict[tuple[str, str], str] = {}
 _USED: dict[tuple[str, str], str] = {}  # 工具执行后钩子拿到的是原始参数，用这里取实际保存的正文
 _USED_TURN: dict[tuple[str, str], str] = {}  # _USED 所属轮次：OA6.1 提交只沿用本轮刚保存的正文
 _NAMES: dict[tuple[str, str], str] = {}  # 本会话上一次从回复保存的稿件名称，局部返修合并后沿用
@@ -57,6 +66,37 @@ _WORK_VOICE = re.compile(r"[我你您]|请(?:确认|选择|回复|告知|审阅|
 # 分析稿本身可以没有结构，只拦“已启动、正在分析、待结果返回后”这类进度播报。
 _PROGRESS = re.compile(r"已(?:启动|派发|开始)|正在(?:并行|核对|分析|梳理|整理|处理|读取|撰写|生成|写)"
                        r"|待.{0,20}(?:返回|完成|回传)后|(?:结果|分析)(?:返回|完成|回传)后|稍后")
+# 截断、被内容过滤或异常中止的响应绝不能作为可承接的完整稿件写入待保存缓存。
+_INCOMPLETE_FINISH_REASONS = frozenset({
+    "length", "max_tokens", "cancelled", "interrupted", "abort",
+    "error", "agent_error", "failed", "content_filter", "incomplete",
+})
+_NAMED_UNIT_RANGE = re.compile(
+    r"第\s*([0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})\s*"
+    r"(?:([集章回])(?:\s*[—–\-~至到]\s*第?\s*([0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})\s*\2)?|"
+    r"[—–\-~至到]\s*第?\s*([0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})\s*([集章回]))"
+)
+_NAMED_EP_CODE = re.compile(r"(?i)\bEP\s*(\d{1,4})(?:\s*[—–\-~]\s*(?:EP\s*)?(\d{1,4}))?\b")
+_CANDIDATE_HEADING_UNIT = re.compile(
+    r"(?m)^[\t ]*(?:(?:[-+*]|\d+[.)、])\s+)?[\t >*+\-#【]*(?:《[^》\n]+》[ \t]*)?(?:"
+    r"第[ \t]*([0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})[ \t]*([集章回])"
+    r"(?:(?:分集大纲|大纲|细纲|正文|剧本|梗概)(?=[ \t*#：:·—\-（(《【】]|$)|(?=[ \t*#：:·—\-（(《【】]|$))"
+    r"|(?:EP|Ep|ep)[ \t]*(\d{1,4})(?=[ \t*#：:·—\-（(《【】]|$))"
+    r"([^\n]*)$"
+)
+_INLINE_HEADING_SEP = re.compile(r"^[\t *#】]*(?:[：:]|—{1,2}|-{1,2})[\t ]*(.+)$")
+# 仅在整段正文完全由状态/进度占位句构成时拦截（fullmatch），绝不对真实叙事正文中的任意子串（如“我正在整理亡父留下的旧信”）误判。
+_SECTION_STATUS_PLACEHOLDER = re.compile(
+    r"^(?:(?:本集|该集|本章|该章|第[0-9〇零一二三四五六七八九十百千两]+[集章回])?"
+    r"(?:正文|大纲|细纲|剧本|稿件|初稿|内容|部分)?"
+    r"(?:已经?|暂未|尚未|正在|待|稍后|接下来|随后|待会|先)"
+    r"(?:核对|核验|完成|保存|提交|启动|派发|跳过|略过|整理|生成|撰写|补齐|补充|完善|修改|继续|发送|写出|给出|写|等待|回传|返回)"
+    r"(?:完整(?:内容|正文|稿件)|正文|内容|稿件|完成|完毕|通过|中|保存|提交|补齐|补充|继续)?)"
+    r"(?:[，,、；; ]*(?:并|且|再|先|稍后|接下来|随后|待会|暂未|尚未|正在|待|已经?)?"
+    r"(?:核对|核验|完成|保存|提交|补齐|补充|完善|继续|发送|写出|给出|生成|撰写|修改|处理|等待|回传|返回)"
+    r"(?:完整(?:内容|正文|稿件)|正文|内容|稿件|完成|完毕|通过|保存|提交)?)*"
+    r"[。！!….\s]*$"
+)
 
 
 def _text(content) -> str:
@@ -87,8 +127,259 @@ def _commentary(message) -> list[str]:
     return parts
 
 
-def post_api_request(*, session_id="", assistant_message=None, api_request_id="", turn_id="", **_kwargs):
-    """每次响应都覆盖记录，没写正文就记空，旧回复不会留到下一次保存。"""
+def _is_incomplete_finish(finish_reason, assistant_message, response) -> bool:
+    """判断本次模型响应是否因截断、过滤或错误而未正常结束。"""
+    candidates = [finish_reason]
+    if isinstance(assistant_message, dict):
+        candidates.append(assistant_message.get("finish_reason"))
+    elif assistant_message is not None:
+        candidates.append(getattr(assistant_message, "finish_reason", None))
+    if isinstance(response, dict):
+        candidates.append(response.get("finish_reason"))
+        if str(response.get("status") or "").strip().lower() == "incomplete":
+            return True
+    for value in candidates:
+        if isinstance(value, str) and value.strip().lower() in _INCOMPLETE_FINISH_REASONS:
+            return True
+    return False
+
+
+def _named_unit_numbers(name: str | None) -> set[tuple[str, int]]:
+    """提取目标稿件名称中明确指定的集/章/回编号集合。"""
+    if not isinstance(name, str) or not name.strip():
+        return set()
+    from .requirement_checks import _number
+    units: set[tuple[str, int]] = set()
+    for match in _NAMED_UNIT_RANGE.finditer(name):
+        start_num = _number(match[1])
+        unit = match[2] or match[5]
+        end_raw = match[3] or match[4]
+        end_num = _number(end_raw) if end_raw else start_num
+        if start_num is None or end_num is None or not unit:
+            continue
+        low, high = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+        if high - low <= 200:
+            for n in range(low, high + 1):
+                units.add((unit, n))
+        else:
+            units.add((unit, low))
+            units.add((unit, high))
+    for match in _NAMED_EP_CODE.finditer(name):
+        start_num = int(match[1])
+        end_num = int(match[2]) if match[2] else start_num
+        low, high = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+        if high - low <= 200:
+            for n in range(low, high + 1):
+                units.add(("集", n))
+    return units
+
+
+_CLAUSE_SPLIT = re.compile(r"[。！？!?；;\n]+")
+_EPISODE_MARKER_LINE = re.compile(
+    r"^[\t ]*(?:(?:[-+*]|\d+[.)、])\s+)?[\t >*+\-#【]*(?:《[^》\n]+》[ \t]*)?"
+    r"第[ \t]*(?:[0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})[ \t]*集"
+    r"(?:[\t ]*[*#】]+)?"
+)
+
+
+def _is_section_status_placeholder(text: str) -> bool:
+    """逐句判定：仅当整段正文（含句号/分号/换行分隔的每一非空分句）完全由状态/进度占位句构成时返回 True。"""
+    compact = _compact(text)
+    if len(compact) >= 80:
+        return False
+    clauses = [_compact(part) for part in _CLAUSE_SPLIT.split(text) if _compact(part)]
+    return bool(clauses) and all(_SECTION_STATUS_PLACEHOLDER.fullmatch(clause) for clause in clauses)
+
+
+def _episode_row_inline_tail(row_text: str) -> str:
+    """提取 _episodes 命中标题行在“第X集”之后的同行尾段，供无句末标点且不超过 40 字的单行大纲走冒号/破折号正文判定。"""
+    from .manuscript_text import visible_manuscript
+
+    visible, _ = visible_manuscript(str(row_text or "").replace("\r\n", "\n").replace("\r", "\n"))
+    first_line = visible.lstrip().splitlines()[0] if visible.strip() else ""
+    matched = _EPISODE_MARKER_LINE.match(first_line)
+    return first_line[matched.end():] if matched else ""
+
+
+def _has_real_section_body(body: str, tail: str = "") -> bool:
+    """判断某个集/章标题下是否确有实际正文（排除空壳与纯进度占位句，不误伤真实叙事正文）。"""
+    cleaned_body = body.strip()
+    if cleaned_body:
+        return len(_compact(cleaned_body)) >= 20 and not _is_section_status_placeholder(cleaned_body)
+    # 兼容单行分集大纲（如“- **第1集**：三年前林晚被陷害入狱，出狱后拿到账本追查真相。”）
+    if tail:
+        sep = _INLINE_HEADING_SEP.match(tail)
+        if sep:
+            inline = sep[1].strip()
+            return len(_compact(inline)) >= 20 and not _is_section_status_placeholder(inline)
+    return False
+
+
+def _candidate_heading_units(text: str, *, first_line_only: bool = False) -> set[tuple[str, int]] | None:
+    """与保存侧 agent_documents._name_for_episodes 复用同一套 _episodes 解析口径；若任一标题缺少真实正文返回 None 以整份拒接。"""
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    from .manuscript_text import visible_manuscript
+    from .requirement_checks import _episodes, _number
+
+    visible, _ = visible_manuscript(text.replace("\r\n", "\n").replace("\r", "\n"))
+    source = visible.lstrip()
+    units: set[tuple[str, int]] = set()
+    if not first_line_only:
+        # 先按保存侧同一套 _episodes 核验全部“集”标题（涵盖有序列表“2. 第2集”、HTML 包装等），消除任何口径分歧。
+        for row in _episodes(text):
+            ep_num = row.get("episode_number")
+            if not isinstance(ep_num, int):
+                continue
+            if not _has_real_section_body(row.get("body") or "", _episode_row_inline_tail(row.get("text") or "")):
+                return None
+            units.add(("集", ep_num))
+    matches = list(_CANDIDATE_HEADING_UNIT.finditer(source))
+    if first_line_only:
+        if not matches or matches[0].start() != 0:
+            return set()
+        matches = [matches[0]]
+    for idx, match in enumerate(matches):
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(source)
+        section_body = source[match.end():next_start]
+        if match[3]:
+            unit_key = ("集", int(match[3]))
+        else:
+            num = _number(match[1])
+            if num is None or not match[2]:
+                continue
+            unit_key = (match[2], num)
+        if not first_line_only and unit_key in units:
+            continue
+        if not _has_real_section_body(section_body, match[4] or ""):
+            return None
+        units.add(unit_key)
+    return units
+
+
+def _target_matches(name: str | None, candidate: str, *, episode_outline: bool = False) -> bool:
+    """校验待承接正文是否与本次目标稿件名严格一致，避免第1集顶替第2集、第1–3集承接为第2–3集或夹带空壳集标题入库。"""
+    if episode_outline:
+        if not isinstance(name, str) or not name.strip():
+            return False
+        cand_units = _candidate_heading_units(candidate, first_line_only=True)
+        if not cand_units:
+            return False
+        target_units = _named_unit_numbers(name)
+        return (cand_units == target_units) if target_units else True
+    cand_units = _candidate_heading_units(candidate)
+    if cand_units is None:
+        return False
+    target_units = _named_unit_numbers(name)
+    if not target_units:
+        return True
+    if not cand_units:
+        return False
+    return cand_units == target_units
+
+
+def _was_persisted(data) -> bool:
+    """仅确认本次提交的正文真实写入库时返回 True；保留旧稿回执（retained=True / saved=False）不算本次入库。"""
+    if not isinstance(data, dict):
+        return False
+    if data.get("retained") is True or data.get("saved") is False:
+        return False
+    if not (isinstance(data.get("document"), dict) and data["document"].get("id")):
+        return False
+    return data.get("saved") is True or data.get("ok") is True
+
+
+def _history_shows_truncation_recovery(conversation_history) -> bool:
+    """检查当前轮次最近一次回复是否处于截断续写恢复态；一旦其后已有正常完成的 assistant 回复即止步。"""
+    if not isinstance(conversation_history, list):
+        return False
+    for msg in reversed(conversation_history):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("_length_continuation_nudge") or msg.get("_length_continuation_fragment"):
+            return True
+        role = msg.get("role")
+        if role == "assistant":
+            reason = str(msg.get("finish_reason") or "").strip().lower()
+            if reason in _INCOMPLETE_FINISH_REASONS:
+                return True
+            # 截断恢复之后已经产生了一条完整结束的 assistant 回复，不再被更早的续写提示误伤。
+            break
+        elif role == "user":
+            # 遇到非系统续写提示的真实用户输入即止步，只检查当前轮次尾部。
+            break
+    return False
+
+
+def _bounded_put(store: dict, key, value, limit: int = 512, *, protected: dict | set | None = None) -> None:
+    store.pop(key, None)
+    store[key] = value
+    if len(store) <= limit:
+        return
+    for candidate in list(store):
+        if candidate == key or (protected and candidate in protected):
+            continue
+        store.pop(candidate, None)
+        if len(store) <= limit:
+            break
+
+
+def _protected_cache_keys() -> set[tuple[str, str]]:
+    """保护仍在工具执行或持有未保存/已核验稿件的会话键不被 LRU 逐出。"""
+    return set(_ACTIVE_EVIDENCE) | set(_UNSAVED_REPLY) | set(_CHECKED)
+
+
+def pre_api_request(*, session_id="", api_request_id="", turn_id="", conversation_history=None, **_kwargs):
+    """消费上一跳正常完成令牌；若上一跳因截断/工具截断重试/过滤跳过 post_api_request（令牌缺失）或尾部处于截断恢复态，立即作废旧待承接正文与核验稿。"""
+    if not session_id:
+        return
+    key = (hermes_home_key(), session_id)
+    truncated_tail = _history_shows_truncation_recovery(conversation_history)
+    with _LOCK:
+        # fail-closed：仅当上一跳确实走完非截断 post_api_request 并授予了完成令牌时，才允许保留待承接正文/核验稿。
+        clean_prev = _CLEAN_AFTER_REQUEST.pop(key, None) is not None
+        if (not clean_prev) or truncated_tail:
+            _UNSAVED_REPLY.pop(key, None)
+            _CHECKED.pop(key, None)
+            _LATEST.pop(key, None)
+            _RESPONSE_HAS_TEXT.pop(key, None)
+
+
+def on_session_end(*, session_id="", **_kwargs):
+    """轮次结束时核对上一跳是否正常落位 post_api_request；未正常收尾则作废待承接正文与核验稿，正常收尾保留完成令牌供下轮显式授权保存。"""
+    if not session_id:
+        return
+    key = (hermes_home_key(), session_id)
+    with _LOCK:
+        if key not in _CLEAN_AFTER_REQUEST:
+            _UNSAVED_REPLY.pop(key, None)
+            _CHECKED.pop(key, None)
+            _LATEST.pop(key, None)
+            _RESPONSE_HAS_TEXT.pop(key, None)
+
+
+def _response_is_confirmed_empty(session_id: str, api_request_id: str = "", turn_id: str = "") -> bool:
+    """仅当至少提供一个非空标识（api_request_id 或 turn_id）且明确命中该响应“无文本输出”记录时才返回 True；其余一律 fail-closed 返回 False。"""
+    if not api_request_id and not turn_id:
+        return False
+    key = (hermes_home_key(), session_id)
+    with _LOCK:
+        entry = _RESPONSE_HAS_TEXT.get(key)
+    if not entry:
+        return False
+    rec_req, rec_turn, has_text = entry
+    if api_request_id:
+        if not rec_req or rec_req != api_request_id:
+            return False
+    else:
+        if not rec_turn or rec_turn != turn_id:
+            return False
+    return not has_text
+
+
+def post_api_request(*, session_id="", assistant_message=None, api_request_id="", turn_id="",
+                     finish_reason="", response=None, **_kwargs):
+    """每次响应都覆盖记录，没写正文就记空，旧回复不会留到下一次保存；截断响应绝不进入待保存缓存并作废同轮核验稿。"""
     if not session_id:
         return
     content = _text(assistant_message.get("content") if isinstance(assistant_message, dict)
@@ -96,8 +387,61 @@ def post_api_request(*, session_id="", assistant_message=None, api_request_id=""
     parts = _commentary(assistant_message)
     if content.strip() and content.strip() not in {part.strip() for part in parts}:
         parts.append(content)
+    combined = "\n\n".join(parts)
+    key = (hermes_home_key(), session_id)
+    req_str = str(api_request_id or "")
+    turn_str = str(turn_id or "")
+    reply = _Reply(req_str, turn_str, combined)
+    incomplete = _is_incomplete_finish(finish_reason, assistant_message, response)
+    cleaned = _manuscript_text(combined)
+    is_manuscript = (not incomplete) and len(cleaned) >= 40 and not work_note(None, cleaned)
     with _LOCK:
-        _LATEST[(hermes_home_key(), session_id)] = _Reply(str(api_request_id or ""), str(turn_id or ""), "\n\n".join(parts))
+        _LATEST[key] = reply
+        _bounded_put(_RESPONSE_HAS_TEXT, key, (req_str, turn_str, bool(combined.strip())),
+                     limit=2048, protected=_protected_cache_keys())
+        if incomplete:
+            _CLEAN_AFTER_REQUEST.pop(key, None)
+            prev_unsaved = _UNSAVED_REPLY.get(key)
+            if prev_unsaved is not None and (not turn_str or prev_unsaved.turn_id == turn_str):
+                _UNSAVED_REPLY.pop(key, None)
+            prev_checked = _CHECKED.get(key)
+            if prev_checked is not None and (not turn_str or prev_checked.get("turn_id") == turn_str):
+                _CHECKED.pop(key, None)
+        else:
+            if is_manuscript:
+                _bounded_put(_UNSAVED_REPLY, key, reply, protected=_ACTIVE_EVIDENCE)
+            _bounded_put(_CLEAN_AFTER_REQUEST, key, req_str or turn_str or "ok",
+                         limit=2048, protected=_protected_cache_keys())
+
+
+def _unsaved_reply_text(session_id: str, turn_id: str, *, novel: bool = False, kind: str | None = None,
+                        target_name: str | None = None, allow_historical: bool = False) -> str:
+    """取出同轮刚完整展示给用户且匹配目标稿件的待保存正文；跨轮仅在用户本轮明确要求保存已展示原稿时放行。"""
+    key = (hermes_home_key(), session_id)
+    with _LOCK:
+        unsaved = _UNSAVED_REPLY.get(key)
+    if not unsaved or not unsaved.text:
+        return ""
+    same_turn = bool(turn_id and unsaved.turn_id and unsaved.turn_id == turn_id)
+    candidate = _extract_manuscript(unsaved.text, novel=novel)
+    if len(candidate) < 40 or work_note(kind, candidate):
+        return ""
+    if not _target_matches(target_name, candidate):
+        return ""
+    if not same_turn:
+        if not allow_historical:
+            return ""
+        from .delivery_authorization import historical_save_allowed
+        if not historical_save_allowed(session_id, candidate):
+            return ""
+    return candidate
+
+
+def _extract_manuscript(text: str, *, novel: bool = False) -> str:
+    if novel:
+        from .agent_delivery import novel_chapter_body
+        return novel_chapter_body(re.sub(r"(?s)<think>.*?</think>", "", text))
+    return _manuscript_text(text)
 
 
 def _same_response(reply: _Reply, api_request_id: str, turn_id: str) -> bool:
@@ -115,9 +459,13 @@ def _reply_text(session_id: str, api_request_id: str = "", turn_id: str = "", *,
     return reply.text if reply and _same_response(reply, api_request_id, turn_id) else ""
 
 
-def manuscript(session_id: str, api_request_id: str = "", turn_id: str = "") -> str:
+def manuscript(session_id: str, api_request_id: str = "", turn_id: str = "", *, novel=False) -> str:
     """取出发出本次工具调用的那次响应中的稿件正文并清空；不是同一次响应就不用。"""
-    return _manuscript_text(_reply_text(session_id, api_request_id, turn_id, consume=True))
+    text = _reply_text(session_id, api_request_id, turn_id, consume=True)
+    if novel:
+        from .agent_delivery import novel_chapter_body
+        return novel_chapter_body(re.sub(r"(?s)<think>.*?</think>", "", text))
+    return _manuscript_text(text)
 
 
 def _manuscript_text(text):
@@ -159,13 +507,25 @@ def _creative(session_id) -> bool:
     return not is_delegated_child_context() and creative_session(session_id)
 
 
+def _is_novel_v12(kind, session_id):
+    from .agent_profiles import active_agent
+    return kind == "novel" and active_agent(session_id) == "novel-1-2"
+
+
 def _content_save(args, next_call, session_id, api_request_id="", turn_id=""):
-    """创作对话中直接用 content 保存用户稿件：正文已在回复里流式写出则照常保存，否则要求先写在回复里。"""
+    """创作对话中直接用 content 保存用户稿件：正文已在本次或同轮未保存回复里流式写出则照常保存，否则要求先写在回复里。"""
     latest = _reply_text(session_id, api_request_id, turn_id, consume=False)
     probe = _compact(args["content"])
+    same_turn_unsaved = ""
+    if turn_id:
+        with _LOCK:
+            unsaved = _UNSAVED_REPLY.get((hermes_home_key(), session_id))
+        if unsaved and unsaved.turn_id == turn_id and unsaved.text:
+            same_turn_unsaved = unsaved.text
+    streamed = bool(probe and (probe in _compact(latest) or (same_turn_unsaved and probe in _compact(same_turn_unsaved))))
     from .delivery_authorization import historical_save_allowed
-    historical = bool(probe and probe not in _compact(latest) and historical_save_allowed(session_id, args["content"]))
-    if not probe or probe not in _compact(latest) and not historical:
+    historical = bool(probe and not streamed and historical_save_allowed(session_id, args["content"]))
+    if not streamed and not historical:
         return json.dumps({"ok": False, "error": _NOT_STREAMED, "blocked_reason": "manuscript_not_streamed",
                            "required_user_action": "在回复中写出完整稿件后，用 from_reply=true 保存。", "retryable": True,
                            "tool": _TOOL}, ensure_ascii=False)
@@ -175,7 +535,8 @@ def _content_save(args, next_call, session_id, api_request_id="", turn_id=""):
         data = json.loads(result) if isinstance(result, str) else None
     except ValueError:
         data = None
-    if isinstance(data, dict) and data.get("ok") is not False:
+    # 正文确实入库（而非保留旧稿回执）后才清草稿并附带提示。
+    if _was_persisted(data):
         _forget_checked(session_id, data)
         data["note"] = "已复用本对话中展示过的原稿保存，无需再次输出全文。" if historical else _DUPLICATE_NOTE
         return json.dumps(data, ensure_ascii=False, indent=2)
@@ -207,40 +568,128 @@ def _submit_from_reply(args, next_call, session_id, api_request_id="", turn_id="
     return next_call({**rest, "data": {**data, "content": content}})
 
 
+def _merge_continuation(session_id: str, content: str) -> tuple[str, str | None]:
+    from .requirement_control import _current
+    from .continuation_context import merge_unfinished_reply
+    try:
+        return merge_unfinished_reply((_current(session_id) or {}).get("contract", {}), content), None
+    except ValueError as exc:
+        return "", json.dumps({"ok": False, "error": str(exc), "blocked_reason": "continuation_scope",
+            "required_user_action": "只续写当前集未完位置之后的正文，保留已经展示的前段。",
+            "retryable": True, "tool": _TOOL}, ensure_ascii=False)
+
+
 def tool_execution(tool_name, args, next_call, *, session_id="", api_request_id="", turn_id="", **_kwargs):
     if tool_name == "drama_submit" and isinstance(args, dict) and args.get("from_reply") is True:
         return _submit_from_reply(args, next_call, session_id, api_request_id, turn_id)
     if tool_name != _TOOL or not isinstance(args, dict):
         return next_call(args)
+    active_key = (hermes_home_key(), session_id) if session_id else None
+    if active_key is not None:
+        with _LOCK:
+            _ACTIVE_EVIDENCE[active_key] = _ACTIVE_EVIDENCE.get(active_key, 0) + 1
+    try:
+        return _tool_execution_document(args, next_call, session_id=session_id,
+                                        api_request_id=api_request_id, turn_id=turn_id)
+    finally:
+        if active_key is not None:
+            with _LOCK:
+                remaining = _ACTIVE_EVIDENCE.get(active_key, 1) - 1
+                if remaining > 0:
+                    _ACTIVE_EVIDENCE[active_key] = remaining
+                else:
+                    _ACTIVE_EVIDENCE.pop(active_key, None)
+
+
+def _tool_execution_document(args, next_call, *, session_id="", api_request_id="", turn_id=""):
+    from .document_evidence import EPISODE_OUTLINE_LENGTH, episode_outline_from_reply, episode_outline_scope_error
+    if args.get(EPISODE_OUTLINE_LENGTH) is True:
+        if args.get("action") != "save" and args.get("from_reply") is not True:
+            return next_call(args)
+        if args.get("action") != "save" or args.get("from_reply") is not True or "content" in args:
+            return json.dumps(episode_outline_scope_error("校验用完整 content，保存用本次回复的 from_reply=true。"),
+                              ensure_ascii=False)
+        # 显式单集保存只看当前流式回复（或明确无文本证据/仅过渡说明时同轮完整展示且集号匹配的待保存回复），绝不拿未展示的 check 草稿或他集顶替。
+        rest = {key: value for key, value in args.items() if key != "from_reply"}
+        raw_outline_reply = _reply_text(session_id, api_request_id, turn_id, consume=True)
+        outline_confirmed_empty = _response_is_confirmed_empty(session_id, api_request_id, turn_id)
+        content = episode_outline_from_reply(raw_outline_reply)
+        hop_has_no_manuscript = (
+            (not raw_outline_reply.strip() and outline_confirmed_empty)
+            or (bool(raw_outline_reply.strip()) and work_note("outline", _manuscript_text(raw_outline_reply)))
+        )
+        if not content and hop_has_no_manuscript and turn_id:
+            with _LOCK:
+                unsaved = _UNSAVED_REPLY.get((hermes_home_key(), session_id))
+            if unsaved and unsaved.turn_id == turn_id and unsaved.text:
+                cand = episode_outline_from_reply(unsaved.text)
+                if cand and _target_matches(rest.get("name"), cand, episode_outline=True):
+                    content = cand
+        return _saved(session_id, next_call(_reply_arguments(rest, session_id, content, turn_id, merge=False)))
     if (args.get("from_reply") is not True and args.get("action") == "save" and args.get("kind") in _USER_KINDS
             and isinstance(args.get("content"), str) and session_id and _creative(session_id)):
         return _content_save(args, next_call, session_id, api_request_id, turn_id)
     if args.get("from_reply") is not True:
         return next_call(args)
     rest = {key: value for key, value in args.items() if key != "from_reply"}
-    content = manuscript(session_id, api_request_id, turn_id) if args.get("action") in {"save", "check"} else ""
-    if content:
-        from .requirement_control import _current
-        from .continuation_context import merge_unfinished_reply
-        try:
-            content = merge_unfinished_reply((_current(session_id) or {}).get("contract", {}), content)
-        except ValueError as exc:
-            return json.dumps({"ok": False, "error": str(exc), "blocked_reason": "continuation_scope",
-                "required_user_action": "只续写当前集未完位置之后的正文，保留已经展示的前段。",
-                "retryable": True, "tool": _TOOL}, ensure_ascii=False)
+    novel = _is_novel_v12(rest.get("kind"), session_id)
+    raw_reply = _reply_text(session_id, api_request_id, turn_id, consume=True) if args.get("action") in {"save", "check"} else ""
+    confirmed_empty_response = (
+        _response_is_confirmed_empty(session_id, api_request_id, turn_id)
+        if args.get("action") in {"save", "check"} else False
+    )
+    content = _extract_manuscript(raw_reply, novel=novel) if raw_reply else ""
+    inline_fallback_used = False
+    continuation_checked = False
+    # 本跳写出的非工作说明文本（含短尾续写或跨集内容）先过续写守卫，避免短尾续写未拼接就被误判过短，也避免跨集内容被绕过。
+    if content and not work_note(None, content):
+        content, err = _merge_continuation(session_id, content)
+        if err:
+            return err
+        continuation_checked = True
     if len(content) < 40 or work_note(rest.get("kind"), content):
         if args.get("action") == "save":
-            checked = take_checked(session_id, turn_id, rest.get("name"))
+            # 必须拥有明确的无文本证据（fail-closed）才视作空回复：证据缺失、被逐出或同响应已有文本时一律不视为空回复。
+            hop_empty_response = (not raw_reply.strip()) and confirmed_empty_response
+            hop_work_note_only = bool(raw_reply.strip()) and work_note(rest.get("kind"), _manuscript_text(raw_reply))
+            # 先只读取不提前移除 _CHECKED，并核对本跳无新正文且目标稿名集号一致；仅在真实入库后由 _forget_checked 消费。
+            checked = (take_checked(session_id, turn_id, rest.get("name"), consume=False)
+                       if (hop_empty_response or hop_work_note_only) else None)
             if checked:
-                # 本轮刚核验过的正文：直接保存这一份，不要求模型把全文再写一遍（核验时已合并过返修集）。
                 arguments = _reply_arguments({**rest, "kind": rest.get("kind") or checked["kind"], "name": checked["name"]},
                                              session_id, checked["content"], turn_id, merge=False)
                 return _saved(session_id, next_call(arguments))
-            return json.dumps({"ok": False, "error": _NOT_IN_REPLY, "blocked_reason": "manuscript_not_streamed",
-                               "required_user_action": _NOT_IN_REPLY_ACTION, "retryable": True, "tool": _TOOL},
-                              ensure_ascii=False)
-        # check 可改用 document_id 核验已保存稿件；中间件自身抛错会被跳过，交给业务处理器说明。
-        return next_call(rest)
+            reused = (_unsaved_reply_text(session_id, turn_id, novel=novel, kind=rest.get("kind"),
+                                          target_name=rest.get("name"), allow_historical=True)
+                      if (hop_empty_response or hop_work_note_only) else "")
+            if reused:
+                content, err = _merge_continuation(session_id, reused)
+                if err:
+                    return err
+                continuation_checked = True
+            elif hop_empty_response and isinstance(rest.get("content"), str) and rest["content"].strip():
+                # 仅在本跳响应确实零文本输出、且模型按 from_reply=true 将完整稿件写在 content 参数时承接，
+                # 同样必须经续写守卫校验后再进入保存。
+                extracted_inline = _extract_manuscript(rest["content"], novel=novel)
+                if len(extracted_inline) >= 40 and not work_note(rest.get("kind"), extracted_inline):
+                    content, err = _merge_continuation(session_id, extracted_inline)
+                    if err:
+                        return err
+                    continuation_checked = True
+                    inline_fallback_used = True
+            if len(content) < 40 or work_note(rest.get("kind"), content):
+                from .agent_delivery import NOVEL_CHAPTER_REQUIRED
+                return json.dumps({"ok": False, "error": NOVEL_CHAPTER_REQUIRED if novel else _NOT_IN_REPLY,
+                                   "blocked_reason": "manuscript_not_streamed", "required_user_action": _NOT_IN_REPLY_ACTION,
+                                   "retryable": True, "tool": _TOOL},
+                                  ensure_ascii=False)
+        else:
+            # check 可改用 document_id 核验已保存稿件；中间件自身抛错会被跳过，交给业务处理器说明。
+            return next_call(rest)
+    if not continuation_checked:
+        content, err = _merge_continuation(session_id, content)
+        if err:
+            return err
     arguments = _reply_arguments(rest, session_id, content, turn_id)
     if args.get("action") == "check":
         with _LOCK:
@@ -248,21 +697,33 @@ def tool_execution(tool_name, args, next_call, *, session_id="", api_request_id=
                 "turn_id": turn_id, "content": arguments["content"],
                 "kind": arguments.get("kind") or "script", "name": arguments.get("name") or ""}
         return next_call(arguments)
-    return _saved(session_id, next_call(arguments))
+    saved_result = _saved(session_id, next_call(arguments))
+    if inline_fallback_used and isinstance(saved_result, str):
+        try:
+            payload = json.loads(saved_result)
+        except ValueError:
+            payload = None
+        if _was_persisted(payload):
+            payload.setdefault("note", "已承接工具参数中的正文完成保存；下次请先在回复中流式写出正文再传 from_reply=true，让用户实时看到生成过程。")
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+    return saved_result
 
 
-def take_checked(session_id, turn_id, name=None):
-    """取出本轮核验过、尚未保存的正文；不跨轮，没有稿件名就无法另存。"""
+def take_checked(session_id, turn_id, name=None, *, consume: bool = True):
+    """取出本轮核验过、尚未保存且与目标稿名集号一致的正文；不跨轮，没有稿件名就无法另存。"""
     key = (hermes_home_key(), session_id)
     with _LOCK:
         checked = _CHECKED.get(key)
         if not checked or not turn_id or checked["turn_id"] != turn_id:
             return None
-        name = (name if isinstance(name, str) and name.strip() else "") or checked["name"] or _NAMES.get(key)
-        if not name:
+        resolved_name = (name if isinstance(name, str) and name.strip() else "") or checked["name"] or _NAMES.get(key)
+        if not resolved_name:
             return None
-        del _CHECKED[key]
-    return {**checked, "name": name}
+        if not _target_matches(resolved_name, checked["content"]):
+            return None
+        if consume:
+            del _CHECKED[key]
+    return {**checked, "name": resolved_name}
 
 
 def _saved(session_id, result):
@@ -270,16 +731,18 @@ def _saved(session_id, result):
         data = json.loads(result) if isinstance(result, str) else None
     except ValueError:
         data = None
-    if isinstance(data, dict) and data.get("ok") is not False:
+    if _was_persisted(data):
         _forget_checked(session_id, data)
     return result
 
 
 def _forget_checked(session_id, data):
-    """真正存下稿件后，之前核验过的草稿不再补存。"""
-    if isinstance(data.get("document"), dict) and data["document"].get("id"):
+    """仅确认本次稿件真实入库后，才清空之前核验过的草稿与待承接回复正文；旧稿保留回执不误清。"""
+    if _was_persisted(data):
+        key = (hermes_home_key(), session_id)
         with _LOCK:
-            _CHECKED.pop((hermes_home_key(), session_id), None)
+            _CHECKED.pop(key, None)
+            _UNSAVED_REPLY.pop(key, None)
 
 
 def _reply_arguments(args, session_id, content, turn_id="", *, merge=True):
@@ -333,6 +796,9 @@ def _merge_partial(session_id, kind, content):
 def content_of(args, session_id) -> str | None:
     """工具参数中的正文；from_reply 调用返回宿主实际填入的正文。"""
     if isinstance(args, dict) and isinstance(args.get("content"), str):
+        if _is_novel_v12(args.get("kind"), session_id):
+            from .agent_delivery import novel_chapter_body
+            return novel_chapter_body(args["content"])
         return args["content"]
     if isinstance(args, dict) and args.get("from_reply") is True:
         with _LOCK:

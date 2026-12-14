@@ -2793,6 +2793,91 @@ class _BedrockStream:
         return _with_stream_emitters(self.agent, self._poll)
 
 
+def _outer_loop_will_retry_or_recover(agent, err: Exception) -> bool:
+    """判断外层主循环是否会对该首字前异常执行退避重试、上下文压缩或尚未消耗的单次参数恢复（与 turn_api_error 口径一致）。"""
+    try:
+        from agent.error_classifier import FailoverReason, RETRYABLE_CLIENT_REASONS, classify_api_error
+        from agent.turn_api_error import _is_local_validation_error
+
+        if _is_local_validation_error(err):
+            return False
+        prov = getattr(agent, "provider", None)
+        mdl = getattr(agent, "model", None)
+        burl = getattr(agent, "base_url", None)
+        classified = classify_api_error(
+            err,
+            provider=prov if isinstance(prov, str) else None,
+            model=mdl if isinstance(mdl, str) else None,
+            base_url=burl if isinstance(burl, str) else "",
+        )
+        ctx = getattr(agent, "_active_turn_retry_ctx", None)
+        retry_state = (
+            ctx.get("retry")
+            if isinstance(ctx, dict) and ctx.get("retry") is not None
+            else getattr(agent, "_turn_retry_state", None)
+        )
+        has_fallback_fn = getattr(agent, "_has_pending_fallback", None)
+        has_pending_fallback = bool(
+            callable(has_fallback_fn) and has_fallback_fn() is True
+        )
+
+        # 单次格式/参数恢复项：按外层当前 TurnRetryState 判断是否已用完单次恢复额度。
+        reasoning_spent = (
+            bool(getattr(retry_state, "reasoning_mandatory_retry_attempted", False) is True)
+            if retry_state is not None
+            else (
+                bool(getattr(agent, "_reasoning_disable_rejected", False) is True)
+                or bool(getattr(agent, "_reasoning_effort_rejected", False) is True)
+            )
+        )
+        one_shot_spent = {
+            FailoverReason.reasoning_mandatory: reasoning_spent,
+            FailoverReason.image_too_large: bool(
+                getattr(retry_state, "image_shrink_retry_attempted", False) is True
+            ),
+            FailoverReason.multimodal_tool_content_unsupported: bool(
+                getattr(retry_state, "multimodal_tool_content_retry_attempted", False) is True
+            ),
+            FailoverReason.invalid_encrypted_content: bool(
+                getattr(retry_state, "invalid_encrypted_content_retry_attempted", False) is True
+            ),
+            FailoverReason.thinking_signature: bool(
+                getattr(retry_state, "thinking_sig_retry_attempted", False) is True
+            ),
+            FailoverReason.oauth_long_context_beta_forbidden: bool(
+                getattr(retry_state, "oauth_1m_beta_retry_attempted", False) is True
+            ),
+            FailoverReason.llama_cpp_grammar_pattern: bool(
+                getattr(retry_state, "llama_cpp_grammar_retry_attempted", False) is True
+            ),
+        }
+        if classified.reason in one_shot_spent:
+            return has_pending_fallback if one_shot_spent[classified.reason] else True
+
+        will_retry = bool(
+            classified.retryable
+            or classified.should_compress
+            or classified.reason in RETRYABLE_CLIENT_REASONS
+        )
+        if not will_retry:
+            return False
+
+        # 若外层掌握当前重试计数且本轮退避预算已耗尽（非压缩、无备用接入），最后一次失败按 ERROR 记录。
+        if isinstance(ctx, dict) and not classified.should_compress:
+            rc = ctx.get("retry_count")
+            mr = ctx.get("max_retries")
+            if isinstance(rc, int) and isinstance(mr, int) and rc + 1 >= mr:
+                primary_unspent = (
+                    not bool(getattr(retry_state, "primary_recovery_attempted", False) is True)
+                    and classified.reason in {FailoverReason.timeout, FailoverReason.unknown}
+                )
+                if not has_pending_fallback and not primary_unspent:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 class _StreamingCall(StreamingWaitMonitor):
     """One streaming request on the chat_completions / anthropic_messages wire.
     State shared between the request worker and the poll-loop monitor (heartbeat,
@@ -3709,8 +3794,31 @@ class _StreamingCall(StreamingWaitMonitor):
                 buffer_connect_exhausted_notice(self.agent, e, attempts=max_retries + 1, base_url=self.agent.base_url)
         else:
             self._maybe_disable_streaming(e)
-            logger.exception("Streaming failed before delivery: %s", e)
-            if self._unmask_server_error_with_nonstreaming(e):
+            unmasked = self._unmask_server_error_with_nonstreaming(e)
+            if unmasked and self.result.get("error") is None:
+                return False
+            final_err = (self.result.get("error") if unmasked else None) or e
+            if _outer_loop_will_retry_or_recover(self.agent, final_err):
+                # 首字尚未发出且外层主循环实际会执行退避重试、压缩或单次参数恢复：
+                # 记录 WARNING 避免将后续自动恢复成功的正常对话误记为 ERROR 失败证据；重试耗尽或不可重试时记录 ERROR。
+                if unmasked:
+                    logger.warning(
+                        "Streaming failed before delivery (non-streaming probe surfaced recoverable error): %s",
+                        final_err,
+                    )
+                else:
+                    logger.warning("Streaming failed before delivery (passing to retry loop): %s", final_err)
+                logger.debug("Streaming pre-delivery recoverable traceback", exc_info=final_err)
+            else:
+                if unmasked:
+                    logger.error(
+                        "Streaming failed before delivery (non-streaming probe surfaced error): %s",
+                        final_err,
+                        exc_info=final_err,
+                    )
+                else:
+                    logger.exception("Streaming failed before delivery: %s", final_err)
+            if unmasked:
                 return False
         # Propagate to the main retry loop (credential rotation, fallback, backoff).
         self.result["error"] = e

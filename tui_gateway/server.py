@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from datetime import datetime, timezone  # noqa: F401  (timezone: split modules)
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional  # noqa: F401  (Callable: split modules)
@@ -1021,18 +1022,23 @@ def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     stored conversation id so the upgrade continues it; a cold deferred resume restores the full persisted
     runtime identity (like the eager resume's overrides splat) so the build can't drop the provider. No
     stored runtime, or an unroutable provider → this session's picked model/effort/tier, else the default."""
+    with current.setdefault("agent_build_lock", threading.Lock()):
+        resume_sid = current.get("resume_session_id")
+        resume_overrides = copy.deepcopy(current.get("resume_runtime_overrides"))
+        model_override = copy.deepcopy(current.get("model_override"))
+        reasoning_override = copy.deepcopy(current.get("create_reasoning_override"))
+        tier_override = current.get("create_service_tier_override")
     kw = {"session_db": session_db, "context_cwd_is_launch_artifact": _context_cwd_is_launch_artifact(current),
           "platform_override": _session_source(current), "cwd_override": _session_cwd(current)}
-    if resume_sid := current.get("resume_session_id"):
+    if resume_sid:
         kw["session_id"] = resume_sid
-    resume_overrides = current.get("resume_runtime_overrides")
     if isinstance(resume_overrides, dict) and resume_overrides and _overrides_have_routable_provider(resume_overrides):
         kw.update(resume_overrides)
     else:
-        if override := current.get("model_override"):
-            kw["model_override"] = override
-        kw.update({k: v for k, v in (("reasoning_config_override", current.get("create_reasoning_override")),
-                                     ("service_tier_override", current.get("create_service_tier_override")))
+        if model_override:
+            kw["model_override"] = model_override
+        kw.update({k: v for k, v in (("reasoning_config_override", reasoning_override),
+                                     ("service_tier_override", tier_override))
                    if v is not None})
     return kw
 
@@ -1132,7 +1138,11 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
             session_db.close()
 
 
-def _start_agent_build(sid: str, session: dict) -> None:
+def _start_agent_build(
+    sid: str,
+    session: dict,
+    _prewarm_claim: tuple[int, Any] | None = None,
+) -> None:
     """Start building the real AIAgent for a TUI session, once. Deferred until the first prompt (or any
     command needing the agent) so the composer isn't blocked on tool discovery / model metadata;
     the ready/error event contract is unchanged."""
@@ -1145,6 +1155,14 @@ def _start_agent_build(sid: str, session: dict) -> None:
             str(session.get("session_key") or ""), session.get("profile_home") or None):
         return
     with session.setdefault("agent_build_lock", threading.Lock()):
+        if _prewarm_claim is not None:
+            expected_prewarm_gen, expected_timer = _prewarm_claim
+            if expected_timer is not None and session.get("_prewarm_timer") is expected_timer:
+                session.pop("_prewarm_timer", None)
+            if session.get("_prewarm_gen") != expected_prewarm_gen:
+                return
+        if session.get("_closing") or session.get("_finalized"):
+            return
         if ready.is_set() or session.get("agent_build_started"):
             return
         session["agent_build_started"] = True
@@ -1740,6 +1758,61 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     return config
 
 
+def _persist_deferred_session_runtime(session: dict | None) -> None:
+    """在延迟构建尚未挂接真实 Agent 前，把已切换的模型与思考档位写回已有会话行。"""
+    if not isinstance(session, dict):
+        return
+    session_key = str(session.get("session_key") or "").strip()
+    override = session.get("model_override")
+    if not session_key or not isinstance(override, dict) or not override.get("model"):
+        return
+    db, owns = None, False
+    profile_home = session.get("profile_home")
+    try:
+        if profile_home:
+            from hermes_state_registry import acquire, release_or_close
+            db = acquire(Path(profile_home) / "state.db")
+            owns = True
+        else:
+            db = _get_db()
+        if db is None:
+            return
+        getter = db.get_session_light if hasattr(db, "get_session_light") else db.get_session
+        row = getter(session_key)
+        if not row:
+            return
+        reasoning_cfg = session.get("create_reasoning_override")
+        if reasoning_cfg is None:
+            reasoning_cfg = (session.get("resume_runtime_overrides") or {}).get("reasoning_config_override")
+        proxy_agent = types.SimpleNamespace(
+            model=override.get("model") or "",
+            provider=override.get("provider") or "",
+            base_url=override.get("base_url") or "",
+            api_mode=override.get("api_mode") or "",
+            reasoning_config=reasoning_cfg if isinstance(reasoning_cfg, dict) else None,
+            service_tier=session.get("create_service_tier_override"),
+        )
+        model_config = _runtime_model_config(proxy_agent, _parse_model_config(row.get("model_config")))
+        if isinstance(composer_profile := session.get("composer_override_profile"), dict):
+            model_config["composer_override_profile"] = composer_profile
+        elif "composer_override_profile" in session:
+            model_config.pop("composer_override_profile", None)
+        if (tier_override := session.get("create_service_tier_override")) is not None:
+            model_config["service_tier"] = tier_override or "normal"
+        model = str(override.get("model") or "").strip()
+        if hasattr(db, "update_session_meta"):
+            db.update_session_meta(session_key, json.dumps(model_config), model or None)
+        elif model and hasattr(db, "update_session_model"):
+            db.update_session_model(session_key, model)
+    except Exception:
+        logger.debug("failed to persist deferred session runtime", exc_info=True)
+    finally:
+        if owns and db is not None:
+            with contextlib.suppress(Exception):
+                from hermes_state_registry import release_or_close
+                release_or_close(db)
+
+
 def _persist_live_session_runtime(session: dict | None) -> None:
     """Persist active session runtime so future resumes restore the same footer."""
     live = _live_session_agent_db(session)
@@ -1816,7 +1889,9 @@ def _is_pivot_marker(entry: Any) -> bool:
     return _is_model_switch_marker(entry) or (isinstance(entry, dict) and entry.get("display_kind") == "personality_switch")
 
 
-def _append_model_switch_marker(session: dict | None, *, model: str, provider: str) -> None:
+def _append_model_switch_marker(
+    session: dict | None, *, model: str, provider: str, history_locked: bool = False
+) -> None:
     """Record a real system-history pivot after a live model switch. Only the newest marker is kept (each
     switch strips prior ones, so N switches leave one marker, not N re-sent every API call; self-healing
     across resumes because the next switch collapses whatever a reload brought back).
@@ -1833,7 +1908,8 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     # A user message, not system: strict OpenAI-compatible providers (vLLM, Qwen) reject non-leading system messages.
     # See #48338.
     entry: dict[str, Any] = {"role": "user", "content": marker, "display_kind": "model_switch"}
-    with session.get("history_lock") or contextlib.nullcontext():
+    lock_ctx = contextlib.nullcontext() if history_locked else (session.get("history_lock") or contextlib.nullcontext())
+    with lock_ctx:
         history = session.setdefault("history", [])
         history[:] = [h for h in history if not _is_model_switch_marker(h)]
         history.append(entry)
@@ -1868,16 +1944,38 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         logger.warning("failed to persist model switch marker", exc_info=True)
 
 
+_cfg_write_locks_guard = threading.Lock()
+_cfg_write_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
+
+
+@contextlib.contextmanager
+def _profile_cfg_write_lock(path: Path | None = None):
+    """按目标配置文件路径提供可重入写入锁；活跃或等待中的锁由调用帧强引用保持唯一，空闲后自动回收。"""
+    target = path if path is not None else _active_config_path()
+    try:
+        key = str(Path(target).resolve())
+    except OSError:
+        key = str(target)
+    with _cfg_write_locks_guard:
+        lock = _cfg_write_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _cfg_write_locks[key] = lock
+    with lock:
+        yield
+
+
 def _write_config_key(key_path: str, value):
     # Write-back round-trip: raw read is mandatory — saving the overlaid/expanded view would persist it.
-    cfg = current = _load_cfg_raw()
-    *parents, leaf = key_path.split(".")
-    for key in parents:
-        if not isinstance(current.get(key), dict):
-            current[key] = {}
-        current = current[key]
-    current[leaf] = value
-    _save_cfg(cfg)
+    with _profile_cfg_write_lock():
+        cfg = current = _load_cfg_raw()
+        *parents, leaf = key_path.split(".")
+        for key in parents:
+            if not isinstance(current.get(key), dict):
+                current[key] = {}
+            current = current[key]
+        current[leaf] = value
+        _save_cfg(cfg)
 
 
 _STATUSBAR_MODES = frozenset({"off", "top", "bottom"})
@@ -2349,6 +2447,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
     session_key = str(sess.get("session_key") or getattr(agent, "session_id", "") or "")
     personality = sess.get("personality", _display_cfg().get("personality") or "")
     reasoning_config = getattr(agent, "reasoning_config", None)
+    if reasoning_config is None and isinstance(sess, dict):
+        reasoning_config = sess.get("create_reasoning_override") or (sess.get("resume_runtime_overrides") or {}).get("reasoning_config_override")
     reasoning_effort = ""
     if isinstance(reasoning_config, dict):
         # Disabled must differ from unset ("" = provider default) or the desktop loses "thinking off" after turn 1.
@@ -2368,13 +2468,18 @@ def _session_info(agent, session: dict | None = None) -> dict:
     pending_switch = sess.get("pending_model_switch") or {}
     pending_model = str(pending_switch.get("display_model") or "").strip()
     pending_provider = str(pending_switch.get("display_provider") or "").strip()
-    provider = mirror.get("provider", getattr(agent, "provider", ""))
+    deferred_override = (
+        sess.get("model_override")
+        or (sess.get("resume_runtime_overrides") or {}).get("model_override")
+        or {}
+    ) if agent is None and isinstance(sess, dict) else {}
+    provider = mirror.get("provider", getattr(agent, "provider", "") or deferred_override.get("provider") or (sess.get("resume_runtime_overrides") or {}).get("provider_override") or "")
     if provider == "custom" and "provider" not in mirror and agent is not None:
         # Clients reuse this identity for new chats without carrying the endpoint or key.
         # Broadcast/resume callers need not be bound to this session's profile.
         with _profile_build_scope(sess.get("profile_home") or _hermes_home):
             provider = _runtime_model_config(agent).get("provider", provider)
-    model = pending_model or mirror.get("model", getattr(agent, "model", ""))
+    model = pending_model or mirror.get("model", getattr(agent, "model", "") or deferred_override.get("model") or "")
     # The level the route's entry clamp actually sends (== reasoning_effort when verbatim), so the
     # Desktop can say "ultra sends max on this route" like `/reasoning` does instead of presenting a
     # Hermes-internal step (#61634) as a wire level the route does not have.
@@ -2431,7 +2536,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
         from hermes_cli.config import recommended_update_command
         # Two assignments (not one info.update): if recommended_update_command() raises,
         # update_behind must still be reported, as on main.
-        info["update_behind"] = get_update_result(timeout=0.5)
+        update_wait = 0.0 if os.environ.get("HERMES_SERVE_HEADLESS") == "1" else 0.5
+        info["update_behind"] = get_update_result(timeout=update_wait)
         info["update_command"] = recommended_update_command()
     if live_agent and (warn := _probe_credentials(agent)):
         info["credential_warning"] = warn
@@ -2953,15 +3059,43 @@ def _finalize_superseded_runtimes(stale: list[tuple[str, dict]]) -> None:
             logger.exception("superseded runtime teardown failed sid=%s", old_sid)
 
 
-def _schedule_agent_build(sid: str, delay: float = 0.05) -> None:
-    """Pre-warm a deferred session's agent off the response path (session.create + cold resume; _sess() also builds on demand)."""
+_ORIG_START_AGENT_BUILD = _start_agent_build
 
-    def _run():
-        if (session := _sessions.get(sid)) is not None:
-            _start_agent_build(sid, session)
-    timer = threading.Timer(delay, _run)
-    timer.daemon = True
-    timer.start()
+
+def _schedule_agent_build(sid: str, delay: float | None = None) -> None:
+    """在响应路径之外异步预热会话 Agent；按调度代次与记录身份校验，避免旧定时器误删引用或挂接旧参数。"""
+    if delay is None:
+        delay = 0.25 if os.environ.get("HERMES_SERVE_HEADLESS") == "1" else 0.05
+    with _sessions_lock:
+        session = _sessions.get(sid)
+    if not isinstance(session, dict):
+        return
+    with session.setdefault("agent_build_lock", threading.Lock()):
+        gen = int(session.get("_prewarm_gen") or 0) + 1
+        session["_prewarm_gen"] = gen
+        old_timer = session.pop("_prewarm_timer", None)
+        if old_timer is not None:
+            old_timer.cancel()
+
+        def _run():
+            with _sessions_lock:
+                current = _sessions.get(sid)
+            if current is not session or current.get("_closing") or current.get("_finalized"):
+                return
+            if _start_agent_build is _ORIG_START_AGENT_BUILD:
+                _start_agent_build(sid, current, (gen, timer))
+            else:
+                with current.setdefault("agent_build_lock", threading.Lock()):
+                    if current.get("_prewarm_timer") is timer:
+                        current.pop("_prewarm_timer", None)
+                    if current.get("_prewarm_gen") != gen:
+                        return
+                _start_agent_build(sid, current)
+
+        timer = threading.Timer(delay, _run)
+        timer.daemon = True
+        session["_prewarm_timer"] = timer
+        timer.start()
 
 
 def _load_resume_transcript(db, stored_id: str, *, model_history_only: bool = False) -> tuple[list, list, list]:
@@ -2984,8 +3118,7 @@ def _load_resume_transcript(db, stored_id: str, *, model_history_only: bool = Fa
         except Exception:
             logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
     if prefix_fits:
-        raw_history, display_history = db.get_resume_conversations(stored_id)
-        return raw_history, display_history, db.get_ancestor_display_prefix(stored_id)
+        return _read_resume_lineage_with_prefix(db, stored_id)
     raw_history = db.get_messages_as_conversation(stored_id, repair_alternation=True, include_row_ids=True)
     return raw_history, raw_history, []
 
@@ -3168,7 +3301,8 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
 
 def _live_session_payload(
     sid: str, session: dict, *, cols: int | None = None, touch: bool = False,
-    transport: Transport | None = None, omit_messages: bool = False, inline_images: bool = True) -> dict:
+    transport: Transport | None = None, omit_messages: bool = False, inline_images: bool = True,
+    include_tool_results: bool = False) -> dict:
     with session["history_lock"]:
         if cols is not None:
             session["cols"] = cols
@@ -3190,12 +3324,23 @@ def _live_session_payload(
             history = _live_visible_history(session, db, in_memory_history)
     # message_count follows _resume_response: the stored size when messages are omitted, else the wire count
     # (a hidden seed row is in ``history`` but never on the wire).
-    messages = ([] if omit_messages else
-                _history_to_messages(history, profile_home=session.get("profile_home"), image_urls=inline_images))
+    if omit_messages:
+        messages, tool_complete, budget_omitted = [], False, False
+    else:
+        messages, tool_complete, budget_omitted = _history_to_messages_with_meta(
+            history,
+            profile_home=session.get("profile_home"),
+            image_urls=inline_images,
+            include_tool_results=include_tool_results,
+        )
     payload = {
-        "info": _fallback_session_info(session), "message_count": len(history) if omit_messages else len(messages),
+        "info": _fallback_session_info(session),
+        "message_count": len(history) if (omit_messages or budget_omitted) else len(messages),
         "messages": messages,
-        "messages_omitted": omit_messages, "running": running, "turn_started_at": turn_started_at,
+        "messages_omitted": bool(omit_messages or budget_omitted),
+        **({"tool_results_complete": bool(not omit_messages and not budget_omitted and tool_complete)}
+           if include_tool_results else {}),
+        "running": running, "turn_started_at": turn_started_at,
         "session_id": sid, "session_key": _session_lookup_key(session, fallback=sid),
         "started_at": float(session.get("created_at") or time.time()),
         "status": _session_live_status(sid, session),
@@ -3206,7 +3351,8 @@ def _live_session_payload(
                        ("pending_connection", _pending_connection_request_payload(sid))):
         if value:
             payload[key] = value
-    return _attach_todo_state(payload, session)
+    attached = _attach_todo_state(payload, session)
+    return _cap_resume_payload_wire_bytes(attached, include_tool_results=include_tool_results)
 
 
 def _main_runtime_from_agent(agent) -> dict | None:

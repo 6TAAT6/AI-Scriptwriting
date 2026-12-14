@@ -346,7 +346,20 @@ export class JsonRpcGatewayClient {
   }
 
   close(): void {
+    // 主动停止/登出/切号时必须彻底清空重放水位、服务端纪元与在途重放状态，
+    // 即使底层 socket 已先断开（如先断线或收到 4401 后再登出），也不得把旧账号上下文带到下一次连接。
+    this.resetReplayState()
     this.invalidate()
+  }
+
+  /**
+   * 清空跨连接重放水位与服务端纪元。
+   * 仅在主动关闭、切号或鉴权失效时调用；网络瞬断重连（dropSocket）必须保留以便断点续流。
+   */
+  protected resetReplayState(): void {
+    this.cancelReplay(false)
+    this.lastSeenSeq.clear()
+    this.replayEpoch = null
   }
 
   /**

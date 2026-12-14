@@ -1,0 +1,47 @@
+name: Drama Studio CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drama-studio-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (apps/drama-studio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Set up locked Python and Node toolchain
+        id: pm
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '[]'
+          test-environment: 'true'
+
+      - name: Link repo venv for server integration tests
+        run: |
+          if [ ! -e .venv ] && [ -n "${{ steps.pm.outputs.venv }}" ]; then
+            ln -s "${{ steps.pm.outputs.venv }}" .venv
+          fi
+
+      - name: Install Drama Studio dependencies
+        run: npm ci --workspace apps/drama-studio --include-workspace-root --no-audit --no-fund
+
+      - name: Typecheck & build Drama Studio
+        run: npm run build --workspace apps/drama-studio
+
+      - name: Run Drama Studio frontend and server tests
+        env:
+          HERMES_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: npm test --workspace apps/drama-studio

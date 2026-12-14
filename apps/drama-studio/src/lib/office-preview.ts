@@ -1,98 +1,134 @@
-import { unzipSync } from 'fflate'
+import { OFFICE_MAX_BYTES, parseOfficeBytes } from './office-parser'
 
-const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-const S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
-const STRICT_S = 'http://purl.oclc.org/ooxml/spreadsheetml/main'
-const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
-const STRICT_R = 'http://purl.oclc.org/ooxml/officeDocument/relationships'
-const P = 'http://schemas.openxmlformats.org/package/2006/relationships'
-const MAX_BYTES = 20 * 1024 * 1024
-const elements = (node: Document | Element, ns: string, tag: string) => Array.from(node.getElementsByTagNameNS(ns, tag))
+const MAX_BYTES = OFFICE_MAX_BYTES
 
-/** 只解析已鉴权下载的正文 XML；图片、宏和外部关系均不执行。 */
-export function readOfficeText(data: Uint8Array, extension: 'docx' | 'xlsx'): string {
-  if (data.length > MAX_BYTES) throw new Error('文档过大，请下载查看。')
-  let unpacked = 0, count = 0
-  const names = new Set<string>()
-  const files = unzipSync(data, { filter: file => {
-    unpacked += file.originalSize
-    if (unpacked > 60 * 1024 * 1024 || ++count > 10000) throw new Error('解压后的文档过大，请下载查看。')
-    if (names.has(file.name) || file.name.startsWith('/') || file.name.includes('\\') || file.name.split('/').includes('..')) throw new Error('文档包含无效的文件路径。')
-    names.add(file.name)
-    return /\.(xml|rels)$/.test(file.name)
-  } })
-  const xml = (name: string) => {
-    if (!files[name]) throw new Error('文档缺少必要内容。')
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(files[name])
-    if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error('不支持包含实体声明的 XML 文档。')
-    const document = new DOMParser().parseFromString(text, 'application/xml')
-    if (document.getElementsByTagName('parsererror').length) throw new Error('文档 XML 无法解析。')
-    return document
-  }
-  let text: string
-  if (extension === 'docx') {
-    const body = elements(xml('word/document.xml'), W, 'body')[0]
-    if (!body) throw new Error('文档缺少剧本正文。')
-    text = elements(body, W, 'p').map(paragraph => elements(paragraph, W, '*').map(node => {
-      if (node.localName === 't') return node.textContent || ''
-      if (node.localName === 'tab') return '\t'
-      return ['br', 'cr'].includes(node.localName) ? '\n' : ''
-    }).join('')).join('\n\n')
-  } else {
-    const workbook = xml('xl/workbook.xml')
-    const namespace = workbook.documentElement.namespaceURI
-    if (namespace !== S && namespace !== STRICT_S) throw new Error('工作簿 XML 格式无法识别。')
-    const spreadsheetElements = (node: Document | Element, tag: string) => elements(node, namespace, tag)
-    const relations = new Map(elements(xml('xl/_rels/workbook.xml.rels'), P, 'Relationship').map(node => [node.getAttribute('Id'), node]))
-    const shared = files['xl/sharedStrings.xml'] ? spreadsheetElements(xml('xl/sharedStrings.xml'), 'si').map(node => spreadsheetElements(node, 't').map(part => part.textContent || '').join('')) : []
-    text = spreadsheetElements(workbook, 'sheet').filter(sheet => !sheet.getAttribute('state') || sheet.getAttribute('state') === 'visible').map(sheet => {
-      const relation = relations.get(sheet.getAttributeNS(namespace === S ? R : STRICT_R, 'id'))
-      const target = relation?.getAttribute('Target') || ''
-      if (!target || relation?.getAttribute('TargetMode') === 'External' || target.includes('\\') || target.split('/').includes('..')) throw new Error('工作表关系无效。')
-      const member = target.startsWith('/') ? target.slice(1) : `xl/${target}`
-      if (!member.startsWith('xl/')) throw new Error('工作表关系超出文档范围。')
-      const labels = new Map<string, string>()
-      const rows = spreadsheetElements(xml(member), 'row').map((row, index) => {
-        const cells = spreadsheetElements(row, 'c').map((cell, position) => {
-          const column = cell.getAttribute('r')?.match(/^[A-Z]+/)?.[0] || String(position + 1)
-          const kind = cell.getAttribute('t')
-          const cached = spreadsheetElements(cell, 'v')[0]
-          const formula = spreadsheetElements(cell, 'f')[0]
-          let value = cached?.textContent || ''
-          if (formula && (!cached || !value && kind !== 'str')) value = `[公式未计算${formula.textContent ? `：=${formula.textContent}` : ''}]`
-          else if (kind === 'inlineStr') value = spreadsheetElements(cell, 't').map(node => node.textContent || '').join('')
-          else if (kind === 's') {
-            if (!/^\d+$/.test(value) || shared[Number(value)] === undefined) throw new Error('工作表文字索引无效。')
-            value = shared[Number(value)]
-          }
-          if (index === 0 && value && value.length <= 40 && !value.includes('\n')) labels.set(column, value)
-          return value ? `${index > 0 ? labels.get(column) || `${column}列` : `${column}列`}：${value}` : ''
-        }).filter(Boolean)
-        return cells.length ? `### 第${row.getAttribute('r') || index + 1}行\n\n${cells.join('\n\n')}` : ''
-      }).filter(Boolean)
-      return `## ${sheet.getAttribute('name') || '工作表'}\n\n${rows.join('\n\n')}`
-    }).join('\n\n')
-  }
-  if (!text.trim()) throw new Error('文档没有可读取的正文。')
-  if (text.length > 1500000) throw new Error('正文过长，请下载查看全文。')
-  return text.replace(/\r\n?/g, '\n')
+interface OfficeWorkerReply {
+  id: number
+  ok: boolean
+  text?: string
+  error?: string
 }
 
-export async function readOfficeResponse(response: Response, extension: 'docx' | 'xlsx'): Promise<string> {
+let workerRequestSeq = 0
+
+function createAbortError(): Error {
+  return typeof DOMException !== 'undefined'
+    ? new DOMException('已取消文档解析。', 'AbortError')
+    : Object.assign(new Error('已取消文档解析。'), { name: 'AbortError' })
+}
+
+/** 只解析已鉴权下载的正文 XML；图片、宏和外部关系均不执行（同步主线程版本与测试回退入口）。 */
+export function readOfficeText(data: Uint8Array, extension: 'docx' | 'xlsx'): string {
+  return parseOfficeBytes(data, extension)
+}
+
+/**
+ * 优先在同源 Module Web Worker 中解压与解析 Office 文档（完全满足 script-src 'self' CSP）；
+ * 当运行环境不支持 Worker（如单测或受限环境）或 Worker 无法构造时自动回退主线程解析。
+ */
+export async function readOfficeTextAsync(
+  data: Uint8Array,
+  extension: 'docx' | 'xlsx',
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) throw createAbortError()
+  if (data.length > MAX_BYTES) throw new Error('文档过大，请下载查看。')
+  if (typeof Worker === 'undefined') {
+    return parseOfficeBytes(data, extension)
+  }
+
+  let worker: Worker
+  try {
+    worker = new Worker(new URL('./office-preview.worker.ts', import.meta.url), { type: 'module' })
+  } catch {
+    return parseOfficeBytes(data, extension)
+  }
+
+  const requestId = ++workerRequestSeq
+  // 拷贝独立 ArrayBuffer 转移所有权（Transferable），零额外拷贝阻塞且不破坏调用方视图。
+  const transferable = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+    ? data.buffer.slice(0)
+    : data.slice().buffer
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+      worker.onmessage = null
+      worker.onerror = null
+      try { worker.terminate() } catch { /* 忽略终止异常 */ }
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(createAbortError())
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    worker.onmessage = (event: MessageEvent<OfficeWorkerReply>) => {
+      const payload = event.data
+      if (settled || !payload || payload.id !== requestId) return
+      settled = true
+      cleanup()
+      if (payload.ok && typeof payload.text === 'string') resolve(payload.text)
+      else reject(new Error(payload.error || '文档解析失败，请下载查看。'))
+    }
+
+    worker.onerror = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      // Worker 加载失败时平滑回退至主线程解析，确保弱网或受限浏览器仍可预览。
+      try {
+        resolve(parseOfficeBytes(data, extension))
+      } catch (reason) {
+        reject(reason)
+      }
+    }
+
+    try {
+      worker.postMessage({ id: requestId, buffer: transferable, extension }, [transferable])
+    } catch {
+      if (settled) return
+      settled = true
+      cleanup()
+      try {
+        resolve(parseOfficeBytes(data, extension))
+      } catch (reason) {
+        reject(reason)
+      }
+    }
+  })
+}
+
+export async function readOfficeResponse(
+  response: Response,
+  extension: 'docx' | 'xlsx',
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) throw createAbortError()
   if (!response.body || Number(response.headers.get('content-length')) > MAX_BYTES) throw new Error('文档过大或无法读取。')
   const reader = response.body.getReader(), chunks: Uint8Array[] = []
   let size = 0
   try {
     while (true) {
+      if (signal?.aborted) throw createAbortError()
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
       if (size > MAX_BYTES) throw new Error('文档过大，请下载查看。')
       chunks.push(value)
     }
-  } finally { await reader.cancel() }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
   const bytes = new Uint8Array(size)
   let offset = 0
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
-  return readOfficeText(bytes, extension)
+  return readOfficeTextAsync(bytes, extension, signal)
 }

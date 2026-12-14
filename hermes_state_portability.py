@@ -66,15 +66,31 @@ _IMPORT_INT_COLS = (
 _IMPORT_FLOAT_COLS = ("ended_at", "estimated_cost_usd", "actual_cost_usd")
 
 
-def _rich_select(select_cols: str, where: str, tail: str = "", prompt_select: Optional[str] = "") -> str:
+def _rich_select(
+    select_cols: str, where: str, tail: str = "", prompt_select: Optional[str] = "",
+    *, materialized: bool = False,
+) -> str:
     """``list_sessions_rich``-shaped SELECT: resolved prompt (``prompt_select`` fragment;
     None omits prompt columns AND the join), preview, last_active. Whitespace matches
     the historical inline queries (SQL text is pinned)."""
     prompt_join = "" if prompt_select is None else "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash"
+    if materialized:
+        preview_expr = (
+            "s.preview_text AS _preview_materialized,\n                "
+            "CASE WHEN s.preview_text IS NOT NULL THEN '' "
+            f"ELSE {_sql_preview_raw().removesuffix(' AS _preview_raw')} END AS _preview_raw"
+        )
+        last_active_expr = (
+            "CASE WHEN s.last_active_at IS NOT NULL THEN s.last_active_at "
+            f"ELSE {_sql_session_last_active('s')} END AS last_active"
+        )
+    else:
+        preview_expr = _sql_preview_raw()
+        last_active_expr = f"{_sql_session_last_active('s')} AS last_active"
     return f"""
             SELECT {select_cols}{prompt_select or ""},
-                {_sql_preview_raw()},
-                {_sql_session_last_active("s")} AS last_active
+                {preview_expr},
+                {last_active_expr}
             FROM sessions s
             {prompt_join}
             WHERE {where}{tail}
@@ -171,6 +187,8 @@ class SessionPortabilityMixin:
             self._import_session_row(conn, item["session"], item["messages"], session_id)
             conn.execute("UPDATE sessions SET origin_json = ?, profile_name = ? WHERE id = ?",
                          (json.dumps({"imported_from": origin}), profile, session_id))
+            self._sync_session_lineage_fields_on_conn(conn, [session_id])
+            self._sync_session_materialized_on_message_write(conn, session_id, recompute_all=True)
             return {"session_id": session_id, "already_imported": False}
 
         return self._execute_write(_do)
@@ -190,7 +208,9 @@ class SessionPortabilityMixin:
     def _rich_row(cls, row) -> Dict[str, Any]:
         """Session row dict with ``_preview_raw`` shaped into ``preview``."""
         s = cls._session_row_dict(row)
-        s["preview"] = _shape_preview(s.pop("_preview_raw", ""))
+        mat_preview = s.pop("_preview_materialized", None)
+        raw_preview = s.pop("_preview_raw", "")
+        s["preview"] = mat_preview if mat_preview is not None else _shape_preview(raw_preview)
         return s
 
     def _read_rows(self, sql: str, params=()) -> list:
@@ -225,6 +245,7 @@ class SessionPortabilityMixin:
             "s.*", "s.source = 'cron' AND s.id >= ? AND s.id < ?",
             "\n            ORDER BY s.started_at DESC, s.id DESC\n            LIMIT ? OFFSET ?",
             prompt_select=f",\n                {_PROMPT_RESOLVED_SQL}",
+            materialized=self._is_sessions_list_materialized(),
         )
         return [self._rich_row(row) for row in self._read_rows(query, (prefix, prefix_hi, limit, offset))]
 
@@ -250,11 +271,14 @@ class SessionPortabilityMixin:
             for start in range(0, len(ids), _CHUNK):
                 result.update(self._get_session_rich_rows_batch(ids[start:start + _CHUNK], compact_rows=compact_rows))
             return result
-        # Same read-your-writes guarantee as list_sessions_rich.
-        self.flush_token_counts()
+        # 仅完整行才刷写 token 计数；紧凑行省略计费汇总并走纯只读连接。
+        if not compact_rows:
+            self.flush_token_counts()
+        materialized = self._is_sessions_list_materialized()
         query = _rich_select(
             self._compact_session_cols() if compact_rows else "s.*", f"s.id IN ({','.join('?' for _ in ids)})",
             prompt_select=None if compact_rows else f", {_PROMPT_RESOLVED_SQL}",
+            materialized=materialized,
         )
         return {s["id"]: s for s in map(self._rich_row, self._read_rows(query, ids))}
 
@@ -645,9 +669,14 @@ class SessionPortabilityMixin:
                 if parent_id:
                     parent_updates.append((session_id, parent_id))
                 imported_ids.append(session_id)
+            detached = self._attach_import_parents(conn, parent_updates)
+            if imported_ids:
+                self._sync_session_lineage_fields_on_conn(conn, imported_ids)
+                for sid in imported_ids:
+                    self._sync_session_materialized_on_message_write(conn, sid, recompute_all=True)
             return {
                 "ok": True, "imported": len(imported_ids), "skipped": len(skipped_ids),
-                "detached": self._attach_import_parents(conn, parent_updates),
+                "detached": detached,
                 "imported_ids": imported_ids, "skipped_ids": skipped_ids, "errors": [],
             }
 

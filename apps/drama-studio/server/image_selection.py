@@ -24,12 +24,14 @@ class ImageSelection(BaseModel):
 @router.post('/api/studio/image-selection')
 def set_selection(body: ImageSelection, profile: str):
     with _config_profile_scope(profile):
-        config = load_config_readonly()
         provider = body.provider.removeprefix('custom:')
         if body.model or provider:
+            config = load_config_readonly()
             models = (config.get('image_gen') or {}).get('studio_endpoints', {}).get(provider, {}).get('models', [])
             if body.model not in models: raise HTTPException(400, '请从已接入的生图模型中选择。')
         folder = get_hermes_home() / '.studio-image-selections'
+        if not body.model and not folder.exists():
+            return {'ok': True}
         folder.mkdir(mode=0o700, exist_ok=True)
         directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         name = hashlib.sha256(body.session_id.encode()).hexdigest() + '.json'

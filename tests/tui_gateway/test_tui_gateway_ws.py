@@ -315,6 +315,7 @@ def test_ws_transport_serializes_concurrent_sends():
                 pool.submit(transport.write, {"idx": 2}),
             ]
             assert [f.result(timeout=2) for f in futures] == [True, True]
+        assert transport.flush(timeout=2) is True
 
         assert len(sent) == 2
         assert max_active_sends == 1

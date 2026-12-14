@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 from io import BytesIO
 import json
@@ -11,12 +12,15 @@ import re
 import stat
 import subprocess
 from tempfile import TemporaryFile
+import threading
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+from hermes_constants import hermes_home_key
+
 from .document_evidence import _EPISODE_HEADING, receipt_scopes, text_statistics
 from .manuscript_text import visible_manuscript
-from .security import data_path, read_document_bytes, restricted, write_document_bytes
+from .security import data_path, read_document_bytes, restricted, unrestricted_material_path, write_document_bytes
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_CHARACTERS = 1500000
@@ -39,15 +43,15 @@ def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _path(value, suffixes) -> Path:
+def _path(value, suffixes, *, writing=False) -> Path:
     candidate = Path(value).expanduser()
     if ".." in candidate.parts or "\x00" in str(candidate):
         raise ValueError("文件路径不能包含上级目录或空字符")
     if candidate.suffix.lower() not in suffixes:
         raise ValueError("文件类型不支持，请使用 TXT、MD、DOCX、XLSX、XLS、XLSM、CSV 或 PDF")
     if restricted():
-        return data_path(candidate)[1]
-    return candidate.absolute()
+        return data_path(candidate, writing=writing)[1]
+    return candidate.absolute() if writing else unrestricted_material_path(candidate.absolute())
 
 
 def _text(value, limit=MAX_EXPORT_CHARACTERS, *, allow_empty=False) -> str:
@@ -336,15 +340,28 @@ def _pdf_text(data: bytes) -> str:
     return text.replace("\f", "\n")
 
 
+_MATERIAL_CACHE: dict[tuple, dict] = {}
+_MATERIAL_LOCK = threading.Lock()
+
+
 def read_material(path, *, sheet=None, file_sha256=None) -> dict:
-    """读取用户明确提供的本机材料，记录文件和解析文本的独立摘要。"""
+    """读取用户明确提供的本机材料：每次均完整执行目录与单链接安全读取，再按内容 SHA-256 复用高开销解析结果。"""
     source = _path(path, {".txt", ".md", ".docx", ".xlsx", ".xls", ".xlsm", ".csv", ".pdf"})
     data = read_document_bytes(source, MAX_FILE_BYTES)
     if not data or len(data) > MAX_FILE_BYTES:
         raise ValueError("材料不能为空且每个文件最多 20 MB")
     extension = source.suffix.lower()[1:]
-    if file_sha256 is not None and file_sha256 != _sha(data):
+    data_sha = _sha(data)
+    if file_sha256 is not None and file_sha256 != data_sha:
         raise ValueError('工作簿内容已变化，请重新确认文件版本后读取，不能拼接不同版本')
+    cache_key = (hermes_home_key(), data_sha, extension, sheet)
+    with _MATERIAL_LOCK:
+        cached = _MATERIAL_CACHE.get(cache_key)
+    if cached is not None:
+        hit = deepcopy(cached)
+        hit["path"] = str(source)
+        hit["name"] = source.name
+        return hit
     metadata = {}
     if extension in {'xls', 'xlsx', 'xlsm'}:
         from .material_cells import _choose_sheet, workbook_sheets
@@ -376,7 +393,7 @@ def read_material(path, *, sheet=None, file_sha256=None) -> dict:
                 text = _spreadsheet_text(_xlsx_sheets(archive, sheet))
     # 全部工作表隐藏时仍返回真实目录，允许按表名继续读取，不能误报文件为空。
     text = _text(text, MAX_TEXT_CHARACTERS) if text.strip() or not metadata.get('sheets') else ''
-    return {
+    result = {
         "path": str(source),
         "name": source.name,
         "format": extension,
@@ -387,6 +404,12 @@ def read_material(path, *, sheet=None, file_sha256=None) -> dict:
         "size_bytes": len(data),
         **metadata,
     }
+    if cache_key is not None:
+        with _MATERIAL_LOCK:
+            if len(_MATERIAL_CACHE) >= 32:
+                _MATERIAL_CACHE.pop(next(iter(_MATERIAL_CACHE)))
+            _MATERIAL_CACHE[cache_key] = deepcopy(result)
+    return result
 
 
 def _element(parent, namespace, name, attributes=None, text=None):
@@ -432,7 +455,7 @@ def _package(parts) -> bytes:
 
 
 def _publish(data, destination, extension, content, **details) -> dict:
-    target = _path(destination, {"." + extension})
+    target = _path(destination, {"." + extension}, writing=True)
     # 独占创建保护历史稿件，调用方为新版本分配新的文件名。
     saved = write_document_bytes(target, data)
     if saved != data:

@@ -297,6 +297,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     # OpenAI — direct-API windows (Codex OAuth caps gpt-5.4+/5.5/5.6 at 272K, resolved by
     # its own branch). 5.4-nano/-mini are 400k, not 1.05M; gpt-5.3-codex-spark is
     # Codex-OAuth-only and listed so "gpt-5" (400k) doesn't win.
+    "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000,
     "gpt-6-astra": 1050000,  # also matches -pro (verified live on OpenRouter)
     "gpt-6.1-sol": 1050000,  # -pro too (OpenAI model page + OpenRouter live 2026-09-29)
     "gpt-6-sol": 1050000, "gpt-6-luna": 1050000,  # -pro too (OpenRouter live 2026-09-22)
@@ -319,14 +320,17 @@ DEFAULT_CONTEXT_LENGTHS = {
     "llama": 131072, "muse-spark-1.3": 1_048_576, "muse-spark": 1_048_576, "inkling": 1_048_576,
     # Qwen — https://help.aliyun.com/zh/model-studio/developer-reference/ (3.8-max/flash
     # 1M verified on OpenRouter & Nous portal 2026-08; qwen3-max = 256K Coding Plan snapshot)
+    "qwen4-plus": 1_000_000, "qwen4-flash": 1_000_000, "qwen4-max": 262144,
     "qwen3.8-max": 1_000_000, "qwen3.8-flash": 1_000_000, "qwen3.6-plus": 1048576, "qwen3.7-plus": 1048576,
     "qwen3-coder-plus": 1000000, "qwen3-coder": 262144, "qwen3-max": 262144, "qwen": 131072,
+    "doubao-seed-2": 256000,
     # MiniMax — M3 is 1M; M2.x is 204,800. https://platform.minimax.io/docs/api-reference/text-chat-openai
     "minimax-m3": 1000000, "minimax": 204800,
     # GLM — Nous + OpenRouter /v1/models (2026-09-09): 5.3 / 5.3-flash 1,310,720 (:batch/:US 1,048,576);
     # 5.3-flashx 1,048,576 (2026-09-20; its own key, else the shorter 5.3-flash entry wins by substring);
     # 5.2 1,048,576; 5 / 5.1 / 4.7 / 4.6 204,800; *-turbo / 4.7-flash 202,752 (the catch-all).
     # The OpenRouter :free variant is capped; the longer key wins.
+    "glm-5.4": 1_048_576,
     "glm-5.3": 1_310_720, "glm-5.3-flash": 1_310_720, "glm-5.3:batch": 1_048_576, "glm-5.3:us": 1_048_576,
     "glm-5.3-flash:batch": 1_048_576, "glm-5.3-flash:us": 1_048_576, "glm-5.3-flashx": 1_048_576,
     "glm-5.2": 1_048_576, "glm-5.2:free": 256_000,
@@ -339,7 +343,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     # -(non-)reasoning and -multi-agent variants; "grok" is the catch-all.
     "grok-composer": 200000, "grok-build-latest": 500000, "grok-build": 256000, "grok-code-fast": 256000,
     "grok-2-vision": 8192, "grok-4-fast": 2000000, "grok-4.20": 2000000,
-    "grok-4.6": 500000, "grok-4.5": 500000, "grok-4.3": 1000000, "grok-4": 256000,
+    "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4.3": 1000000, "grok-4": 256000,
     "grok-3": 131072, "grok-2": 131072, "grok": 131072,
     # Kimi — K3 is 1 Mi (matches the endpoint-scoped override); older Kimi 256K.
     "kimi-k3": 1_048_576, "kimi": 262144,
@@ -366,7 +370,7 @@ DEFAULT_CONTEXT_LENGTHS = {
 # /v1/responses). Unlisted Grok models still reason natively but 400 on the
 # parameter, so callers must send no `reasoning` key rather than a default `medium`.
 # grok-4.5/4.6 accept low/medium/high (default high) but REJECT "none", unlike grok-4.3.
-_GROK_EFFORT_CAPABLE_PREFIXES = ("grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6")
+_GROK_EFFORT_CAPABLE_PREFIXES = ("grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7")
 
 
 def grok_supports_reasoning_effort(model: str) -> bool:
@@ -647,6 +651,9 @@ def _maybe_cache_local_context_length(model: str, base_url: str, length: int) ->
 
 def _probe_local_context_length(model: str, base_url: str, api_key: str, provider: str) -> Optional[int]:
     """Live local probe; persists a positive result unless the provider opts out of the disk cache."""
+    # 托管推理代理不是本地开源推理机，跳过本地上下文探活。
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     local_ctx = _query_local_context_length(model, base_url, api_key=api_key)
     if not (local_ctx and local_ctx > 0):
         return None
@@ -659,6 +666,9 @@ def _reconcile_local_cached_context_length(model: str, base_url: str, cached: in
     """*cached* unless a live local probe reports a different limit (operators restart
     vLLM/Ollama with a new --max-model-len / num_ctx under the same id). A failed
     probe keeps the disk entry; sub-minimum live windows invalidate but are not persisted."""
+    # 托管推理代理不会运行本地 vLLM/Ollama，无需在线对账本地上下文窗口。
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return cached
     live_ctx = _query_local_context_length(model, base_url, api_key=api_key)
     if not (live_ctx and live_ctx > 0 and live_ctx != cached):
         return cached
@@ -670,6 +680,42 @@ def _reconcile_local_cached_context_length(model: str, base_url: str, cached: in
     if live_ctx >= MINIMUM_CONTEXT_LENGTH:
         _maybe_cache_local_context_length(model, base_url, live_ctx)
     return live_ctx
+
+
+# 受控作用域托管推理代理的精确路径形态：与 inference-broker.mjs / profiles.py 保持一致
+# （仅限本机回环 HTTP、无 userinfo/query、精确 32 位 base64url scope 令牌，严禁误伤其他服务的 /scope/ 路径）。
+_SCOPED_PROXY_PATH_RE = re.compile(r"^/(?:api/studio/inference/)?scope/[A-Za-z0-9_-]{32}(?:/v1)?/?$")
+_SCOPED_PROXY_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Hermes 自定义端点缺密钥时注入的占位符（runtime_provider_custom.py:458 等），对托管代理等同无鉴权。
+_UNAUTHENTICATED_PROXY_TOKENS = frozenset({"no-key-required", "not-needed", "none", "empty"})
+
+
+def _is_scoped_managed_proxy_endpoint(base_url: str) -> bool:
+    """判断 URL 是否为 Studio 本机回环受控托管推理代理端点（拒绝含任何 userinfo/query/fragment 分隔符）。"""
+    raw = str(base_url or "").strip()
+    if not raw or "?" in raw or "#" in raw:
+        return False
+    try:
+        parsed = _parse_base_url(raw)
+    except Exception:
+        return False
+    if parsed is None or parsed.scheme != "http":
+        return False
+    if "@" in (parsed.netloc or "") or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if host not in _SCOPED_PROXY_LOOPBACK_HOSTS:
+        return False
+    return bool(parsed.path and _SCOPED_PROXY_PATH_RE.fullmatch(parsed.path))
+
+
+def _has_real_scoped_proxy_auth(headers: Dict[str, str]) -> bool:
+    """校验受控托管代理请求的 Authorization 头部是否携带真实令牌（排除缺失与缺密钥占位符）。"""
+    auth = str(headers.get("Authorization") or "").strip()
+    if not auth.lower().startswith("bearer "):
+        return False
+    token = auth[7:].strip()
+    return bool(token) and token.lower() not in _UNAUTHENTICATED_PROXY_TOKENS
 
 
 def is_local_endpoint(base_url: str) -> bool:
@@ -706,6 +752,16 @@ def is_local_endpoint(base_url: str) -> bool:
     return first == 10 or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168) or (first == 100 and 64 <= second <= 127)
 
 
+def is_local_inference_server(base_url: str) -> bool:
+    """判断端点是否为本地开源推理服务器（Ollama / LM Studio / vLLM / llama.cpp）。
+
+    本机回环上的托管推理代理（路径含 ``/scope/<token>``）仍属于本地网络端点
+    （``is_local_endpoint()`` 返回 True，保留回环超时保护、免 HTTP_PROXY 拦截与禁写临时 URL 磁盘缓存），
+    但本身不是本地开源推理机，严禁触发本地服务探活。
+    """
+    return is_local_endpoint(base_url) and not _is_scoped_managed_proxy_endpoint(base_url)
+
+
 def _localhost_to_ipv4(url: str) -> str:
     """``localhost`` HOST -> ``127.0.0.1`` (Windows dual-stack resolves ::1 first and pays a ~2s IPv6
     connect timeout on IPv4-only servers). Scheme-anchored so ``?upstream=http://localhost`` is untouched."""
@@ -719,6 +775,9 @@ def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
     import httpx
     # IPv4-resolve BEFORE deriving server/LM Studio URLs and the cache lookup, so localhost and 127.0.0.1 share a cache entry.
     normalized = _localhost_to_ipv4(_normalize_base_url(base_url))
+    # 托管推理代理不会运行本地 Ollama / LM Studio / llama.cpp / vLLM，直接跳过全部本地探活请求。
+    if _is_scoped_managed_proxy_endpoint(normalized):
+        return None
     # A hosted provider (api.openai.com, api.anthropic.com, ...) never runs Ollama/LM Studio/llama.cpp/vLLM:
     # skip the waterfall so egress logs do not fill with 404s for /api/tags, /v1/props, /version (#61421).
     # Local addresses are never in that table, and ollama.com is the one hosted host that does speak
@@ -1044,9 +1103,13 @@ def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refres
     alternate = normalized[:-3].rstrip("/") if normalized.endswith("/v1") else normalized + "/v1"
     candidates = [normalized] + ([alternate] if alternate != normalized else [])
     headers = _auth_headers(api_key)
+    # 受控作用域托管代理强制要求真实 Bearer 令牌；缺失或为 no-key-required 占位时绝不发 /models 探测，避免刷出 401。
+    if _is_scoped_managed_proxy_endpoint(normalized) and not _has_real_scoped_proxy_auth(headers):
+        return {}
     verify = model_metadata_http.resolve_verify(normalized)
     last_error: Optional[Exception] = None
-    if local:
+    # 仅对真实本地开源推理机探测 LM Studio 原生目录；保留 local=is_local_endpoint 防止临时 /scope/ URL 写入磁盘缓存。
+    if is_local_inference_server(normalized):
         try:
             if detect_local_server_type(normalized, api_key=api_key) == "lm-studio":
                 return _remember_endpoint_models(memo_key, _lmstudio_native_models(normalized, headers))
@@ -1450,6 +1513,8 @@ def _is_ollama_server(base_url: str, api_key: str) -> bool:
 
 def query_ollama_num_ctx(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Ollama ``/api/show`` context (Modelfile num_ctx, else GGUF max); the value to send as ``num_ctx``."""
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     bare_model, server_url = _strip_provider_prefix(model), _server_root(base_url)
     if not _is_ollama_server(base_url, api_key):
         return None
@@ -1468,7 +1533,7 @@ def query_ollama_supports_vision(model: str, base_url: str, api_key: str = "") -
     """True/False when Ollama ``/api/show`` reports vision support (``capabilities`` on 0.6.0+, else
     ``model_info.*.vision.block_count``); None when unreachable, not Ollama, or model unknown."""
     bare_model = _strip_provider_prefix(model)
-    if not bare_model or not base_url or not _is_ollama_server(base_url, api_key):
+    if not bare_model or not base_url or _is_scoped_managed_proxy_endpoint(base_url) or not _is_ollama_server(base_url, api_key):
         return None
     data = _ollama_show(_server_root(base_url), api_key, bare_model)
     if data is None:
@@ -1498,11 +1563,16 @@ def _memo_local_probe(cache_key: tuple, probe: Callable[[], Optional[int]]) -> O
 def _query_ollama_api_show(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Provider-agnostic Ollama ``/api/show`` probe (any hostname; non-Ollama servers 404 fast).
     GGUF-first (hosted users can't set num_ctx) — the reverse of query_ollama_num_ctx(), hence the namespaced memo key."""
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     return _memo_local_probe(("ollama_show", _strip_provider_prefix(model), base_url.rstrip("/")), lambda: _query_ollama_api_show_uncached(model, base_url, api_key=api_key))
 
 
 def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Uncached body of ``_query_ollama_api_show`` — one POST to ``/api/show``."""
+    # 托管推理代理不会提供 Ollama /api/show 接口，跳过无意义 POST 404 探活。
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     server_url = _server_root(base_url)
     if _endpoint_blackholed(server_url):
         return None
@@ -1529,9 +1599,11 @@ def _model_name_suggests_minimax_m3(model: str) -> bool:
 _PRE_CATALOG_STALE_KEYS = frozenset({
     "minimax-m3",  # 1M; "minimax" catch-all persisted 204,800
     "muse-spark-1.3", "muse-spark",  # 1M; pre-entry builds fell through to the 256K fallback
-    "grok-4.3", "grok-4.6",  # 1M / 500K; "grok-4" catch-all persisted 256,000
+    "gpt-6.2-astra", "gpt-6.2-sol",  # 1.05M; pre-entry builds fell through to the 256K fallback
+    "glm-5.4",  # 1M; "glm-5" catch-all persisted 204,800
+    "grok-4.3", "grok-4.6", "grok-4.7",  # 1M / 500K; "grok-4" catch-all persisted 256,000
     "grok-4-fast", "grok-4.20",  # 2M; fell through to the 256K fallback
-    "qwen3.6-plus",  # 1M; "qwen" catch-all persisted 131,072
+    "qwen3.6-plus", "qwen4-max", "qwen4-plus", "qwen4-flash",  # 256K / 1M; "qwen" catch-all persisted 131,072
     # V4 / V4.1 Flash: 1M. Pre-entry builds matched the family catch-all and persisted 128K.
     "deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "deepseek-v4-pro",
     "deepseek-chat", "deepseek-reasoner",
@@ -1565,6 +1637,8 @@ def _model_name_suggests_stale_32k_underreport(model: str) -> bool:
 
 def _query_local_context_length(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Local-server context probe, short-TTL cached (see _LOCAL_CTX_PROBE_CACHE)."""
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     return _memo_local_probe((_strip_provider_prefix(model), base_url.rstrip("/")), lambda: _query_local_context_length_uncached(model, base_url, api_key=api_key))
 
 
@@ -1625,6 +1699,9 @@ def _openai_models_list_context(client, server_url: str, model: str) -> Optional
 def _query_local_context_length_uncached(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Query a local server for the model's context length."""
     import httpx
+    # 托管推理代理不是本地推理服务器，直接跳过本地上下文长度探活。
+    if _is_scoped_managed_proxy_endpoint(base_url):
+        return None
     model = _strip_provider_prefix(model)
     server_url = _server_root(base_url)
     lmstudio_url = _localhost_to_ipv4(_lmstudio_server_root(base_url))
@@ -2023,7 +2100,7 @@ def _validate_cached_context_length(model: str, base_url: str, cached: int, *, a
     # _query_local_context_length prefers num_ctx from Modelfile, while _query_ollama_api_show returns the
     # GGUF training max first which can be larger and would create a false-safe window for compression
     # (#63122). Non-local endpoints preserve the existing GGUF-first behavior.
-    if is_local_endpoint(base_url):
+    if is_local_inference_server(base_url):
         return _reconcile_local_cached_context_length(model, base_url, cached, api_key=api_key)
     return cached
 
@@ -2088,7 +2165,7 @@ def _resolve_custom_endpoint_context_length(model: str, base_url: str, api_key: 
         return context_length
     # Local endpoints: the num_ctx-aware probe first — _query_ollama_api_show is GGUF-first, which
     # can be larger and create a false-safe compression window.
-    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if is_local_endpoint(base_url) else None
+    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if is_local_inference_server(base_url) else None
     if local_ctx:
         return local_ctx
     # 2b. Ollama native /api/show (GGUF-first for non-local). Non-Ollama servers 404/405 quickly.
@@ -2176,10 +2253,12 @@ def _config_override_context_length(model: str, base_url: str, provider: str, cu
     # set. See #15779.
     # Not gated on custom_providers: callers that never load the route list pass None and the
     # helper self-resolves it from config (#69807).
-    if base_url and model:
+    if (base_url or provider) and model:
         with contextlib.suppress(Exception):  # fall through to probing
             from hermes_cli.config import get_custom_provider_context_length
-            cp_ctx = get_custom_provider_context_length(model=model, base_url=base_url, custom_providers=custom_providers)
+            cp_ctx = get_custom_provider_context_length(
+                model=model, base_url=base_url, custom_providers=custom_providers, provider=provider,
+            )
             if cp_ctx:
                 return cp_ctx
     return None
@@ -2347,7 +2426,7 @@ def get_model_context_length(
                 return or_ctx
     # 7. Local server before hardcoded defaults — ``Hermes-3-Llama-3.1-70B`` matches ``llama``
     # (131072) even when vLLM runs at a lower ``--max-model-len``.
-    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if base_url and is_local_endpoint(base_url) else None
+    local_ctx = _probe_local_context_length(model, base_url, api_key, provider) if base_url and is_local_inference_server(base_url) else None
     if local_ctx:
         return local_ctx
     # 8. Hardcoded defaults: `key in model` only — the reverse would let "claude-sonnet-4" match "claude-sonnet-4-6" and return 1M.

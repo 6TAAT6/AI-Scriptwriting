@@ -102,9 +102,71 @@ it('加粗紧贴中文标点时照样生效：标点移到加粗外，相邻两�
     '```',
   ].join('\n\n')
   const { container } = render(<MarkdownBody text={text} streaming={false} />)
-  const bold = '[data-streamdown="strong"]'
+  const bold = 'strong'
   await waitFor(() => expect(container.querySelectorAll(bold).length).toBeGreaterThan(0))
   expect([...container.querySelectorAll(`p ${bold}`)].map(node => node.textContent)).toEqual(['承接与取舍', '标题', '观众知道她正在退出', '甲', '乙'])
   expect([...container.querySelectorAll('p')].map(node => node.textContent).join('')).not.toContain('**')
   expect(container.querySelector('pre, code')?.textContent).toContain('**代码：**不改')
+})
+
+it('轻量 marked 渲染覆盖表格、代码块、引用、列表与任务项，并严防原始 HTML 注入与危险协议 XSS', () => {
+  const xssAndRich = [
+    '> 引用段落与 *斜体* 和 ~~删除线~~',
+    '',
+    '---',
+    '',
+    '- [x] 已完成任务',
+    '- [ ] 待办任务',
+    '',
+    '| 集数 | 场景 |',
+    '| :--- | ---: |',
+    '| 第01集 | 老宅 |',
+    '',
+    '```ts',
+    'const x = a < b && "ok";',
+    '```',
+    '',
+    '<script>window.__xss = 1</script>',
+    '',
+    '正文含行内 <img src=x onerror="window.__xss=2"> 与 <iframe src="https://evil.test"></iframe> 与 <svg onload="window.__xss=3"></svg> 与 <script>alert(1)</script> 安全文本。',
+    '',
+    '[危险脚本](javascript:alert(1)) [危险数据](data:text/html,<script>alert(1)</script>) ![外链图](https://evil.test/a.png)'
+  ].join('\n')
+
+  const { container } = render(<MarkdownBody text={xssAndRich} streaming={false} />)
+  // 完整富文本能力保留
+  expect(container.querySelector('blockquote em')?.textContent).toBe('斜体')
+  expect(container.querySelector('blockquote del')?.textContent).toBe('删除线')
+  expect(container.querySelector('hr')).toBeTruthy()
+  expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(2)
+  expect(container.querySelector('table thead th')?.textContent).toBe('集数')
+  expect(container.querySelector('table tbody td:last-child')?.textContent).toBe('老宅')
+  expect(container.querySelector('pre code.language-ts')?.textContent).toBe('const x = a < b && "ok";')
+  // 严格杜绝原始 HTML 注入与危险协议
+  expect(container.querySelector('script, iframe, svg, img')).toBeNull()
+  expect(container.querySelector('a')).toBeNull()
+  expect(container.innerHTML).not.toContain('onerror')
+  expect(container.innerHTML).not.toContain('onload')
+  expect(container.innerHTML).not.toContain('javascript:')
+  expect(container.innerHTML).not.toContain('data:text/html')
+  expect(container.textContent).toContain('安全文本')
+  expect(container.textContent).toContain('危险脚本')
+  expect(container.textContent).toContain('外链图')
+})
+
+it('流式期跳过活跃集标题字数改写以保持已闭合块冻结，流式结束后再展示精确集字数', () => {
+  const episode1 = `第01集 雨夜\n\n1-1场  老宅  夜  内\n人物：林岚\n△${'大雨倾盆不断落下，窗外雷声轰鸣不止。'.repeat(8)}`
+  const { container, rerender } = render(<MarkdownBody text={episode1} streaming chat />)
+  expect(container.querySelector('.episode-count')).toBeNull()
+  const firstHeadingNode = container.querySelector('h3')!
+  expect(firstHeadingNode.textContent).toBe('第01集 雨夜')
+
+  // 追加新段落：前序已闭合块保持原 DOM 引用不重建，流式期依然不反复改写字数。
+  rerender(<MarkdownBody text={`${episode1}\n\n林岚：我们必须立刻出发。`} streaming chat />)
+  expect(container.querySelector('.episode-count')).toBeNull()
+  expect(container.querySelector('h3')).toBe(firstHeadingNode)
+
+  // 流式结束：一次性展示精确集标题字数。
+  rerender(<MarkdownBody text={`${episode1}\n\n林岚：我们必须立刻出发。`} streaming={false} chat />)
+  expect(container.querySelector('.episode-heading .episode-count')?.textContent).toMatch(/\d+ 汉字/)
 })

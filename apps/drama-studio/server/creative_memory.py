@@ -34,11 +34,14 @@ def _plugin(session_id):
     if not database.is_file():
         raise HTTPException(404, '对话不存在。')
     with closing(SessionDB(database, read_only=True)) as db:
-        if db.get_session(session_id) is None:
+        exists = db.session_exists(session_id) if hasattr(db, 'session_exists') else (db.get_session(session_id) is not None)
+        if not exists:
             raise HTTPException(404, '对话不存在。')
     manager = get_plugin_manager()
-    manager.discover_and_load()
     loaded = manager._plugins.get('jubao-drama')
+    if not loaded or not loaded.enabled or loaded.error or loaded.module is None:
+        manager.discover_and_load()
+        loaded = manager._plugins.get('jubao-drama')
     if not loaded or not loaded.enabled or loaded.error or loaded.module is None:
         raise HTTPException(503, '创作资料能力尚未就绪。')
     return loaded.module

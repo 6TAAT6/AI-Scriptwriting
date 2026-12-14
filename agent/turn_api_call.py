@@ -129,6 +129,12 @@ def perform_api_call(
     with _bracket:
         if _model_request_active is not None:
             _model_request_active.set()
+    _prev_retry_ctx = getattr(agent, "_active_turn_retry_ctx", None)
+    agent._active_turn_retry_ctx = {
+        "retry": _retry,
+        "retry_count": retry_count,
+        "max_retries": getattr(agent, "_api_max_retries", None),
+    }
     try:
         response = run_llm_execution_middleware(
             api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
@@ -138,6 +144,7 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
     finally:
+        agent._active_turn_retry_ctx = _prev_retry_ctx
         with _bracket:
             if _model_request_active is not None:
                 _model_request_active.clear()

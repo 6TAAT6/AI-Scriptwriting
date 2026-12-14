@@ -53,7 +53,7 @@ export const ManuscriptDelivery = memo(function ManuscriptDelivery({ artifact, s
     </> : <p className="manuscript-delivery-meta">{statistics
       ? `系统统计：${count(statistics.hanCharacters)} 汉字 · ${count(statistics.nonWhitespaceCharacters)} 非空白字符`
       : '读取已保存的完整稿件，无需重新生成。'}</p>}
-    {artifact.contentVerified && <p className="manuscript-delivery-verification">文件内容已核对{!artifact.layoutVerified ? ' · 版式未检查' : ''}{!artifact.wpsVerified ? ' · WPS 未检查' : ''}</p>}
+    {artifact.contentVerified && <p className="manuscript-delivery-verification">文件内容已核对</p>}
     {actions}{body}
   </section>
 })

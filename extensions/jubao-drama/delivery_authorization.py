@@ -42,7 +42,7 @@ def _answered(row, calls):
     return answers
 
 
-def history_turns(session_id):
+def history_turns(session_id, rows=None):
     """只读已验证的压缩链；每个答案必须对应同轮真实 clarify 调用与完成回执。"""
     path = get_hermes_home() / 'state.db'
     if not path.is_file():
@@ -53,8 +53,10 @@ def history_turns(session_id):
         return []
     with closing(SessionDB(path, read_only=True)) as database:
         chain = database._resume_lineage_ids(session_id) or [session_id]
-        sources = {sid: (database.get_session(sid) or {}).get('source') for sid in chain if _owner(sid) == owner}
-        rows = database.get_messages(session_id, include_compacted=True, include_ancestors=True)
+        getter = database.get_session_light if hasattr(database, 'get_session_light') else database.get_session
+        sources = {sid: (getter(sid) or {}).get('source') for sid in chain if _owner(sid) == owner}
+        if rows is None:
+            rows = database.get_messages(session_id, include_compacted=True, include_ancestors=True)
     from .capability_selection import invocation_commands
     from .agent_profiles import AGENT_PROFILES
     from .agent_delivery import _activation_time
@@ -170,7 +172,13 @@ def recoverable_turns(session_id, turns=None):
     result = {}
     with closing(plugin_db('jubao-drama')) as conn:
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='requirement_revision_cycles'").fetchone()
-        cycles = {key: json.loads(value) for key, value in conn.execute('SELECT source_key,payload FROM requirement_revision_cycles')} if exists else {}
+        cycles = (
+            {key: json.loads(value) for key, value in conn.execute(
+                "SELECT source_key,payload FROM requirement_revision_cycles WHERE source_key >= ? AND source_key < ?",
+                (root + '|', root + '}'),
+            )}
+            if exists else {}
+        )
     for turn in history_turns(session_id) if turns is None else turns:
         source = turn['source']
         identity = 'uid:' + source['message_uid'] if source.get('message_uid') else 'row:' + str(source.get('message_row_id'))

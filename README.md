@@ -1,47 +1,49 @@
-# 巨豹智能体 · 剧本创作工作区
+# 巨豹智能体 · 剧本与小说创作工作区
 
-本仓库保存巨豹智能体当前正式版源码。当前正式发布代次为 `20261123-agent22-length-formal`，工作区产品版本为 `2.6.4`。正式版已在 2026 年 11 月 23 日完成发布验收，代码快照与正式环境保持一致。
+本仓库保存巨豹智能体当前正式版源码。当前正式发布代次为 `20261210-v2.8.3-r1-formal`，工作区产品版本为 `2.8.3`。正式版已在 2026 年 12 月 10 日完成发布验收，代码快照与正式环境保持一致。
 
-巨豹智能体基于 Hermes Agent，面向短剧、小说和剧本创作场景，提供创作工作区、独立剧本 Agent、稿件保存与核验、附件处理、模型接入和公司统一登录能力。
+巨豹智能体基于 Hermes Agent，面向短剧、剧本与网文小说创作场景，提供网页创作工作区、独立创作 Agent 与专项技能、稿件保存与质量核验、多模态生图接入、附件解析、模型路由代理与公司统一登录能力。
 
-## 当前正式版能力
+## 当前正式版核心能力（v2.8.3）
 
-- Agent2.2 默认每集 1400—1600 个汉字，并在字数不符合范围时执行一次定向返修。
-- 收尾补存支持带空格的集标题，例如“第 1 集”，保存后的集数与核验结果保持一致。
-- 工具执行中间件会先按工具定义转换参数类型，兼容模型返回的布尔值和数字字符串。
-- 支持剧本、小说、改编、分镜、审阅和短剧创作等工作流，以及稿件版本、历史记录和刷新恢复。
-- 正式工作区保留公司统一登录、正式回调和正式 origin。生产账号、数据库、附件、日志、模型配置和密钥不包含在源码仓库中。
+- **多品类创作 Agent 与技能**：涵盖短剧/剧本 Agent（含 Agent1、Agent2.2、Agent3、短剧创作、小说改编、电影开发、剧本导演等）、小说创作 Agent v1.1 / v1.2 及对标参考分析，以及大纲变剧本、去 AI 味、剧本评估、北美 AI 漫剧、漫剧内容合规审核等专项技能。
+- **稿件保存与字数/格式核验**：支持按章/集保存与版本追踪、带空格标题识别、定向字数返修与流式正文提取，保障长篇创作续写与刷新恢复一致。
+- **官方生图通道与选图交互**：支持多官方生图通道接入配置、参考图附件处理与会话内图片选择。
+- **工作区体验与稳定性**：内置 `ErrorBoundary` 页面容错、前端 Office 文档预览 Worker、草稿与会话本地缓存生命周期管理，以及维护门禁提示与恢复。
+- **并发与性能治理**：控制面账号与侧边栏元数据迁移至本地 SQLite WAL，新增 HTTP 响应压缩、WebSocket 背压队列、周期性会话鉴权核验、工具并发批量持久化与流式重试恢复。
+- **登录与运维边界**：保留公司统一登录（SSO）、可信代理登录 IP 记录和只读运维观测出口；生产账号、数据库、附件、日志、模型配置与密钥均不包含在源码仓库中。
 
-## 目录
+## 目录结构
 
-- `apps/drama-studio/` 提供 React/Vite 工作区、Node 服务、模型代理和前端测试。
-- `extensions/jubao-drama/` 提供剧本业务插件、Agent、Skill、设定库和稿件导出能力。
-- `apps/shared/` 提供 JSON-RPC 客户端和共享协议契约。
-- `agent/`、`hermes_cli/`、`tui_gateway/`、`tools/` 等目录保存 Hermes 核心能力。
-- `tests/` 和 `tests-js/` 保存 Python、JavaScript 与前端回归测试。
-- `scripts/`、`pm/`、`pyproject.toml`、`uv.lock` 和 `package-lock.json` 提供开发、依赖和构建入口。
+- `apps/drama-studio/`：React/Vite 创作工作区前端、Node 业务服务、模型推理代理与前后端测试。
+- `extensions/jubao-drama/`：剧本与小说业务插件、Agent/Skill 规则包、设定库、参考拆解与稿件导出能力。
+- `apps/shared/`：JSON-RPC 客户端与共享协议契约。
+- `agent/`、`hermes_cli/`、`tui_gateway/`、`tools/`、`hermes_state*.py`：Hermes 核心运行时、状态存储、历史检索与上下文压缩能力。
+- `tests/` 与 `tests-js/`：Python、JavaScript 与工作区回归测试。
+- `scripts/`、`pm/`、`pyproject.toml`、`uv.lock`、`package-lock.json`：开发、依赖管理与构建脚本。
 
 ## 本机开发
 
-Python 支持范围为 `>=3.11,<3.15`，Node.js 与 npm 的兼容范围见根目录 `package.json`。建议使用独立的 `HERMES_HOME` 和 `HERMES_RUNTIME_DIR`，避免把本机运行状态写入源码目录。
+Python 支持范围为 `>=3.11,<3.15`，Node.js 与 npm 兼容范围见根目录 `package.json`。建议使用独立的 `HERMES_HOME` 和 `HERMES_RUNTIME_DIR`，避免把本机运行状态写入源码目录。
 
 ```bash
 source ./activate
-npm ci
+npm ci --workspace apps/drama-studio --include-workspace-root
 npm run start --workspace apps/drama-studio
 ```
 
-本机开发入口默认使用 `http://localhost:10619/`。正式服务的端口、域名、登录配置和数据目录属于部署环境，不应写入源码或复制到本机开发环境。
+本机开发入口默认使用 `http://localhost:10619/`。正式环境的端口、域名、公司登录配置与业务数据目录属于部署环境，不应写入源码或复制到本机开发环境。
 
-## 构建与测试
+## 构建、测试与 CI
 
 ```bash
 npm run build --workspace apps/drama-studio
 npm test --workspace apps/drama-studio
-scripts/run_tests.sh tests/apps/drama_studio/
+scripts/run_tests.sh tests/apps/drama_studio/ tests/plugins/
 ```
 
-前端构建产物 `apps/drama-studio/dist/` 由构建命令生成，不作为源码快照提交。运行测试前请准备本机依赖，并按需要设置隔离的运行目录。
+- 前端构建产物 `apps/drama-studio/dist/` 由构建命令生成，不作为源码快照提交。
+- 仓库的 GitHub Actions 通过 `.github/workflows/drama-studio-ci.yml` 在标准 `ubuntu-latest` 环境下自动执行 `apps/drama-studio` 的 TypeScript 检查、构建与测试；原上游 `NousResearch/hermes-agent` 专属的每日 Canary 发版、12 小时桌面安装矩阵与大型专属 runner 流水线已做仓库隔离，不会在本仓库产生无效失败告警。
 
 ## 安全边界
 
@@ -49,4 +51,4 @@ scripts/run_tests.sh tests/apps/drama_studio/
 
 ## 来源与许可证
 
-Hermes 核心基线来自 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)。本项目保留上游许可证和版权说明，许可证见 [LICENSE](LICENSE)。剧本业务层和工作区代码随本仓库维护。
+Hermes 核心基线来自 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)。本项目保留上游许可证与版权说明，许可证见 [LICENSE](LICENSE)。剧本与小说业务层及工作区代码随本仓库维护。

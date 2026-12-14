@@ -82,7 +82,8 @@ test('侧栏更名、置顶、归档与恢复按账号持久化，不改原始�
   const restored = await f.request(own, root, 'PATCH', { archived: false })
   assert.equal(restored.data.sessions[0].archived, false)
   assert.equal((await f.request('/studio/sidebar/project', root, 'PATCH', { hidden: false })).data.project.hidden, false)
-  const saved = await readFile(path.join(f.root, 'state/sidebar.json'), 'utf8')
+  const saved = (await readFile(path.join(f.root, 'state/sidebar.sqlite'))).toString('utf8')
+    + (await readFile(path.join(f.root, 'state/sidebar.sqlite-wal')).catch(() => Buffer.alloc(0))).toString('utf8')
   assert.ok(!saved.includes('test-only-token')); assert.ok(!saved.includes('root-test-password'))
 })
 

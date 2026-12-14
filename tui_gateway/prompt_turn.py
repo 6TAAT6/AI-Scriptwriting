@@ -793,6 +793,10 @@ def _invoke_agent(
         run_kwargs["persist_user_display_metadata"] = metadata
     if turn_author and "turn_author" in run_params:
         run_kwargs["turn_author"] = turn_author
+    # 把宿主/插件注入与附件展开前的原始用户消息单独传给自动起名，避免正文引用标记或注入块误伤标题提取。
+    raw_title_msg = text if isinstance(text, str) and text.strip() else prompt
+    if isinstance(raw_title_msg, str) and raw_title_msg.strip() and "title_user_message" in run_params:
+        run_kwargs["title_user_message"] = raw_title_msg
     _adopt_submit_user_row(session, agent, run_kwargs["persist_user_message"], text)
     # Live-rename hook: auto-titling fires inside the turn prologue.
     _title_key = session.get("session_key") or sid

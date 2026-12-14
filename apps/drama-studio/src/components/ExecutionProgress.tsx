@@ -1,4 +1,4 @@
-import { Check, ChevronRight, CircleAlert, Clock3, Pause, Square, WifiOff } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, CircleStop, Clock3, Pause, WifiOff } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ProgressStep } from '../lib/progress'
 import './ExecutionProgress.css'
@@ -19,7 +19,7 @@ const STATUS_LABELS: Record<ExecutionProgressProps['status'], string> = {
   unknown: '本轮状态待同步', disconnected: '连接中断，进度待同步'
 }
 
-const STATUS_ICONS = { waiting: Pause, complete: Check, stopped: Square, error: CircleAlert, interrupted: CircleAlert, unknown: CircleAlert, disconnected: WifiOff }
+const STATUS_ICONS = { waiting: Pause, complete: Check, stopped: CircleStop, error: CircleAlert, interrupted: CircleAlert, unknown: CircleAlert, disconnected: WifiOff }
 
 const timeText = (timestamp: number) => new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 

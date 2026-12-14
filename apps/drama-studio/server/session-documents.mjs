@@ -1,14 +1,26 @@
+import { createHash } from 'node:crypto'
 import { fail } from './accounts.mjs'
+import { matchesIfNoneMatch } from './http-compression.mjs'
 
-/** 只接受会话身份；正文、Agent 与文件位置均由当前账号运行时决定。 */
-export async function sessionDocuments(service, user, body, authorize) {
-  if (!body || Object.keys(body).some(key => key !== 'session_id')
+const ALLOWED_FIELDS = new Set(['session_id', 'knownRevision'])
+const REVISION_RE = /^[A-Za-z0-9._:"/-]{1,128}$/
+
+/** 只接受会话身份与可选已知版本；由后端直查会话存在性省去重复 ensureSession 往返，并支持增量 revision / ETag 短路。 */
+export async function sessionDocuments(service, user, body, authorize, options = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).some(key => !ALLOWED_FIELDS.has(key))
     || typeof body.session_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.session_id)) {
     fail(400, '稿件请求只支持有效的当前会话标识。')
   }
+  const knownRevision = body.knownRevision === undefined || body.knownRevision === null ? '' : body.knownRevision
+  if (typeof knownRevision !== 'string' || (knownRevision && !REVISION_RE.test(knownRevision))) {
+    fail(400, '稿件版本标识格式不正确。')
+  }
+  if (service.deletingStored?.has(user.profile + ':' + body.session_id)) {
+    fail(409, '这段聊天正在删除，请稍后重试。')
+  }
   authorize()
-  await service.session(user, body.session_id)
-  authorize()
+  // 去掉冗余的提前 ensureSession HTTP 往返：下游 /api/studio/session-documents 自身已校验当前 profile 下的会话存在性并返回 404。
   const transport = await service.transport(user)
   authorize()
   const url = new URL('/api/studio/session-documents', transport.endpoint)
@@ -25,5 +37,19 @@ export async function sessionDocuments(service, user, body, authorize) {
   if (data?.ok !== true) fail(503, '稿件整理尚未完成，请稍后重试。')
   const project = await service.presentation.project(user, data.project)
   authorize()
-  return { ok: true, documents: project?.artifacts ?? [], project: project ?? null }
+  const documents = project?.artifacts ?? []
+  const normalizedProject = project ?? null
+  const revision = createHash('sha256')
+    .update(JSON.stringify({ documents, project: normalizedProject }))
+    .digest('hex')
+    .slice(0, 24)
+  const etag = `W/"doc-${revision}"`
+  const ifNoneMatch = typeof options.ifNoneMatch === 'string' ? options.ifNoneMatch.trim() : ''
+  if (ifNoneMatch && (matchesIfNoneMatch(ifNoneMatch, etag) || matchesIfNoneMatch(ifNoneMatch, `"${revision}"`) || ifNoneMatch === revision)) {
+    return { notModified: true, revision, etag }
+  }
+  if (knownRevision && (knownRevision === revision || matchesIfNoneMatch(knownRevision, etag))) {
+    return { ok: true, unchanged: true, revision, etag }
+  }
+  return { ok: true, documents, project: normalizedProject, revision, etag }
 }

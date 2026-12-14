@@ -56,11 +56,27 @@ export function useResizablePane(enabled = true, side: PaneSide = 'right') {
   const startDragging = useCallback((event: React.PointerEvent) => {
     if (!enabled || event.button !== 0) return
     event.preventDefault()
+    const handle = event.currentTarget as HTMLElement
+    const panel = handle.parentElement
+    const cssVar = side === 'left' ? '--sidebar-width' : '--inspector-width'
+    let pendingWidth = width
     setDragging(true)
     document.body.style.userSelect = 'none'
     document.body.style.cursor = 'col-resize'
-    const move = (moveEvent: PointerEvent) => update(side === 'left' ? moveEvent.clientX : paneWidthFromPointer(moveEvent.clientX, window.innerWidth))
-    const end = () => stopDragging()
+    // 拖拽过程中直接更新容器 CSS 变量，避免每帧触发 App 重渲染与 localStorage 同步写盘。
+    const move = (moveEvent: PointerEvent) => {
+      pendingWidth = clampPaneWidth(
+        side === 'left' ? moveEvent.clientX : paneWidthFromPointer(moveEvent.clientX, window.innerWidth),
+        window.innerWidth,
+        side
+      )
+      panel?.style.setProperty(cssVar, `${pendingWidth}px`)
+      handle.setAttribute('aria-valuenow', String(pendingWidth))
+    }
+    const end = () => {
+      stopDragging()
+      setWidth(pendingWidth)
+    }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', end, { once: true })
     window.addEventListener('pointercancel', end, { once: true })
@@ -69,7 +85,7 @@ export function useResizablePane(enabled = true, side: PaneSide = 'right') {
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
     }
-  }, [enabled, side, stopDragging, update])
+  }, [enabled, side, stopDragging, width])
 
   const onKeyDown = useCallback((event: React.KeyboardEvent) => {
     if (!enabled) return

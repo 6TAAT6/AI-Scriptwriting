@@ -12,8 +12,7 @@ name: Canary Release
 # conclusion=failure is a canary failure signal.
 
 on:
-  schedule:
-    - cron: "41 6 * * *" # daily, 06:41 UTC
+  # 上游 NousResearch/hermes-agent 的每日 Canary 发版定时任务在派生仓库不适用，仅保留手动触发。
   workflow_dispatch:
 
 permissions:
@@ -28,8 +27,8 @@ jobs:
   tag:
     name: Tag, draft, and start the canary build
     runs-on: ubuntu-24.04
-    # A dispatch from a feature branch would tag unmerged code as the canary.
-    if: github.ref_name == github.event.repository.default_branch
+    # 仅上游授权仓库允许执行 Canary 发版，避免派生仓库触发 Channel repository authority mismatch。
+    if: github.repository == 'NousResearch/hermes-agent' && github.ref_name == github.event.repository.default_branch
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:

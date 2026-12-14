@@ -1,0 +1,52 @@
+.local-error-boundary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 35%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel) 88%, var(--surface));
+  color: var(--subtle);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.local-error-boundary.is-compact {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+
+.local-error-boundary-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.local-error-boundary-copy strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.local-error-boundary-copy span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.local-error-boundary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.local-error-boundary-actions .text-button {
+  color: var(--purple);
+  font-size: 12px;
+}

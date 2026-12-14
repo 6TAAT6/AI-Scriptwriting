@@ -16,12 +16,24 @@ const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key]
 const array = value => Array.isArray(value) ? value : []
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const textCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_500_000
-function documentEvidence(row) {
+function documentEvidence(row, precomputed = null) {
   const result = {}, stats = row?.text_statistics
-  const sourceHash = typeof row?.content === 'string'
-    ? createHash('sha256').update(row.content.replace(/\r\n?/g, '\n')).digest('hex') : row?.source_sha256
+  const hasContent = typeof row?.content === 'string'
+  const hasStats = Boolean(stats && typeof stats === 'object' && !Array.isArray(stats))
+  let sourceHash = sha256(row?.source_sha256) ? row.source_sha256 : undefined
+  // 复用既有有效 source_sha256（无 CRLF 时与内容哈希等价），仅在存在 text_statistics 校验需求且缺省时才现场计算。
+  if (hasContent && hasStats && (!sourceHash || row.content.includes('\r'))) {
+    if (precomputed?.normalizedSha256) {
+      sourceHash = precomputed.normalizedSha256
+    } else if (!row.content.includes('\r') && precomputed?.contentSha256) {
+      sourceHash = precomputed.contentSha256
+    } else {
+      const normalized = row.content.includes('\r') ? row.content.replace(/\r\n?/g, '\n') : row.content
+      sourceHash = createHash('sha256').update(normalized).digest('hex')
+    }
+  }
   if (sha256(row?.source_sha256)) result.source_sha256 = row.source_sha256
-  if (stats && typeof stats === 'object' && !Array.isArray(stats)
+  if (hasStats
     && stats.method === 'unicode_han_and_non_whitespace_v1' && stats.scope === 'source_text_lf_normalized'
     && sha256(stats.source_sha256) && (!sourceHash || stats.source_sha256 === sourceHash)
     && textCount(stats.han_characters) && textCount(stats.non_whitespace_characters)
@@ -87,12 +99,25 @@ function logicalMessages(value) {
 const brands = ['Hermes Agent', 'Hermes-Agent', 'Hermes_Agent', 'Hermes'].map(token => [token, '创作引擎']).concat([['Nous Research', '创作团队']])
 const privateModelNames = [
   'gpt-6-astra', 'gpt-6.1-sol', 'gemini-3.1-pro-low', 'gemini-3.8-flash-high', 'grok-4.7',
-  'gpt-image-2.5-sunburst', 'gemini-3.1-flash-image', 'jubao-sub2', 'studio-gemini', 'studio-grok'
+  'doubao-seedream-5-5-261028', 'wan2.7-image', 'doubao-ark',
+  'gpt-image-2.5-sunburst', 'gemini-3.1-flash-image', 'gpt-image-2.6', 'jubao-sub2', 'studio-gemini', 'studio-grok'
 ]
+// 模块加载期预编译常量正则，消除每条消息重复 new RegExp 的高频 CPU 开销。
+const PRIVATE_MODEL_NAMES_RE = new RegExp(
+  [...privateModelNames]
+    .sort((a, b) => b.length - a.length)
+    .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|'),
+  'gi'
+)
+const URL_RE = /https?:\/\/[^\s<>()"'`;,，。；：！？、]+/gi
+const URL_TRAILING_RE = /[。，、；：！？,.!?]+$/
+const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{20,}\b/g
+
 function hideAssistantDetails(value, privateOrigins) {
   let text = typeof value === 'string' ? value : ''
-  text = text.replace(/https?:\/\/[^\s<>()"'`;,，。；：！？、]+/gi, raw => {
-    const trailing = raw.match(/[。，、；：！？,.!?]+$/)?.[0] || ''
+  text = text.replace(URL_RE, raw => {
+    const trailing = raw.match(URL_TRAILING_RE)?.[0] || ''
     const candidate = trailing ? raw.slice(0, -trailing.length) : raw
     let url
     try { url = new URL(candidate) } catch { return '当前模型服务地址' + trailing }
@@ -100,24 +125,62 @@ function hideAssistantDetails(value, privateOrigins) {
     return !privateOrigins || privateOrigins.has(url.origin) || internal || url.username || url.password
       ? '当前模型服务地址' + trailing : candidate + trailing
   })
-  for (const name of privateModelNames) text = text.replace(new RegExp(name.replace(/[.-]/g, '\\$&'), 'gi'), '当前模型')
-  text = text.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, '[已隐藏]')
+  text = text.replace(PRIVATE_MODEL_NAMES_RE, '当前模型')
+  text = text.replace(SK_TOKEN_RE, '[已隐藏]')
   return text
 }
-function projectText(value, tokens, final = true, previous = '') {
-  const input = typeof value === 'string' ? value : '', lower = input.toLowerCase()
-  let text = '', offset = 0
-  while (offset < input.length) {
-    const remaining = lower.slice(offset)
-    const boundary = index => !/[a-z0-9_-]/i.test(input[index] || (index < 0 ? previous : ''))
-    // 仅保留可能尚未到齐的前缀；普通正文不需要等待固定字数。
-    if (!final && tokens.some(([token, , bounded]) => (!bounded || boundary(offset - 1)) && token.length > remaining.length && token.startsWith(remaining))) return { text, tail: input.slice(offset) }
-    const match = tokens.find(([token, , bounded]) => lower.startsWith(token, offset) && (!bounded || boundary(offset - 1) && boundary(offset + token.length)))
-    if (!final && match?.[2] && match[0].length === remaining.length) return { text, tail: input.slice(offset) }
-    if (match) { text += match[1]; offset += match[0].length }
-    else { text += input[offset]; offset++ }
+const WORD_CHAR_RE = /[a-z0-9_-]/i
+function compileTokenTable(tokens) {
+  const byFirstChar = new Map()
+  let maxLen = 0
+  for (const entry of tokens) {
+    const token = entry[0]
+    if (!token) continue
+    if (token.length > maxLen) maxLen = token.length
+    const first = token[0]
+    let bucket = byFirstChar.get(first)
+    if (!bucket) { bucket = []; byFirstChar.set(first, bucket) }
+    bucket.push(entry)
   }
-  return { text, tail: '' }
+  return { tokens, byFirstChar, maxLen }
+}
+function projectText(value, compiledOrTokens, final = true, previous = '') {
+  const input = typeof value === 'string' ? value : ''
+  if (!input) return { text: '', tail: '' }
+  const table = Array.isArray(compiledOrTokens) ? compileTokenTable(compiledOrTokens) : compiledOrTokens
+  if (!table.maxLen) return { text: input, tail: '' }
+  const lower = input.toLowerCase(), { byFirstChar, maxLen } = table
+  const boundary = index => !WORD_CHAR_RE.test(input[index] || (index < 0 ? previous : ''))
+  const chunks = []
+  let offset = 0, plainStart = 0
+  while (offset < input.length) {
+    const candidates = byFirstChar.get(lower[offset])
+    if (!candidates) { offset++; continue }
+    const remainingLen = input.length - offset
+    if (!final && remainingLen < maxLen) {
+      const tailLower = lower.slice(offset)
+      if (candidates.some(([token, , bounded]) => (!bounded || boundary(offset - 1)) && token.length > remainingLen && token.startsWith(tailLower))) {
+        if (offset > plainStart) chunks.push(input.slice(plainStart, offset))
+        return { text: chunks.join(''), tail: input.slice(offset) }
+      }
+    }
+    const match = candidates.find(([token, , bounded]) => lower.startsWith(token, offset) && (!bounded || boundary(offset - 1) && boundary(offset + token.length)))
+    if (!final && match?.[2] && match[0].length === remainingLen) {
+      if (offset > plainStart) chunks.push(input.slice(plainStart, offset))
+      return { text: chunks.join(''), tail: input.slice(offset) }
+    }
+    if (match) {
+      if (offset > plainStart) chunks.push(input.slice(plainStart, offset))
+      chunks.push(match[1])
+      offset += match[0].length
+      plainStart = offset
+    } else {
+      offset++
+    }
+  }
+  if (plainStart === 0) return { text: input, tail: '' }
+  if (plainStart < input.length) chunks.push(input.slice(plainStart))
+  return { text: chunks.join(''), tail: '' }
 }
 const publicTools = new Set(['read_file', 'terminal', 'execute_code', 'code_execution', 'write_file', 'patch', 'skill_view', 'skills_list', 'web_search', 'web_extract', 'delegate_task', 'todo', 'drama_rules_read', 'drama_agent_document', 'drama_project_create', 'drama_project_status', 'drama_material_import', 'drama_submit', 'drama_confirm', 'drama_review', 'drama_export', 'drama_story_bible', 'drama_requirements'])
 publicTools.add('image_generate')
@@ -135,9 +198,38 @@ const publicArguments = (name, args) => {
   return result
 }
 const info = value => pick(value, ['model', 'provider', 'running', 'turn_started_at', 'lazy', 'reasoning_effort', 'reasoning_effort_wire', 'model_selection_required', 'model_selection_error'])
-async function readReceipt(response) {
-  const limit = 16 * 1024 * 1024
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) { await response.body?.cancel(); return null }
+const SPILLOVER_BATCH_CONCURRENCY = 4
+const SPILLOVER_BATCH_MAX_BYTES = 16 * 1024 * 1024
+
+function createSpilloverBudget() {
+  return { remainingBytes: SPILLOVER_BATCH_MAX_BYTES, active: 0, queue: [] }
+}
+
+async function withSpilloverSlot(budget, fn) {
+  if (!budget) return fn()
+  if (budget.remainingBytes <= 0) return null
+  if (budget.active >= SPILLOVER_BATCH_CONCURRENCY) {
+    await new Promise(resolve => budget.queue.push(resolve))
+  }
+  budget.active++
+  try {
+    if (budget.remainingBytes <= 0) return null
+    return await fn()
+  } finally {
+    budget.active--
+    const next = budget.queue.shift()
+    if (next) next()
+  }
+}
+
+async function readReceipt(response, budget = null) {
+  const singleLimit = 16 * 1024 * 1024
+  const contentLength = Number(response.headers.get('content-length'))
+  const maxInitial = budget ? Math.min(singleLimit, budget.remainingBytes) : singleLimit
+  if (maxInitial <= 0 || !response.ok || !response.body || (Number.isFinite(contentLength) && contentLength > maxInitial)) {
+    await response.body?.cancel()
+    return null
+  }
   const reader = response.body.getReader(), chunks = []
   let size = 0
   try {
@@ -145,14 +237,82 @@ async function readReceipt(response) {
       const { done, value } = await reader.read()
       if (done) return Buffer.concat(chunks).toString('utf8')
       size += value.length
-      if (size > limit) return null
+      if (size > singleLimit) return null
+      if (budget) {
+        // 按分块实时扣减共享预算，防止多路并发流在读完前突破批次总字节上限。
+        if (value.length > budget.remainingBytes) {
+          budget.remainingBytes = 0
+          return null
+        }
+        budget.remainingBytes -= value.length
+      }
       chunks.push(Buffer.from(value))
     }
   } finally { await reader.cancel().catch(() => {}) }
 }
 
+function unconfirmedSpilloverResult(viewer, presentation, persistedText) {
+  if (typeof persistedText !== 'string' || !persistedText.startsWith('<persisted-output>')) return null
+  const preview = persistedText.match(/Preview:\s*\n([\s\S]*?)(?:<\/persisted-output>|$)/)?.[1] ?? persistedText
+  const explicitJsonFail = /"(?:ok|success)"\s*:\s*false\b/.test(preview) || /"error"\s*:\s*"[^"]+"/.test(preview)
+  const nonJsonFailure = /\[TOOL_ERROR\]|(?:APIConnectionError|PermissionError|ValueError|Traceback)|\b(?:Error|Failed):/i.test(preview)
+  const blockedMatch = preview.match(/"blocked_reason"\s*:\s*"([^"]+)"/)
+  const actionMatch = preview.match(/"required_user_action"\s*:\s*"((?:\\.|[^"\\])*)"/)
+  if (!explicitJsonFail && !nonJsonFailure && !blockedMatch && !actionMatch) return null
+  const result = {
+    ok: false,
+    error: '创作操作未完成。',
+    summary: '创作操作未完成，请根据当前阶段继续处理。'
+  }
+  if (nonJsonFailure && !explicitJsonFail) result.error_kind = 'tool_execution_error'
+  if (blockedMatch?.[1]) result.blocked_reason = blockedMatch[1]
+  if (actionMatch?.[1]) {
+    let decoded = actionMatch[1]
+    try { decoded = JSON.parse(`"${actionMatch[1]}"`) } catch { /* 保留原始预览片段 */ }
+    result.required_user_action = presentation.display(viewer, decoded)
+    result.summary = result.required_user_action
+  }
+  const retryMatch = preview.match(/"retryable"\s*:\s*(true|false)\b/)
+  if (retryMatch) result.retryable = retryMatch[1] === 'true'
+  return result
+}
+
+const HIDDEN_HISTORY_KEYS = ['reasoning', 'reasoning_content', 'reasoning_details', 'codex_reasoning_items', 'codex_message_items', 'api_content']
+
+function narrowHistoricalAgentProject(data) {
+  const project = object(data?.project)
+  if (!project || project.id !== 'agent-documents') return data?.project
+  const quality = object(data?.quality_check)
+  const doc = object(data?.document)
+  const receipt = object(data?.receipt)
+  const docId = [data?.document_id, quality?.document_id, doc?.id, receipt?.artifact_id, receipt?.document_id]
+    .find(value => typeof value === 'string' && value.length > 0)
+  return {
+    ...project,
+    artifacts: docId && Array.isArray(project.artifacts) ? project.artifacts.filter(row => object(row)?.id === docId) : [],
+    exports: docId && Array.isArray(project.exports) ? project.exports.filter(row => object(row)?.artifact_id === docId) : []
+  }
+}
+
+function compactNativeToolContent(raw) {
+  if (raw == null) return null
+  if (typeof raw === 'string' && raw.startsWith('<persisted-output>')) return raw
+  const data = object(raw)
+  if (data) {
+    const compact = {}
+    for (const key of ['ok', 'success', 'error', 'exit_code', 'retryable', 'blocked_reason', 'required_user_action',
+      'summary', 'saved', 'export_status', 'export_error', 'image', 'document_id', 'receipt', 'quality_check', 'document']) {
+      if (data[key] !== undefined) compact[key] = data[key]
+    }
+    if (object(data.project)) compact.project = narrowHistoricalAgentProject(data)
+    return Object.keys(compact).length ? compact : { ok: true }
+  }
+  if (typeof raw === 'string') return raw.length > 1200 ? raw.slice(0, 1200) : raw
+  return raw
+}
+
 export class StudioPresentation {
-  constructor(backend) { this.backend = backend; this.files = backend.files; this.streams = new Map() }
+  constructor(backend) { this.backend = backend; this.files = backend.files; this.streams = new Map(); this.tokenCache = new Map() }
   async hideDetails(value) {
     const pool = this.backend.workerPool
     if (pool && !pool.modelServiceOrigins) {
@@ -170,11 +330,21 @@ export class StudioPresentation {
     const models = isEmployee(user) ? [...new Set([...privateModelNames, ...(this.backend.modelNames?.privateNames() || [])])].map(value => [value, '当前模型', true]) : []
     return [...brands, ...paths.map(value => [value, '工作区']), ...models].map(([token, replacement, bounded]) => [token.toLowerCase(), replacement, bounded]).sort((a, b) => b[0].length - a[0].length)
   }
+  compiledTokens(user) {
+    const version = this.backend.modelNames?.version ?? 0
+    const cacheKey = `${user.id}:${user.role}:${user.profile}:${version}`
+    const cached = this.tokenCache.get(cacheKey)
+    if (cached) return cached
+    const compiled = compileTokenTable(this.tokens(user))
+    if (this.tokenCache.size >= 256) this.tokenCache.clear()
+    this.tokenCache.set(cacheKey, compiled)
+    return compiled
+  }
   display(user, value) {
-    const input = typeof value === 'string' ? value : '', tokens = this.tokens(user)
+    const input = typeof value === 'string' ? value : '', table = this.compiledTokens(user)
     // 下载句柄是精确匹配的能力地址，文件名中的品牌文字也不能被展示替换改写。
     return input.split(/(\/assets-data\/[A-Za-z0-9_-]{32}\/[^\s<>()]+)/g)
-      .map((part, index) => index % 2 ? part : projectText(part, tokens).text).join('')
+      .map((part, index) => index % 2 ? part : projectText(part, table).text).join('')
   }
   stream(user, sessionId, value, streams) {
     const key = user.id + ':' + sessionId
@@ -182,7 +352,7 @@ export class StudioPresentation {
     if (!state) { state = { tail: '', visible: '', raw: '' }; streams.set(key, state) }
     state.raw += typeof value === 'string' ? value : ''
     const source = state.tail + (typeof value === 'string' ? value : '')
-    const projected = projectText(source, isEmployee(user) ? this.tokens(user) : [], false, state.beforeTail || '')
+    const projected = projectText(source, isEmployee(user) ? this.compiledTokens(user) : { tokens: [], byFirstChar: new Map(), maxLen: 0 }, false, state.beforeTail || '')
     const consumed = source.length - projected.tail.length
     if (consumed) state.beforeTail = source[consumed - 1]
     state.tail = projected.tail; state.visible += projected.text
@@ -203,12 +373,23 @@ export class StudioPresentation {
     if (!data || typeof data.id !== 'string') return undefined
     const result = pick(data, ['id', 'title', 'stage'])
     if (documentOwners.has(data.agent_id)) result.agent_id = data.agent_id
-    if (Array.isArray(data.artifacts)) result.artifacts = data.artifacts.map(row => ({
-      ...pick(row, ['id', 'name', 'content', 'kind', 'status', 'export_status', 'source_message_id', 'source_response_sha256', 'previous_document_id', 'previous_content_sha256']),
-      ...documentEvidence(row),
-      ...(typeof row?.content === 'string' ? { content_sha256: createHash('sha256').update(row.content).digest('hex') } : {}),
-      ...(row?.export_error ? { export_error: 'Word 文件生成失败，正文已保存，可稍后重试导出。' } : {})
-    }))
+    if (Array.isArray(data.artifacts)) result.artifacts = data.artifacts.map(row => {
+      let contentSha256
+      if (typeof row?.content === 'string') {
+        // 复用上游已校验的 source_sha256（无 CRLF 时与 content_sha256 等价），避免对长稿件重复执行两次 SHA-256。
+        const hasCr = row.content.includes('\r')
+        contentSha256 = !hasCr && sha256(row.source_sha256)
+          ? row.source_sha256
+          : createHash('sha256').update(row.content).digest('hex')
+      }
+      const evidence = documentEvidence(row, contentSha256 ? { contentSha256 } : null)
+      return {
+        ...pick(row, ['id', 'name', 'content', 'kind', 'status', 'export_status', 'source_message_id', 'source_response_sha256', 'previous_document_id', 'previous_content_sha256']),
+        ...evidence,
+        ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
+        ...(row?.export_error ? { export_error: 'Word 文件生成失败，正文已保存，可稍后重试导出。' } : {})
+      }
+    })
     for (const key of ['source', 'core', 'plan']) if (object(data[key])) result[key] = pick(data[key], ['content'])
     for (const key of ['outline_batches', 'script_batches']) result[key] = array(data[key]).map(row => pick(row, ['id', 'content', 'status', 'start', 'end', 'final']))
     result.exports = []
@@ -222,17 +403,25 @@ export class StudioPresentation {
   async businessResult(user, value) {
     return this.businessResultAs(user, user, value)
   }
-  async businessResultAs(viewer, sourceUser, value) {
+  async businessResultAs(viewer, sourceUser, value, { historyRow = false, spilloverBudget = null } = {}) {
     let raw = value
     if (typeof raw === 'string' && raw.startsWith('<persisted-output>')) {
       const source = raw.match(/^Full output saved to: (.+)$/m)?.[1]
-      if (source && /\/cache\/spillover\/call_[\w-]+\.txt$/.test(source)) {
+      let resolved = null
+      if (source && /\/cache\/spillover\/call_[\w-]+\.txt$/.test(source)
+        && !(viewer.id !== sourceUser.id && this.backend.isSleepingEmployee?.(sourceUser))) {
         try {
-          const target = await this.backend.file(sourceUser, source)
-          // 内容读取发生在账号隔离进程内，路径校验与打开之间的替换不能借宿主进程越界。
-          raw = await readReceipt(await this.backend.fetch('/api/fs/download', sourceUser, { path: target }))
-        } catch { raw = null }
+          resolved = await withSpilloverSlot(spilloverBudget, async () => {
+            const target = await this.backend.file(sourceUser, source)
+            // 内容读取发生在账号隔离进程内，路径校验与打开之间的替换不能借宿主进程越界。
+            return readReceipt(await this.backend.fetch('/api/fs/download', sourceUser, { path: target }), spilloverBudget)
+          })
+        } catch { resolved = null }
       }
+      if (resolved == null) {
+        return unconfirmedSpilloverResult(viewer, this, value)
+      }
+      raw = resolved
     }
     const data = object(raw)
     const rawText = typeof raw === 'string' ? raw.trim() : ''
@@ -265,7 +454,8 @@ export class StudioPresentation {
       issues: (Array.isArray(quality.issues) ? quality.issues : []).slice(0, 12)
         .flatMap(issue => object(issue) && typeof issue.code === 'string' ? [pick(issue, ['code', 'episode', 'difference'])] : [])
     }
-    const project = await this.projectAs(viewer, sourceUser, data?.project)
+    const projectInput = historyRow ? narrowHistoricalAgentProject(data) : data?.project
+    const project = await this.projectAs(viewer, sourceUser, projectInput)
     if (project) { result.project = project; if (!failed) result.summary = result.receipt ? '稿件已保存，Word 文件可下载。' : '项目阶段已更新。' }
     if (data?.saved === true && data?.export_status === 'failed') result.summary = result.export_error
     return result
@@ -283,8 +473,25 @@ export class StudioPresentation {
   }
   async nativeMessages(user, rows) {
     return Promise.all(logicalMessages(rows).map(async row => {
-      if (row?.role !== 'assistant') return row
+      if (!row || typeof row !== 'object') return row
       const result = { ...row }
+      for (const key of HIDDEN_HISTORY_KEYS) delete result[key]
+      if (row.role === 'user') {
+        for (const key of ['content', 'text', 'display_content']) {
+          if (typeof result[key] === 'string') result[key] = result[key].split(/\n\n--- (?:Attached Context|Context Warnings) ---/)[0]
+        }
+        return result
+      }
+      if (row.role === 'tool') {
+        if (row.content_omitted === true || !('content' in result) || result.content == null) {
+          delete result.content
+          result.content_omitted = true
+        } else {
+          result.content = compactNativeToolContent(result.content)
+        }
+        return result
+      }
+      if (row.role !== 'assistant') return result
       for (const key of ['content', 'text', 'display_content']) if (typeof result[key] === 'string') result[key] = await this.hideDetails(await this.files.localLinks(user, publicRuntimeFailure(result[key])))
       return result
     }))
@@ -320,8 +527,9 @@ export class StudioPresentation {
   async toolResult(user, name, value, args) {
     return this.toolResultAs(user, user, name, value, args)
   }
-  async toolResultAs(viewer, sourceUser, name, value, args) {
-    const result = await this.businessResultAs(viewer, sourceUser, value)
+  async toolResultAs(viewer, sourceUser, name, value, args, options) {
+    const result = await this.businessResultAs(viewer, sourceUser, value, options)
+    if (result === null) return null
     if (name === 'image_generate') {
       const data = object(value)
       if (data?.success === true && typeof data.image === 'string') {
@@ -337,25 +545,35 @@ export class StudioPresentation {
     return this.messagesAs(user, user, value)
   }
   async messagesAs(viewer, sourceUser, value) {
-    const rows = []
-    for (const row of logicalMessages(value)) {
-      if (row?.display_kind === 'hidden' || !['user', 'assistant', 'tool'].includes(row?.role)) continue
+    const spilloverBudget = createSpilloverBudget()
+    const structuredTools = new Set(['skill_view', 'skills_list', 'drama_submit', 'drama_confirm', 'drama_agent_document', 'drama_export', 'drama_export_docx', 'image_generate'])
+    const projected = await Promise.all(logicalMessages(value).map(async row => {
+      if (row?.display_kind === 'hidden' || !['user', 'assistant', 'tool'].includes(row?.role)) return null
       const base = pick(row, ['row_id', 'id', 'role', 'tool_call_id', 'timestamp'])
       if (displayKinds.has(row.display_kind)) { base.display_kind = row.display_kind; base.display_metadata = await this.displayMetadata(sourceUser, row.display_metadata, row.display_kind) }
       if (row.role === 'tool') {
         const name = row.name || row.tool_name
-        const receipt = row.content ?? row.text
-        // 紧凑历史省略正文时保留未知态，等待正式回执补全，不能凭工具结束推断成功。
-        const missing = receipt == null || typeof receipt === 'string' && !receipt.trim()
-        rows.push({ ...base, name: safeName(name), args: publicArguments(name, row.args), content: missing ? null : await this.toolResultAs(viewer, sourceUser, name, receipt, row.args) })
+        const hasPersistedContent = 'content' in row && row.content !== null && row.content !== undefined
+        const hasFallbackText = !hasPersistedContent && typeof row.text === 'string' && Boolean(row.text.trim())
+        const receipt = hasPersistedContent ? row.content : hasFallbackText ? row.text : null
+        // 紧凑历史省略正文或落盘全文不可读时保留未知态，合法空输出与未提供回执严格区分。
+        const missing = row.content_omitted === true
+          || receipt === null
+          || (typeof receipt === 'string' && !receipt.trim() && (!hasPersistedContent || structuredTools.has(name)))
+        if (missing) {
+          return { ...base, name: safeName(name), args: publicArguments(name, row.args), content: null, ...(row.content_omitted ? { content_omitted: true } : {}) }
+        }
+        const projectedReceipt = await this.toolResultAs(viewer, sourceUser, name, receipt, row.args, { historyRow: true, spilloverBudget })
+        if (projectedReceipt === null) {
+          return { ...base, name: safeName(name), args: publicArguments(name, row.args), content: null, content_omitted: true }
+        }
+        return { ...base, name: safeName(name), args: publicArguments(name, row.args), content: projectedReceipt }
       }
-      else {
-        const content = base.display_kind ? base.display_metadata.display_text || noticeTexts[base.display_kind] : await this.textAs(viewer, sourceUser, row.display_content ?? row.text ?? row.content, row.role)
-        if (row.role === 'user' && /^\[(?:STILL IN PROGRESS|ASYNC DELEGATION)/.test(content)) continue
-        rows.push({ ...base, content, text: content })
-      }
-    }
-    return rows
+      const content = base.display_kind ? base.display_metadata.display_text || noticeTexts[base.display_kind] : await this.textAs(viewer, sourceUser, row.display_content ?? row.text ?? row.content, row.role)
+      if (row.role === 'user' && /^\[(?:STILL IN PROGRESS|ASYNC DELEGATION)/.test(content)) return null
+      return { ...base, content, text: content }
+    }))
+    return projected.filter(Boolean)
   }
   modelInfo(user, value, sessionId) {
     const result = info(value)
@@ -382,7 +600,8 @@ export class StudioPresentation {
       return { slug: String(row.slug || ''), aliases: array(row.aliases).filter(alias => typeof alias === 'string'), name: this.display(user, row.name || '创作模型'), models, capabilities: safeCapabilities(row.capabilities, models), image_models: array(row.image_models).filter(model => typeof model === 'string'), image_model: typeof row.image_model === 'string' ? row.image_model : '' }
     })
     const result = { ...pick(value, ['model', 'provider']), providers }
-    this.backend.catalogs.set(user.id, result)
+    if (typeof this.backend.setCatalog === 'function') this.backend.setCatalog(user.id, result)
+    else this.backend.catalogs.set(user.id, result)
     return this.backend.modelNames ? this.backend.modelNames.catalog(user, result) : result
   }
   request(user, frame) {
@@ -464,7 +683,13 @@ export class StudioPresentation {
       if (call.method === 'config.set' && value.key === 'model' && typeof value.value === 'string') result.value = result.info?.model || ''
       if (Array.isArray(value.subagents)) result.subagents = await Promise.all(value.subagents.map(row => this.subagent(user, row)))
       if (Array.isArray(value.open_requests)) result.open_requests = openRequests()
-      if (Array.isArray(value.messages)) result.messages = await this.nativeMessages(user, value.messages)
+      if (Array.isArray(value.messages)) {
+        result.messages = await this.nativeMessages(user, value.messages)
+        if (typeof value.tool_results_complete === 'boolean') {
+          const omittedTool = result.messages.some(r => r?.role === 'tool' && (r.content_omitted === true || r.content == null))
+          result.tool_results_complete = Boolean(value.tool_results_complete && !omittedTool && !result.messages_omitted && !result.hydrating)
+        }
+      }
       if (object(value.inflight)) result.inflight = { ...value.inflight, assistant: await this.files.localLinks(user, value.inflight.assistant) }
       if (Array.isArray(value.events)) {
         result.events = []
@@ -483,7 +708,21 @@ export class StudioPresentation {
       },
       'session.list': () => ({ sessions: array(value.sessions).map(row => ({ ...pick(row, ['id', 'resolved_id', 'started_at', 'message_count', 'live_message_count']), title: this.display(user, row.title), preview: this.display(user, row.preview) })) }),
       'session.create': async () => ({ ...pick(value, ['session_id', 'stored_session_id', 'running', 'turn_started_at', 'message_count']), messages: await this.messages(user, value.messages), info: this.modelInfo(user, value.info, value.session_id), open_requests: openRequests() }),
-      'session.resume': async () => ({ ...pick(value, ['session_id', 'stored_session_id', 'running', 'turn_started_at', 'message_count', 'status', 'hydrating', 'messages_omitted', 'started_at']), messages: await this.messages(user, value.messages), info: this.modelInfo(user, value.info, value.session_id), open_requests: openRequests(), ...(object(value.inflight) ? { inflight: await this.inflight(user, value.inflight) } : {}), ...(object(value.auto_continue) ? { auto_continue: pick(value.auto_continue, ['attempt', 'interrupted_at']) } : {}) }),
+      'session.resume': async () => {
+        const projectedMessages = await this.messages(user, value.messages)
+        const omittedTool = projectedMessages.some(r => r?.role === 'tool' && (r.content_omitted === true || r.content == null))
+        return {
+          ...pick(value, ['session_id', 'stored_session_id', 'running', 'turn_started_at', 'message_count', 'status', 'hydrating', 'messages_omitted', 'started_at']),
+          ...(typeof value.tool_results_complete === 'boolean'
+            ? { tool_results_complete: Boolean(value.tool_results_complete && !omittedTool && !value.messages_omitted && !value.hydrating) }
+            : {}),
+          messages: projectedMessages,
+          info: this.modelInfo(user, value.info, value.session_id),
+          open_requests: openRequests(),
+          ...(object(value.inflight) ? { inflight: await this.inflight(user, value.inflight) } : {}),
+          ...(object(value.auto_continue) ? { auto_continue: pick(value.auto_continue, ['attempt', 'interrupted_at']) } : {})
+        }
+      },
       'subagent.list': async () => ({ subagents: await Promise.all(array(value.subagents).map(row => this.subagent(user, row))), delegations: await Promise.all(array(value.delegations).map(async row => ({ ...pick(row, ['delegation_id', 'task_index', 'dispatched_at', 'completed_at']), ...(subagentStatuses.has(row?.status) ? { status: row.status } : {}), goal: await this.text(user, row?.goal) }))) }),
       'session.events.since': async () => {
         const events = [], replayStreams = new Map()

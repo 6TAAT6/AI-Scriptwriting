@@ -30,12 +30,15 @@ Lifecycle rules:
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
 import os
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Tuple
 
 from hermes_state_common import stat_db_file_identity as _stat_db_file_identity
 
@@ -96,6 +99,166 @@ _tearing_down: Dict[Path, _TeardownBarrier] = {}
 # the race between checking _tearing_down and entering sqlite3.connect(),
 # including retired-generation drains after an inode replacement.
 _path_lifecycle_locks: Dict[Path, threading.Lock] = {}
+
+# 进程内按文件路径记录单调递增的写代数与按 (resolved_path, st_dev, st_ino) 键控的跨连接一致版本状态，
+# 避免把 SQLite 单连接局部计数器 PRAGMA data_version 直接当作全局版本导致多连接缓存抖动或 304 误判。
+_write_epoch_lock = threading.Lock()
+_write_epochs: Dict[Path, int] = {}
+_DB_CHANGE_STATE_MAX = 256
+
+
+class _DbChangeState:
+    __slots__ = ("seq", "phys_sig")
+
+    def __init__(
+        self,
+        seq: int,
+        phys_sig: Tuple[int, int, Optional[Tuple[int, int]]],
+    ) -> None:
+        self.seq = seq
+        self.phys_sig = phys_sig
+
+
+_db_change_states: "OrderedDict[Tuple[Path, int, int], _DbChangeState]" = OrderedDict()
+
+
+def _read_db_file_stats(
+    path: Path,
+) -> Optional[Tuple[int, int, int, int, Optional[Tuple[int, int]]]]:
+    """无锁读取主库及 -wal 文件的 (st_dev, st_ino, st_mtime_ns, st_size, wal_sig)。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    wal_sig: Optional[Tuple[int, int]] = None
+    try:
+        wst = os.stat(f"{path}-wal")
+        wal_sig = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, wal_sig)
+
+
+def _touch_change_state_locked(
+    key: Tuple[Path, int, int],
+    phys_sig: Tuple[int, int, Optional[Tuple[int, int]]],
+    *,
+    min_seq: int,
+    force_bump: bool,
+) -> int:
+    """在持有 _write_epoch_lock 时维护并推进单调变更序号。"""
+    state = _db_change_states.get(key)
+    if state is None:
+        seq = max(1, min_seq)
+        _db_change_states[key] = _DbChangeState(seq=seq, phys_sig=phys_sig)
+    else:
+        _db_change_states.move_to_end(key)
+        if force_bump or state.phys_sig != phys_sig or state.seq < min_seq:
+            state.seq = max(state.seq + 1, min_seq)
+            state.phys_sig = phys_sig
+        seq = state.seq
+    while len(_db_change_states) > _DB_CHANGE_STATE_MAX:
+        _db_change_states.popitem(last=False)
+    return seq
+
+
+def bump_db_write_epoch(db_path: Optional[str | Path]) -> int:
+    """在写事务成功提交后递增该 state.db 的进程内写代数及跨连接单调变更序号。"""
+    if db_path is None:
+        return 0
+    path = _resolve_main_db_path(db_path)
+    stats_tuple = _read_db_file_stats(path)
+    with _write_epoch_lock:
+        nxt = _write_epochs.get(path, 0) + 1
+        _write_epochs[path] = nxt
+        if stats_tuple is not None:
+            st_dev, st_ino, st_mtime_ns, st_size, wal_sig = stats_tuple
+            _touch_change_state_locked(
+                (path, st_dev, st_ino),
+                (st_mtime_ns, st_size, wal_sig),
+                min_seq=nxt + 1,
+                force_bump=True,
+            )
+        return nxt
+
+
+def get_db_write_epoch(db_path: Optional[str | Path]) -> int:
+    """读取指定 state.db 的进程内写代数（无记录返回 0）。"""
+    if db_path is None:
+        return 0
+    path = _resolve_main_db_path(db_path)
+    with _write_epoch_lock:
+        return _write_epochs.get(path, 0)
+
+
+def observe_db_version_change(
+    db_path: Optional[str | Path],
+    *,
+    identity: Optional[Tuple[int, int]] = None,
+) -> None:
+    """当既有连接观测到自身 PRAGMA data_version 变化时，同步推进进程级单调变更序号。"""
+    if db_path is None:
+        return
+    path = _resolve_main_db_path(db_path)
+    stats_tuple = _read_db_file_stats(path)
+    if stats_tuple is None:
+        return
+    st_dev, st_ino, st_mtime_ns, st_size, wal_sig = stats_tuple
+    if identity is not None and (st_dev, st_ino) != identity:
+        return
+    with _write_epoch_lock:
+        min_seq = _write_epochs.get(path, 0) + 1
+        _touch_change_state_locked(
+            (path, st_dev, st_ino),
+            (st_mtime_ns, st_size, wal_sig),
+            min_seq=min_seq,
+            force_bump=True,
+        )
+
+
+def resolve_db_monotonic_version(
+    db_path: Optional[str | Path],
+    *,
+    conn: Any = None,
+    db: Any = None,
+) -> Optional[Tuple[Tuple[Any, ...], str]]:
+    """计算跨连接一致、单调不回退的数据库变更缓存键与对外版本指纹。
+
+    返回 ``(cache_identity, version_str)``：
+    - ``version_str`` 形如 ``v<seq>:<st_ino>:<st_size>:<wal_size>``（不含单连接局部 data_version）；
+    - 静止库上不同年龄的只读连接产出完全一致的版本指纹与缓存键；
+    - 本进程写、跨进程写（连接局部 data_version 变化或主库/WAL 物理指纹变化）以及换 inode 均立即推进版本号。
+    """
+    if db_path is None:
+        return None
+    path = _resolve_main_db_path(db_path)
+    stats_tuple = _read_db_file_stats(path)
+    if stats_tuple is None:
+        return None
+    st_dev, st_ino, st_mtime_ns, st_size, wal_sig = stats_tuple
+
+    dv_changed = False
+    if conn is not None:
+        cur_dv = _pragma_int(conn, "data_version")
+        if cur_dv is not None and db is not None:
+            prev_dv = getattr(db, "_ro_last_data_version", None)
+            if prev_dv is not None and cur_dv != prev_dv:
+                dv_changed = True
+            db._ro_last_data_version = cur_dv
+
+    phys_sig = (st_mtime_ns, st_size, wal_sig)
+    with _write_epoch_lock:
+        min_seq = _write_epochs.get(path, 0) + 1
+        seq = _touch_change_state_locked(
+            (path, st_dev, st_ino),
+            phys_sig,
+            min_seq=min_seq,
+            force_bump=dv_changed,
+        )
+    wal_size = wal_sig[1] if wal_sig is not None else 0
+    version_str = f"v{seq}:{st_ino}:{st_size}:{wal_size}"
+    cache_identity = (str(path.parent), st_dev, st_ino, seq, st_mtime_ns, st_size, wal_sig)
+    return (cache_identity, version_str)
 
 
 def _open_session_db(path: Path) -> "SessionDB":
@@ -346,6 +509,10 @@ def _teardown_swept_generations(
 def close_all() -> int:
     """Close every shared SessionDB regardless of refcount; returns the count. For gateway
     shutdown, after all agents and cron jobs finished. Idempotent."""
+    evict_idle_readonly()
+    with contextlib.suppress(Exception):
+        from plugins.plugin_storage import close_plugin_db_pool
+        close_plugin_db_pool()
     teardown_barriers: Dict[Path, _TeardownBarrier] = {}
     with _lock:
         active_teardowns = list(_tearing_down.values())
@@ -374,6 +541,10 @@ def close_all_under(directory: str | Path) -> int:
         root = Path(directory).expanduser().resolve()
     except OSError:
         root = Path(directory).expanduser()
+    evict_idle_readonly(under=root)
+    with contextlib.suppress(Exception):
+        from plugins.plugin_storage import close_plugin_db_pool
+        close_plugin_db_pool(directory=root)
     teardown_barriers: Dict[Path, _TeardownBarrier] = {}
     with _lock:
         generations = [
@@ -465,10 +636,257 @@ def borrow_live_shared_session_dbs() -> Iterator[List["SessionDB"]]:
 def stats() -> Dict[str, int]:
     """Registry census for tests and diagnostics (no locks held long)."""
     with _lock:
-        return {
+        writer_stats = {
             "live_generations": len(_generations), "retired_generations": len(_retired),
             "total_refcounts": sum(g.refcount for g in _generations.values()),
         }
+    with _ro_pool_lock:
+        writer_stats["idle_readonly_handles"] = len(_ro_pool)
+    return writer_stats
+
+
+# ── 按 (resolved_db_path, st_dev, st_ino) 隔离的有界 LRU 只读句柄池 ─────────────
+# 每个借出的只读 SessionDB 由调用线程独占使用，close() 时归还空闲池而非物理关闭；
+# 检出与归还均校验文件节点 (st_dev, st_ino) 与 PRAGMA schema_version/data_version，
+# 既保持多 profile 严格隔离（A→B→A），又避免高频轮询反复打开连接与冷启页面缓存。
+_RO_POOL_MAX = 16
+_RO_POOL_PER_KEY_MAX = 4
+_RO_POOL_IDLE_TTL_S = 120.0
+
+
+class _ROEntry:
+    __slots__ = ("key", "path", "identity", "db", "schema_version", "last_used", "epoch")
+
+    def __init__(
+        self,
+        key: Tuple[Path, int, int],
+        db: "SessionDB",
+        schema_version: Optional[int],
+        last_used: float,
+        epoch: int,
+    ) -> None:
+        self.key = key
+        self.path = key[0]
+        self.identity = (key[1], key[2])
+        self.db = db
+        self.schema_version = schema_version
+        self.last_used = last_used
+        self.epoch = epoch
+
+
+_ro_pool_lock = threading.Lock()
+_ro_pool: "OrderedDict[int, _ROEntry]" = OrderedDict()
+_ro_pool_epoch = 0
+
+
+def _resolve_main_db_path(raw: str | Path) -> Path:
+    text = str(raw)
+    for suffix in ("-wal", "-shm"):
+        if text.endswith(suffix):
+            text = text[:-len(suffix)]
+            break
+    candidate = Path(text)
+    try:
+        return candidate.resolve()
+    except OSError:
+        return candidate
+
+
+def _pragma_int(conn, pragma: str) -> Optional[int]:
+    try:
+        row = conn.execute(f"PRAGMA {pragma}").fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else None
+    except Exception:
+        return None
+
+
+def _physical_close_ro(db: "SessionDB") -> None:
+    """真正物理关闭一条只读句柄，确保其底层连接与描述符完全释放。"""
+    with contextlib.suppress(Exception):
+        db._ro_pool_owned = False
+        db._ro_pool_key = None
+    _close_quietly(db, "Error closing pooled read-only SessionDB")
+
+
+def _pop_expired_ro_locked(now: float) -> List["SessionDB"]:
+    expired: List["SessionDB"] = []
+    for entry_id, entry in list(_ro_pool.items()):
+        if now - entry.last_used > _RO_POOL_IDLE_TTL_S:
+            _ro_pool.pop(entry_id, None)
+            expired.append(entry.db)
+    return expired
+
+
+def acquire_readonly(
+    db_path: Path,
+    *,
+    open_fn: Optional[Callable[[Path], "SessionDB"]] = None,
+) -> "SessionDB":
+    """按 ``(resolved_db_path, st_dev, st_ino)`` 从有界 LRU 只读池借出只读 ``SessionDB``。"""
+    from hermes_state import SessionDB
+
+    raw_path = Path(db_path)
+    try:
+        path = raw_path.resolve()
+    except OSError:
+        path = raw_path
+
+    identity = _stat_db_file_identity(path)
+    now = time.monotonic()
+    key = (path, identity[0], identity[1]) if identity is not None else None
+
+    to_close: List["SessionDB"] = []
+    candidate: Optional[_ROEntry] = None
+    with _ro_pool_lock:
+        to_close.extend(_pop_expired_ro_locked(now))
+        if key is not None:
+            # 优先复用最近使用过的句柄（页缓存最热）
+            for entry_id in reversed(list(_ro_pool.keys())):
+                entry = _ro_pool[entry_id]
+                if entry.key == key:
+                    candidate = _ro_pool.pop(entry_id)
+                    break
+        epoch = _ro_pool_epoch
+
+    for stale_db in to_close:
+        _physical_close_ro(stale_db)
+
+    if candidate is not None:
+        db = candidate.db
+        conn = getattr(db, "_conn", None)
+        valid = False
+        if (
+            conn is not None
+            and db._quarantine_reason() is None
+            and _stat_db_file_identity(path) == candidate.identity
+        ):
+            cur_schema = _pragma_int(conn, "schema_version")
+            cur_data = _pragma_int(conn, "data_version")
+            if cur_schema is not None and cur_schema == candidate.schema_version and cur_data is not None:
+                prev_data = getattr(db, "_ro_last_data_version", None)
+                if prev_data is not None and cur_data != prev_data:
+                    observe_db_version_change(path, identity=candidate.identity)
+                db._ro_last_data_version = cur_data
+                valid = True
+        if valid:
+            return db
+        _physical_close_ro(db)
+
+    opener = open_fn if open_fn is not None else (lambda p: SessionDB(db_path=p, read_only=True))
+    db = opener(path)
+    conn = getattr(db, "_conn", None)
+    if (
+        type(db) is SessionDB
+        and getattr(db, "read_only", False)
+        and conn is not None
+        and identity is not None
+        and _stat_db_file_identity(path) == identity
+    ):
+        schema_ver = _pragma_int(conn, "schema_version")
+        data_ver = _pragma_int(conn, "data_version")
+        if schema_ver is not None:
+            db._ro_pool_owned = True
+            db._ro_pool_key = (path, identity[0], identity[1])
+            db._ro_pool_schema_version = schema_ver
+            db._ro_pool_epoch = epoch
+            db._ro_last_data_version = data_ver
+    return db
+
+
+def release_readonly(db: "SessionDB") -> bool:
+    """将借出的只读 ``SessionDB`` 归还至有界 LRU 池；若文件已替换/损坏/正在清理则物理关闭。"""
+    if db is None or not getattr(db, "_ro_pool_owned", False):
+        return False
+    key = getattr(db, "_ro_pool_key", None)
+    conn = getattr(db, "_conn", None)
+    can_reuse = (
+        key is not None
+        and conn is not None
+        and not getattr(conn, "in_transaction", False)
+        and db._quarantine_reason() is None
+        and _stat_db_file_identity(key[0]) == (key[1], key[2])
+    )
+    if can_reuse:
+        cur_schema = _pragma_int(conn, "schema_version")
+        if cur_schema is None or cur_schema != getattr(db, "_ro_pool_schema_version", None):
+            can_reuse = False
+
+    with _lock:
+        tearing_down = key is not None and key[0] in _tearing_down
+    if tearing_down:
+        can_reuse = False
+
+    evicted: List["SessionDB"] = []
+    parked = False
+    if can_reuse:
+        now = time.monotonic()
+        with _ro_pool_lock:
+            evicted.extend(_pop_expired_ro_locked(now))
+            if getattr(db, "_ro_pool_epoch", -1) == _ro_pool_epoch:
+                same_key_ids = [eid for eid, e in _ro_pool.items() if e.key == key]
+                while len(same_key_ids) >= _RO_POOL_PER_KEY_MAX:
+                    oldest_same = same_key_ids.pop(0)
+                    removed = _ro_pool.pop(oldest_same, None)
+                    if removed is not None:
+                        evicted.append(removed.db)
+                while len(_ro_pool) >= _RO_POOL_MAX:
+                    _eid, oldest = _ro_pool.popitem(last=False)
+                    evicted.append(oldest.db)
+                _ro_pool[id(db)] = _ROEntry(
+                    key=key,
+                    db=db,
+                    schema_version=getattr(db, "_ro_pool_schema_version", None),
+                    last_used=now,
+                    epoch=_ro_pool_epoch,
+                )
+                parked = True
+
+    for old_db in evicted:
+        _physical_close_ro(old_db)
+    if not parked:
+        _physical_close_ro(db)
+    return True
+
+
+def evict_idle_readonly(
+    db_path: Optional[str | Path] = None,
+    *,
+    under: Optional[str | Path] = None,
+) -> int:
+    """回收空闲只读池中的句柄（支持按单路径、目录子树或全量回收），绝不影响正在借用中的连接。"""
+    global _ro_pool_epoch
+    target_path = _resolve_main_db_path(db_path) if db_path is not None else None
+    under_root: Optional[Path] = None
+    if under is not None:
+        try:
+            under_root = Path(under).expanduser().resolve()
+        except OSError:
+            under_root = Path(under).expanduser()
+
+    popped: List["SessionDB"] = []
+    with _ro_pool_lock:
+        if target_path is None and under_root is None:
+            _ro_pool_epoch += 1
+            popped = [entry.db for entry in _ro_pool.values()]
+            _ro_pool.clear()
+        elif under_root is not None:
+            _ro_pool_epoch += 1
+            for entry_id, entry in list(_ro_pool.items()):
+                if _path_is_under(entry.path, under_root):
+                    _ro_pool.pop(entry_id, None)
+                    popped.append(entry.db)
+        else:
+            for entry_id, entry in list(_ro_pool.items()):
+                if entry.path == target_path:
+                    _ro_pool.pop(entry_id, None)
+                    popped.append(entry.db)
+
+    for db in popped:
+        _physical_close_ro(db)
+    return len(popped)
+
+
+atexit.register(evict_idle_readonly)
 
 
 def release_or_close(db: "SessionDB") -> None:

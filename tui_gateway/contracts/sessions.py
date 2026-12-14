@@ -82,6 +82,7 @@ class LiveSessionSnapshot(Result):
     resumed: str | None = None
     session_key: str | None = None
     messages_omitted: bool | None = None
+    tool_results_complete: bool | None = None
     hydrating: bool | None = None
     running: bool | None = None
     turn_started_at: float | None = None
@@ -191,6 +192,8 @@ class SessionResumeParams(SessionParams):
     # False: render image parts as "[image]" instead of their data URIs — a remote client reads a
     # transcript in kilobytes instead of re-transmitting every stored attachment (#116511).
     inline_images: bool = True
+    # 为 True 时在恢复消息中包含工具调用原始回执，供边缘层单次投影脱敏后直接复用，免去二次拉取消息接口。
+    include_tool_results: bool = False
 
 
 class SessionResumeResult(LiveSessionSnapshot):
@@ -220,6 +223,7 @@ method("session.activate", params=SessionActivateParams, result=SessionActivateR
 class SessionListParams(ProfileParams):
     title: str | None = None  # exact-title lookup (title as identity); windowless
     limit: int | None = None
+    offset: int | None = None
     include_hidden: bool = False
 
 

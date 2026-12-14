@@ -304,9 +304,9 @@ def _valid_page(source):
 def _current_file_hash(path):
     from .documents import _path, MAX_FILE_BYTES
     from .security import read_document_bytes
-    candidate=_path(path,{'.txt','.md','.docx','.xlsx','.xls','.xlsm','.csv','.pdf'})
-    data=read_document_bytes(candidate,MAX_FILE_BYTES)
-    return hashlib.sha256(data).hexdigest() if len(data)<=MAX_FILE_BYTES else None
+    candidate = _path(path, {'.txt', '.md', '.docx', '.xlsx', '.xls', '.xlsm', '.csv', '.pdf'})
+    data = read_document_bytes(candidate, MAX_FILE_BYTES)
+    return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
 
 
 def _document_versions(lineage):
