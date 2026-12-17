@@ -175,6 +175,9 @@ def _resolve_managed_path(
     if ".." in candidate.parts:
         raise HTTPException(status_code=400, detail="Path cannot contain '..'")
 
+    if for_write and candidate.is_symlink():
+        raise HTTPException(status_code=403, detail="Symlinks are not allowed for file writes")
+
     if for_write and not candidate.exists():
         parent = _canonical_path(candidate.parent)
         resolved = parent / candidate.name

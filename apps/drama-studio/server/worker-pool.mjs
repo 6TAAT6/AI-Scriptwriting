@@ -206,9 +206,11 @@ export class WorkerPool {
     }, nativeRuntime)
     this.defaultRefresh = this.refresh
   }
-  setLifecycleHooks({ isProfileBusy, onWorkerExit } = {}) {
+  setLifecycleHooks({ isProfileBusy, onWorkerExit, snapshotUnknownStates, resolveUnknownStates } = {}) {
     if (typeof isProfileBusy === 'function') this.isProfileBusy = isProfileBusy
     if (typeof onWorkerExit === 'function') this.onWorkerExit = onWorkerExit
+    if (typeof snapshotUnknownStates === 'function') this.snapshotUnknownStates = snapshotUnknownStates
+    if (typeof resolveUnknownStates === 'function') this.resolveUnknownStates = resolveUnknownStates
   }
   touch(profile) {
     if (typeof profile === 'string' && profile) this.lastActivity.set(profile, Date.now())
@@ -302,12 +304,22 @@ export class WorkerPool {
       this.modelsGeneration = (this.modelsGeneration || 0) + 1
       settings.apiKey = ''
       for (const provider of settings.providers || []) provider.apiKey = ''
-      const profiles = [...new Set([...this.workers.keys(), ...this.pending.keys()])].filter(profile => !this.revoking.has(profile))
+      // 跳过仍在冷启动中的 pending 员工（启动流程本身会读取最新配置），逐账号隔离执行并在全部完成后上报部分失败。
+      const profiles = [...this.workers.keys()].filter(profile => !this.revoking.has(profile) && !this.pending.has(profile))
+      const failedProfiles = []
       // 有界并发（4）批量刷新在线员工配置，避免同时拉起几十个 Python 子进程抖动宿主机。
       await runWithConcurrency(profiles, REFRESH_BATCH_CONCURRENCY, async profile => {
-        if (this.closed || this.revoking.has(profile)) return
-        await this.refresh(profile)
+        if (this.closed || this.revoking.has(profile) || this.pending.has(profile)) return
+        try {
+          await this.refresh(profile)
+        } catch (error) {
+          failedProfiles.push(profile)
+          console.error(`studio worker model refresh failed (${profile}):`, error?.message || 'unknown')
+        }
       })
+      if (failedProfiles.length) {
+        throw new Error(`部分员工模型目录暂未刷新（${failedProfiles.length}个账号）。`)
+      }
     })
     this.modelRefresh = pending
     return pending
@@ -425,6 +437,7 @@ export class WorkerPool {
         if ((this.activeConnections.get(profile) || 0) > 0 || this.isProfileBusy?.(profile)) continue
         const seenBeforeProbe = this.lastActivity.get(profile) ?? worker.startedAt ?? 0
         if (now - seenBeforeProbe < this.idleTimeoutMs) continue
+        const unknownSnap = this.snapshotUnknownStates?.(profile)
 
         // 向容器内部运行时发起故障关闭式探针，绝不中断任何在途创作或后台委派。
         const runtimeIdle = await Promise.resolve(this.probeWorkerIdle(worker, profile)).catch(() => false)
@@ -446,6 +459,8 @@ export class WorkerPool {
         ) {
           continue
         }
+        // 原生只读探针已确认空闲且无委派，按同代次安全清理遗留的断连未知态后再优雅停机。
+        if (unknownSnap) this.resolveUnknownStates?.(profile, unknownSnap)
 
         const task = (async () => {
           this.workers.delete(profile)
@@ -521,6 +536,7 @@ export class WorkerPool {
           inlineModelsGen = this.modelsGeneration || 0
           inlineInference = this.broker.scope(user.profile)
         } else {
+          inlineModelsGen = this.modelsGeneration || 0
           await this.refresh(user.profile)
         }
         this.assertGeneration(user.profile, generation)
@@ -588,9 +604,17 @@ export class WorkerPool {
         }
         this.assertGeneration(user.profile, generation)
         if (!ready || ended || spawnError || child.exitCode !== null || child.signalCode !== null || this.closed) throw new Error('账号创作进程未能就绪，请联系超级管理员。')
-        if (inlineInference && (this.modelsGeneration || 0) !== inlineModelsGen) {
+        let appliedModelsGen = inlineModelsGen
+        let catchupLoops = 0
+        while ((this.modelsGeneration || 0) !== appliedModelsGen && catchupLoops < 8) {
+          const targetGen = this.modelsGeneration || 0
           await this.refresh(user.profile)
           this.assertGeneration(user.profile, generation)
+          appliedModelsGen = targetGen
+          catchupLoops++
+        }
+        if ((this.modelsGeneration || 0) !== appliedModelsGen) {
+          throw new Error('模型配置连续变更，账号创作进程尚未对齐最新配置，请稍后重试。')
         }
         worker = { endpoint, token, profile: 'default', home, child, startedAt: Date.now() }
         if (this.startingChildren.get(user.profile) === child) this.startingChildren.delete(user.profile)

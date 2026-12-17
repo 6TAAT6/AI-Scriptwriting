@@ -44,7 +44,7 @@ def _fire_pre_api_request_hook(
     agent: Any, api_kwargs: Any, api_messages: Any, _llm_middleware_trace: Any, *, messages: Any,
     original_user_message: Any, approx_tokens: Any, total_chars: Any, retry_count: Any,
     api_call_count: Any, api_request_id: Any, api_start_time: Any, effective_task_id: Any,
-    turn_id: Any,
+    turn_id: Any, truncated_tool_call_retries: Any = 0,
 ) -> None:
     from agent.conversation_loop import _system_prompt_for_hooks
 
@@ -75,6 +75,7 @@ def _fire_pre_api_request_hook(
                 api_mode=agent.api_mode,
                 api_call_count=api_call_count,
                 retry_count=retry_count,
+                truncated_tool_call_retries=truncated_tool_call_retries,
                 request_messages=list(request_messages) if isinstance(request_messages, list) else [],
                 system_prompt=_system_prompt_for_hooks(api_kwargs, request_messages),
                 message_count=len(api_messages),
@@ -95,6 +96,7 @@ def build_api_request(
     system_message: Any, messages: Any, original_user_message: Any, approx_tokens: Any,
     total_chars: Any, retry_count: Any, api_call_count: Any, api_request_id: Any,
     api_start_time: Any, effective_task_id: Any, turn_id: Any,
+    truncated_tool_call_retries: Any = 0,
 ) -> ApiRequestBuild:
     """Assemble the attempt's request in the original order (every mutation happens BEFORE
     middleware/hooks/debug dumps observe the payload)."""
@@ -161,6 +163,7 @@ def build_api_request(
         total_chars=total_chars, retry_count=retry_count, api_call_count=api_call_count,
         api_request_id=api_request_id, api_start_time=api_start_time,
         effective_task_id=effective_task_id, turn_id=turn_id,
+        truncated_tool_call_retries=truncated_tool_call_retries,
     )
 
     if env_var_enabled("HERMES_DUMP_REQUESTS"):

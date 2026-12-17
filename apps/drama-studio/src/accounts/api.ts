@@ -1,7 +1,7 @@
 import { atom } from 'nanostores'
 import { publicError } from '../../shared/public-errors.mjs'
 import { type OrganizationId } from '../../shared/organizations.mjs'
-import { authorizeAccountCaches, purgeAccountCaches } from '../lib/cache-lifecycle'
+import { authorizeAccountCaches, purgeAccountCaches, suspendAccountCaches } from '../lib/cache-lifecycle'
 import { resolveAccountVersion } from '../lib/session-cache'
 
 export interface StudioUser {
@@ -206,12 +206,22 @@ export async function startCompanyLogin(switchAccount = false) {
   window.location.assign(result.url)
 }
 export async function completeCompanyLogin(ticket: string, state: string) {
-  clearAuthentication()
-  return setSession(await studioRequest<SessionResponse>('/auth/company/complete', 'POST', { ticket, state }))
+  suspendAuthentication()
+  try {
+    return setSession(await studioRequest<SessionResponse>('/auth/company/complete', 'POST', { ticket, state }))
+  } catch (reason) {
+    clearAuthentication()
+    throw reason
+  }
 }
 export async function launchCompanyLogin(code: string) {
-  clearAuthentication()
-  return setSession(await studioRequest<SessionResponse>('/auth/company/launch', 'POST', { code }))
+  suspendAuthentication()
+  try {
+    return setSession(await studioRequest<SessionResponse>('/auth/company/launch', 'POST', { code }))
+  } catch (reason) {
+    clearAuthentication()
+    throw reason
+  }
 }
 export async function activateCompanyAccount(activation_code: string) {
   return setSession(await studioRequest<SessionResponse>('/auth/company/activate', 'POST', { activation_code }))
@@ -234,6 +244,16 @@ export interface ActivationCode {
 export async function listActivationCodes() { return (await studioRequest<{ codes: ActivationCode[] }>('/admin/activation-codes')).codes }
 export async function generateActivationCode() { return studioRequest<{ code: string; activation_code: ActivationCode }>('/admin/activation-codes', 'POST', {}) }
 export async function deleteActivationCode(id: string) { return studioRequest<{ ok: true; deleted: string }>(`/admin/activation-codes/${encodeURIComponent(id)}`, 'DELETE', {}) }
+/** 公司工作台换票期间暂挂旧登录态与内存授权，待新身份确认后再决定保留同账号本地缓存还是全量清扫。 */
+export function suspendAuthentication() {
+  $authenticationNotice.set('')
+  sessionRevision += 1
+  csrfToken = ''
+  sessionExpiresAt = null
+  preloadedBootstrap = null
+  suspendAccountCaches()
+  $currentUser.set(null)
+}
 export function clearAuthentication(notice = '') {
   $authenticationNotice.set(notice)
   sessionRevision += 1

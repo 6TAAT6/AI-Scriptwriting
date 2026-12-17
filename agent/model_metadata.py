@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -2550,7 +2551,10 @@ def _strip_stale_thinking_for_estimate(messages: List[Dict[str, Any]]) -> List[D
 # same content strings — so unchanged history messages hit the memo even though the outer dicts are fresh
 # objects every turn.
 _MSG_TOKENS_CACHE: Dict[Any, Tuple[list, int, int]] = {}  # pins, text tokens, image count
+_MSG_TOKENS_CACHE_LOCK = threading.Lock()
 _MSG_TOKENS_CACHE_MAX = 4096
+# 超过此字节长度的字符串（如 Base64 图片与加密推理块）改为内容摘要做键，绝不强引用钉死在全局缓存中，避免长驻服务内存泄漏。
+_MSG_TOKENS_PIN_MAX_CHARS = 4096
 
 
 def _msg_fingerprint(value: Any, pins: list) -> Any:
@@ -2558,8 +2562,11 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
         return value
     t = type(value)
     if t is str:
-        pins.append(value)
-        return ("s", id(value))
+        if len(value) <= _MSG_TOKENS_PIN_MAX_CHARS:
+            pins.append(value)
+            return ("s", id(value))
+        digest = hashlib.blake2b(value.encode("utf-8", errors="surrogatepass"), digest_size=16).digest()
+        return ("h", len(value), digest)
     if t is int or t is float:
         return ("n", t.__name__, value)
     if t is dict:
@@ -2584,17 +2591,19 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
     except Exception:
         text, images = _compute()
         return text + images * image_cost
-    cached = _MSG_TOKENS_CACHE.get(key)
+    with _MSG_TOKENS_CACHE_LOCK:
+        cached = _MSG_TOKENS_CACHE.get(key)
     if cached is not None:
         return cached[1] + cached[2] * image_cost
     text, images = _compute()
     tokens = text + images * image_cost
-    _MSG_TOKENS_CACHE[key] = (pins, text, images)
-    while len(_MSG_TOKENS_CACHE) > _MSG_TOKENS_CACHE_MAX:
-        try:
-            _MSG_TOKENS_CACHE.pop(next(iter(_MSG_TOKENS_CACHE)))
-        except (StopIteration, KeyError, RuntimeError):
-            break
+    with _MSG_TOKENS_CACHE_LOCK:
+        _MSG_TOKENS_CACHE[key] = (pins, text, images)
+        while len(_MSG_TOKENS_CACHE) > _MSG_TOKENS_CACHE_MAX:
+            try:
+                _MSG_TOKENS_CACHE.pop(next(iter(_MSG_TOKENS_CACHE)))
+            except (StopIteration, KeyError, RuntimeError):
+                break
     return tokens
 
 

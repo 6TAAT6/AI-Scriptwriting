@@ -5,7 +5,7 @@ import type { SessionListRow } from '../../../shared/src/gateway-contract.genera
 import { workspace } from '../store/workspace'
 import { $currentUser, roleLabels, userInitial } from '../accounts/api'
 import { groupByRegion } from '../accounts/regions'
-import { $selectedSidebarProjectId, $sidebar, createSidebarProject, deleteSidebarSession, loadSidebar, patchSidebarProject, patchSidebarSession, revealSidebarWorkspace, sidebarSessionProjectId, sidebarSessionTitle } from '../lib/sidebar'
+import { $selectedSidebarProjectId, $sidebar, createSidebarProject, deleteSidebarSession, loadSidebar, patchSidebarProject, patchSidebarSession, revealSidebarWorkspace, sessionAliasFamily, sidebarSessionProjectId, sidebarSessionTitle } from '../lib/sidebar'
 import { Brand } from './Brand'
 import { CreateProjectDialog } from './CreateProjectDialog'
 import { DeleteChatDialog, SidebarDialog, SidebarMenu, type MenuAction, type MenuAnchor } from './SidebarMenu'
@@ -78,28 +78,51 @@ export function Sidebar({ active, theme, onTheme, onSettings, onCollapse, onSele
     return () => window.removeEventListener('keydown', listener)
   }, [active])
   const metadata = useMemo(() => new Map(sidebar.sessions.map(row => [row.id, row])), [sidebar.sessions])
+  const sessionTitleOf = useCallback((row: SessionListRow) =>
+    metadata.get(row.id)?.title || (!row.title || row.title === 'Bot Chat' ? '剧本创作工作区' : row.title), [metadata])
+  const sessionProjectOf = useCallback((id: string) => {
+    const projectId = metadata.get(id)?.projectId
+    return projectId === undefined ? 'default' : projectId
+  }, [metadata])
+  const isCurrentSession = useCallback((row: SessionListRow) =>
+    session.storedId === row.id || Boolean(row.resolved_id && session.storedId === row.resolved_id), [session.storedId])
   const visible = useMemo(() => navigation.sessions.filter(row => !metadata.get(row.id)?.archived), [navigation.sessions, metadata])
   const sessions = useMemo(() => {
     const query = search.toLocaleLowerCase()
-    return visible.filter(row => !query || `${sidebarSessionTitle(row.id, row.title, sidebar)} ${row.preview ?? ''}`.toLocaleLowerCase().includes(query))
+    return visible.filter(row => !query || `${sessionTitleOf(row)} ${row.preview ?? ''}`.toLocaleLowerCase().includes(query))
       .sort((a, b) => {
         const pinOrder = Number(Boolean(metadata.get(b.id)?.pinned)) - Number(Boolean(metadata.get(a.id)?.pinned))
         if (pinOrder) return pinOrder
         // 每个项目/最近分组都按最新创建的对话在前；置顶只决定分组内的第一层顺序。
         return (b.started_at ?? 0) - (a.started_at ?? 0)
       })
-  }, [visible, sidebar, search, metadata])
+  }, [visible, search, metadata, sessionTitleOf])
   const projects = useMemo(() => sidebar.projects.filter(project => !project.hidden).sort((a, b) => Number(b.pinned) - Number(a.pinned)), [sidebar.projects])
   const sessionsByProject = useMemo(() => {
     const grouped = new Map<string | null, SessionListRow[]>()
     for (const row of sessions) {
-      const pid = sidebarSessionProjectId(row.id, sidebar)
+      const pid = sessionProjectOf(row.id)
       const list = grouped.get(pid)
       if (list) list.push(row)
       else grouped.set(pid, [row])
     }
     return grouped
-  }, [sessions, sidebar])
+  }, [sessions, sessionProjectOf])
+  const { runningProjectIds, unreadProjectIds } = useMemo(() => {
+    const runningSet = new Set<string | null>()
+    const unreadSet = new Set<string | null>()
+    for (const row of visible) {
+      const pid = sessionProjectOf(row.id)
+      const activeHere = session.storedId === row.id || Boolean(row.resolved_id && session.storedId === row.resolved_id)
+      if (runningSessions.has(row.id) || Boolean(row.resolved_id && runningSessions.has(row.resolved_id)) || activeHere && conversationActive) {
+        runningSet.add(pid)
+      }
+      if (unreadSessions.has(row.id) || Boolean(row.resolved_id && unreadSessions.has(row.resolved_id))) {
+        unreadSet.add(pid)
+      }
+    }
+    return { runningProjectIds: runningSet, unreadProjectIds: unreadSet }
+  }, [visible, sessionProjectOf, runningSessions, unreadSessions, session.storedId, conversationActive])
   const recent = sessionsByProject.get(null) ?? []
   const readingHistory = startup.history || Boolean(navigation.loadingMore)
   const historyFailed = !readingHistory && Boolean(navigation.historyIncomplete)
@@ -119,7 +142,10 @@ export function Sidebar({ active, theme, onTheme, onSettings, onCollapse, onSele
   }
   const updateSession = async (id: string, patch: Parameters<typeof patchSidebarSession>[1], message: string) => {
     const ok = await patchSidebarSession(id, patch)
-    if (ok) { setNotice(message); if (patch.archived && session.storedId === id) workspace.newConversation() }
+    if (ok) {
+      setNotice(message)
+      if (patch.archived && sessionAliasFamily(id, navigation.sessions).has(session.storedId)) workspace.newConversation()
+    }
     return ok
   }
   const selectProject = (id: string | null) => {
@@ -160,22 +186,26 @@ export function Sidebar({ active, theme, onTheme, onSettings, onCollapse, onSele
     ]
   } else if (menu?.kind === 'session') {
     const row = metadata.get(menu.id), id = menu.id
+    const navRow = navigation.sessions.find(item => item.id === id)
+    const isThisCurrentRunning = Boolean(navRow ? isCurrentSession(navRow) : session.storedId === id) && conversationRunning
+    const isThisRowRunning = isThisCurrentRunning || runningSessions.has(id) || Boolean(navRow?.resolved_id && runningSessions.has(navRow.resolved_id))
     actions = [
       { label: row?.pinned ? '取消置顶' : '置顶', icon: row?.pinned ? <PinOff size={16} /> : <Pin size={16} />, run: () => { void updateSession(id, { pinned: !row?.pinned }, row?.pinned ? '聊天已取消置顶' : '聊天已置顶') } },
       { label: '编辑名称', icon: <Pencil size={16} />, run: () => setDialog({ kind: 'session-name', id, title: menu.title }) },
       { label: '归档聊天', icon: <Archive size={16} />, divider: true,
-        disabled: session.storedId === id && conversationRunning, run: () => { void updateSession(id, { archived: true }, '') } },
-      { label: '删除聊天', icon: <Trash2 size={16} />, danger: true, disabled: session.storedId === id && conversationRunning,
+        disabled: isThisRowRunning, run: () => { void updateSession(id, { archived: true }, '') } },
+      { label: '删除聊天', icon: <Trash2 size={16} />, danger: true, disabled: isThisRowRunning,
         run: () => { $sidebar.set({ ...$sidebar.get(), error: '' }); setDeleting({ id, title: menu.title }) } }
     ]
   }
   const isRunning = (row: SessionListRow) => runningSessions.has(row.id) || Boolean(row.resolved_id && runningSessions.has(row.resolved_id))
-    || session.storedId === row.id && conversationActive
+    || isCurrentSession(row) && conversationActive
   const isUnread = (row: SessionListRow) => unreadSessions.has(row.id) || Boolean(row.resolved_id && unreadSessions.has(row.resolved_id))
   const renderSession = (row: SessionListRow) => {
-    const title = sidebarSessionTitle(row.id, row.title, sidebar)
-    return <div key={row.id} className={`sidebar-session-item ${session.storedId === row.id ? 'active' : ''}`} onContextMenu={event => showMenu(event, 'session', row.id, title)}>
-      <button className={`session-row ${session.storedId === row.id ? 'active' : ''}`} disabled={draftBusy} title={title} onClick={() => { leaveEmployeeConversation(); void workspace.open(row.id); onSelect() }}><>{isRunning(row) ? <LoaderCircle className="sidebar-running" size={14} aria-label={`${title}正在创作`} /> : isUnread(row) ? <span className="sidebar-unread" aria-label={`${title}有新回复`} /> : <MessageSquare size={14} />}</><span>{title}</span>{metadata.get(row.id)?.pinned && <Pin className="session-pin" size={11} />}<time>{row.started_at ? SIDEBAR_DATE_FORMAT.format(new Date(row.started_at * 1000)) : ''}</time></button>
+    const title = sessionTitleOf(row)
+    const activeRow = isCurrentSession(row)
+    return <div key={row.id} className={`sidebar-session-item ${activeRow ? 'active' : ''}`} onContextMenu={event => showMenu(event, 'session', row.id, title)}>
+      <button className={`session-row ${activeRow ? 'active' : ''}`} disabled={draftBusy} title={title} onClick={() => { leaveEmployeeConversation(); void workspace.open(row.id); onSelect() }}><>{isRunning(row) ? <LoaderCircle className="sidebar-running" size={14} aria-label={`${title}正在创作`} /> : isUnread(row) ? <span className="sidebar-unread" aria-label={`${title}有新回复`} /> : <MessageSquare size={14} />}</><span>{title}</span>{metadata.get(row.id)?.pinned && <Pin className="session-pin" size={11} />}<time>{row.started_at ? SIDEBAR_DATE_FORMAT.format(new Date(row.started_at * 1000)) : ''}</time></button>
       <button className="icon-button sidebar-more" aria-label={`${title}的更多操作`} aria-haspopup="menu" aria-expanded={menu?.kind === 'session' && menu.id === row.id} disabled={unavailable} onClick={event => showMenu(event, 'session', row.id, title)}><MoreHorizontal size={15} /></button>
     </div>
   }
@@ -190,8 +220,8 @@ export function Sidebar({ active, theme, onTheme, onSettings, onCollapse, onSele
       {projects.map(project => {
         const projectSessions = sessionsByProject.get(project.id) ?? []
         const expanded = !collapsed.has(project.id)
-        const running = visible.some(row => sidebarSessionProjectId(row.id, sidebar) === project.id && isRunning(row))
-        const unread = visible.some(row => sidebarSessionProjectId(row.id, sidebar) === project.id && isUnread(row))
+        const running = runningProjectIds.has(project.id)
+        const unread = unreadProjectIds.has(project.id)
         return <section key={project.id} className="sidebar-project" aria-label={project.title}>
           <div className={`sidebar-project-row ${selectedProject === project.id ? 'selected' : ''}`} onContextMenu={event => showMenu(event, 'project', project.id, project.title)}>
             <button className="project-group" aria-label={`选择项目${project.title}`} aria-current={selectedProject === project.id ? 'true' : undefined} aria-expanded={expanded} disabled={draftBusy} onClick={() => { selectProject(project.id); setCollapsed(current => { const next = new Set(current); if (selectedProject === project.id && expanded) next.add(project.id); else next.delete(project.id); return next }) }}><FolderOpen className="sidebar-project-folder" size={17} /><span className="sidebar-project-title">{project.title}</span>{!expanded && (running ? <span className="sidebar-project-status"><LoaderCircle className="sidebar-running" size={15} aria-label={`${project.title}中有创作正在进行`} /></span> : unread ? <span className="sidebar-project-status"><span className="sidebar-unread" aria-label={`${project.title}中有新回复`} /></span> : null)}{project.pinned && <Pin size={12} />}</button>

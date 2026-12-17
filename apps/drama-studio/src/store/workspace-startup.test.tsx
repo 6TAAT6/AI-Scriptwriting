@@ -95,3 +95,44 @@ it('后台恢复当前对话时保持输入区，恢复响应不覆盖等待期�
   expect(local.session.get().storedId).toBe('')
   expect(local.startup.get().history).toBe(false)
 })
+
+it('容器冷启动期间经只读预读先出侧栏对话列表，WS 返回后平滑接管且不重复恢复上次对话', async () => {
+  const wsList = pending<{ sessions: { id: string; title?: string }[] }>()
+  const models = pending<typeof catalog>()
+  const resume = pending<{ session_id: string; stored_session_id: string; info: {}; messages: []; message_count: number }>()
+  let resumeCalls = 0
+  const local = new Workspace({
+    profile: 'studio-cold123456789012',
+    materials: async () => ({ project: null, sources: [] }),
+    prefetchSessions: async () => [{ id: 'saved-1', title: '离线预读剧本', started_at: 100 }],
+    rpc: (async method => {
+      if (method === 'session.list') return wsList.promise
+      if (method === 'session.active_list') return { sessions: [] }
+      if (method === 'model.options') return models.promise
+      if (method === 'session.resume') { resumeCalls++; return resume.promise }
+      if (method === 'subagent.list') return { subagents: [] }
+      if (method === 'session.events.since') return { events: [] }
+      throw new Error('意外 RPC：' + method)
+    }) as WorkspaceApi['rpc']
+  })
+  localStorage.setItem('drama-studio:studio-cold123456789012:selected', 'saved-1')
+  const initialized = local.initialize(true)
+  try {
+    // WS session.list 尚未返回，侧栏列表已通过只读预读立刻填充并解除 history loading，且仅触发 1 次恢复。
+    await waitFor(() => expect(local.navigation.get().sessions.map(r => r.id)).toEqual(['saved-1']))
+    expect(local.startup.get().history).toBe(false)
+    expect(local.startup.get().models).toBe(true)
+    await waitFor(() => expect(resumeCalls).toBe(1))
+    // 容器启动就绪后 WS session.list 到达：平滑更新为权威列表且不会二次调用 session.resume。
+    wsList.resolve({ sessions: [{ id: 'saved-2', title: '最新剧本' }, { id: 'saved-1', title: '离线预读剧本' }] })
+    models.resolve(catalog)
+    await initialized
+    expect(local.navigation.get().sessions.map(r => r.id)).toEqual(['saved-2', 'saved-1'])
+    expect(resumeCalls).toBe(1)
+  } finally {
+    wsList.resolve({ sessions: [] })
+    models.resolve(catalog)
+    resume.resolve({ session_id: 'live-1', stored_session_id: 'saved-1', info: {}, messages: [], message_count: 0 })
+    await initialized
+  }
+})

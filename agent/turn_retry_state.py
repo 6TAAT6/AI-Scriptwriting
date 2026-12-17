@@ -34,6 +34,8 @@ class TurnRetryState:
     invalid_encrypted_content_retry_attempted: bool = False
     native_compaction_reject_retry_attempted: bool = False
     image_shrink_retry_attempted: bool = False
+    # HTTP 413 触发内联图片缩放恢复的尝试次数（最多 2 轮：常规 + 激进）。
+    payload_image_shrink_attempts: int = 0
     multimodal_tool_content_retry_attempted: bool = False
     reasoning_mandatory_retry_attempted: bool = False
     oauth_1m_beta_retry_attempted: bool = False

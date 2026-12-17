@@ -23,6 +23,8 @@ import time
 import webbrowser  # noqa: F401  (tests patch auth_mod.webbrowser.open; same module object)
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+import copy
 from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timezone
@@ -366,8 +368,8 @@ def _model_level_key_env(provider_id: str) -> str:
     so credential resolution must consult it (#106336).
     """
     try:
-        from hermes_cli.config import load_config
-        model_cfg = (load_config() or {}).get("model")
+        from hermes_cli.config import load_config_readonly
+        model_cfg = (load_config_readonly() or {}).get("model")
     except Exception:
         return ""
     if not isinstance(model_cfg, dict):
@@ -522,9 +524,15 @@ def _load_global_auth_store() -> Dict[str, Any]:
     """Load the global-root auth store (read-only fallback, mtime-memoised); ``{}`` when absent or
     unreadable — a malformed global store must never break profile reads."""
     global _global_auth_store_cache
+    batch = None if _IN_AUTH_STORE_LOCK.get() else _BATCH_AUTH_STORE.get()
+    batch_key = f"__global__:{get_hermes_home()}" if batch is not None else ""
+    if batch is not None and batch_key in batch:
+        return batch[batch_key]
     global_path = _global_auth_file_path()
     if global_path is None or not global_path.exists():
         _global_auth_store_cache = None
+        if batch is not None:
+            batch[batch_key] = {}
         return {}
     try:
         cache_key: Optional[Tuple[str, Tuple[int, int, int, int]]] = (
@@ -533,22 +541,29 @@ def _load_global_auth_store() -> Dict[str, Any]:
         cache_key = None
     cached = _global_auth_store_cache
     if cache_key is not None and cached is not None and cached[:2] == cache_key:
+        if batch is not None:
+            batch[batch_key] = cached[2]
         return cached[2]
     if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("HOME"):
         real_root = Path(os.environ["HOME"]) / ".hermes" / "auth.json"
         try:
             if os.path.normcase(os.path.abspath(global_path)) == os.path.normcase(os.path.abspath(real_root)):
                 _global_auth_store_cache = None
+                if batch is not None:
+                    batch[batch_key] = {}
                 return {}
         except Exception:
             pass
     try:
-        store = _load_auth_store(global_path)
+        # 全局兜底库自带文件指纹缓存，强制绕过单次批读快照，避免把旧快照挂在新指纹下。
+        store = _load_auth_store(global_path, _bypass_batch=True)
     except Exception:
         _global_auth_store_cache = None
         return {}
     if cache_key is not None:
         _global_auth_store_cache = (*cache_key, store)
+    if batch is not None:
+        batch[batch_key] = store
     return store
 
 
@@ -733,17 +748,55 @@ def _auth_store_lock(
     with _file_lock(
         lock_path, _auth_lock_holder_for(auth_path), timeout_seconds,
         f"Timed out waiting for auth store lock ({lock_path})"):
-        yield
+        # 持锁事务内禁止读取批读快照并主动失效旧缓存，保证锁内读改写始终基于磁盘最新代次合并。
+        batch = _BATCH_AUTH_STORE.get()
+        if batch is not None:
+            batch.clear()
+        lock_tok = _IN_AUTH_STORE_LOCK.set(True)
+        try:
+            yield
+        finally:
+            _IN_AUTH_STORE_LOCK.reset(lock_tok)
 
 
 def _empty_auth_store() -> Dict[str, Any]:
     return {"version": AUTH_STORE_VERSION, "providers": {}}
 
 
-def _load_auth_store(auth_file: Optional[Path] = None) -> Dict[str, Any]:
+# 批量只读探测作用域内的 auth.json 快照缓存（持锁事务内自动绕过，写回时立即清空，避免并发覆盖或轮询重复读盘）。
+_BATCH_AUTH_STORE: ContextVar[Optional[Dict[str, Dict[str, Any]]]] = ContextVar(
+    "_BATCH_AUTH_STORE", default=None
+)
+_IN_AUTH_STORE_LOCK: ContextVar[bool] = ContextVar("_IN_AUTH_STORE_LOCK", default=False)
+
+
+@contextmanager
+def batch_auth_store_reads():
+    """在单次供应商探测作用域内复用 auth.json 只读快照，进入写锁或写入时自动绕过并失效。"""
+    if _BATCH_AUTH_STORE.get() is not None:
+        yield
+        return
+    token = _BATCH_AUTH_STORE.set({})
+    try:
+        yield
+    finally:
+        _BATCH_AUTH_STORE.reset(token)
+
+
+def _load_auth_store(
+    auth_file: Optional[Path] = None, *, _bypass_batch: bool = False, readonly: bool = False
+) -> Dict[str, Any]:
     auth_file = auth_file or _auth_file_path()
+    batch = None if (_bypass_batch or _IN_AUTH_STORE_LOCK.get()) else _BATCH_AUTH_STORE.get()
+    batch_key = str(auth_file) if batch is not None else ""
+    if batch is not None and batch_key in batch:
+        return batch[batch_key] if readonly else copy.deepcopy(batch[batch_key])
     if not auth_file.exists():
-        return _empty_auth_store()
+        empty = _empty_auth_store()
+        if batch is not None:
+            batch[batch_key] = empty
+            return empty if readonly else copy.deepcopy(empty)
+        return empty
     try:
         raw = json.loads(auth_file.read_text(encoding="utf-8-sig"))
     except OSError:
@@ -778,6 +831,9 @@ def _load_auth_store(auth_file: Optional[Path] = None) -> Dict[str, Any]:
         raw.setdefault("providers", {})
         if isinstance(raw.get("providers"), dict):
             _migrate_stale_nous_portal_url(raw["providers"])
+        if batch is not None:
+            batch[batch_key] = raw
+            return raw if readonly else copy.deepcopy(raw)
         return raw
 
     if isinstance(raw, dict) and isinstance(raw.get("systems"), dict):  # legacy "systems" format
@@ -804,6 +860,9 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(timezone.utc).isoformat()
     _save_private_json(auth_file, auth_store, fsync_dir=True)
+    batch = _BATCH_AUTH_STORE.get()
+    if batch is not None:
+        batch.clear()
     if target_path is not None:
         # A write-through to the global root must not be masked by the mtime memo: on coarse-mtime
         # filesystems a read-after-write in the same tick would keep serving the pre-write store.
@@ -954,26 +1013,26 @@ def read_credential_pool(provider_id: Optional[str] = None) -> Dict[str, Any]:
 
     In profile mode the global-root ``auth.json`` is a read-only fallback applied per provider ONLY
     when the profile has zero entries for it (``hermes auth add`` in the profile shadows global)."""
-    pool = _load_auth_store().get("credential_pool")
+    pool = _load_auth_store(readonly=True).get("credential_pool")
     pool = pool if isinstance(pool, dict) else {}
     global_pool = _load_global_auth_store().get("credential_pool")
     global_pool = global_pool if isinstance(global_pool, dict) else {}
 
     if provider_id is None:
-        merged = dict(pool)
+        merged = copy.deepcopy(pool) if pool else {}
         for gp_key, gp_entries in global_pool.items():
             existing = merged.get(gp_key)
             if not (isinstance(gp_entries, list) and gp_entries):
                 continue
             if not (isinstance(existing, list) and existing):  # profile wins when it has ANY entries
-                merged[gp_key] = list(gp_entries)
+                merged[gp_key] = copy.deepcopy(gp_entries)
         return merged
 
     provider_entries = pool.get(provider_id)
     if isinstance(provider_entries, list) and provider_entries:
-        return list(provider_entries)
+        return copy.deepcopy(provider_entries)
     global_entries = global_pool.get(provider_id)
-    return list(global_entries) if isinstance(global_entries, list) else []
+    return copy.deepcopy(global_entries) if (isinstance(global_entries, list) and global_entries) else []
 
 
 _POOL_STATUS_FIELDS = (
@@ -1217,11 +1276,11 @@ def nous_token_has_billing_scope() -> bool:
 
 def get_active_provider() -> Optional[str]:
     """Return the currently active provider ID from auth store."""
-    return _load_auth_store().get("active_provider")
+    return _load_auth_store(readonly=True).get("active_provider")
 
 
 def _active_provider_is(normalized: str) -> bool:
-    active = (_load_auth_store().get("active_provider") or "").strip().lower()
+    active = (_load_auth_store(readonly=True).get("active_provider") or "").strip().lower()
     return bool(active) and active == normalized
 
 
@@ -1236,8 +1295,8 @@ def _config_selects_provider(normalized: str) -> bool:
     Anthropic credentials for that slot even when the main model is another provider; otherwise
     Claude Code OAuth entries get pruned by ``load_pool("anthropic")`` and MoA advisors fail with
     "no ANTHROPIC_API_KEY" while the picker says Anthropic is logged in."""
-    from hermes_cli.config import load_config
-    cfg = load_config()
+    from hermes_cli.config import load_config_readonly
+    cfg = load_config_readonly()
     if _slot_selects(cfg.get("model"), normalized):
         return True
     # ``auxiliary.<task>.provider: copilot`` selects the provider for that task the same way a MoA
@@ -1332,8 +1391,8 @@ def _keyless_provider_has_explicit_config(normalized: str) -> bool:
         from agent.vertex_adapter import has_explicit_vertex_config
         return bool(has_explicit_vertex_config())
     if normalized == "bedrock":
-        from hermes_cli.config import load_config
-        bedrock_cfg = load_config().get("bedrock")
+        from hermes_cli.config import load_config_readonly
+        bedrock_cfg = load_config_readonly().get("bedrock")
         return isinstance(bedrock_cfg, dict) and bool(str(bedrock_cfg.get("region") or "").strip())
     return False
 
@@ -1546,7 +1605,7 @@ def _openrouter_auto_detected(scoped_key_env: Callable[[str], str]) -> bool:
 def _logged_in_oauth_active_provider(*, skip_free_tier: bool = False) -> Optional[str]:
     """auth.json ``active_provider`` when it is a registry provider that reports logged in."""
     try:
-        _maybe = _load_auth_store().get("active_provider")
+        _maybe = _load_auth_store(readonly=True).get("active_provider")
         if _maybe == "nous":
             from hermes_cli.anon_auth import guest_enabled, has_guest
             if has_guest() and (skip_free_tier or not guest_enabled()):
@@ -1570,8 +1629,8 @@ def _config_model_provider() -> Tuple[Any, Optional[str]]:
     dashboard's Ink chat parked every session on Setup Required while ``hermes chat`` worked
     (#108383)."""
     try:
-        from hermes_cli.config import load_config
-        model_cfg = (load_config() or {}).get("model")
+        from hermes_cli.config import load_config_readonly
+        model_cfg = (load_config_readonly() or {}).get("model")
         provider = model_cfg.get("provider") if isinstance(model_cfg, dict) else None
         provider = provider.strip().lower() if isinstance(provider, str) else ""
         provider = _plugin_aliases().get(provider, provider)
@@ -2223,8 +2282,8 @@ def _get_azure_foundry_auth_status() -> Dict[str, Any]:
     ``AZURE_FOUNDRY_API_KEY``."""
     info: Dict[str, Any] = {"provider": "azure-foundry"}
     try:
-        from hermes_cli.config import load_config, get_env_value_prefer_dotenv
-        cfg = load_config()
+        from hermes_cli.config import load_config_readonly, get_env_value_prefer_dotenv
+        cfg = load_config_readonly()
     except Exception:
         cfg = {}
     model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
@@ -2297,6 +2356,13 @@ _API_KEY_BASE_URL_RESOLVERS: Dict[str, Callable[[str, str, str], str]] = {
 
 def resolve_api_key_provider_credentials(provider_id: str) -> Dict[str, Any]:
     """Resolve API key and base URL for an API-key provider."""
+    from agent.secret_scope import batch_env_file_reads
+
+    with batch_env_file_reads(), batch_auth_store_reads():
+        return _resolve_api_key_provider_credentials_impl(provider_id)
+
+
+def _resolve_api_key_provider_credentials_impl(provider_id: str) -> Dict[str, Any]:
     pconfig = _registry_lookup(provider_id)
     if not pconfig or pconfig.auth_type != "api_key":
         raise AuthError(

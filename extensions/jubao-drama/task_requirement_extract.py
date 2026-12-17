@@ -13,12 +13,14 @@ _CELL = r'(?<![A-Za-z0-9])[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?(?![
 _EDIT_ACTION = r'(?:修订|修正|微调|调整|润色|优化|完善|修改|重写|改写|改)'
 # 扩充/输出/推进/精修/精简/丰富是员工要稿时的常用说法（“将每集正文扩充到1000字”“继续输出第9集和第10集的剧本正文”）。
 _CREATIVE_ACTION = rf'(?:{_EDIT_ACTION}|续写|扩写|扩充|输出|推进|精修|精简|丰富|完成(?![了的])|展开|改编|编写|写出|创作|生成|整理|列出|给出|给我|(?:只|先)给|(?:先|请|直接)出|(?<!\w)出|写)'
-_DRAFT_TARGET = r'(?:每一?集(?:的)?(?:正文|剧本|内容|大纲|集纲)|下一批|(?<!第)\d{1,4}\s*[-—–~～到至]\s*\d{1,4}\s*集|剧本|短剧|正文|大纲|细纲|集纲|梗概|人设|人物小传|小说|故事|分镜|提示词|方案|方向|场景示例|短场景|稿件|原稿|前稿|上稿|上一稿|这集|这一集|第[^。！？\n]{0,12}集)'
+_DRAFT_TARGET = r'(?:每一?集(?:的)?(?:正文|剧本|内容|大纲|集纲)|下一批|(?<!第)\d{1,4}\s*[-—–~～到至]\s*\d{1,4}\s*[集章]|剧本|短剧|正文|大纲|章纲|细纲|卷纲|总纲|提纲|集纲|梗概|人设|人物小传|小说|故事|分镜|提示词|方案|方向|场景示例|短场景|稿件|原稿|前稿|上稿|上一稿|这[集章]|这一[集章]|第[^。！？\n]{0,12}[集章])'
 # 员工常把集数说在前面：“第三集在这个基础上扩充至1000字左右”“第7集全都重写”；“修改得很好”这类评价不算。
 _TARGET_FIRST_ACTION = r'(?:扩充|扩写|续写|重写|改写|精简|精修|润色|修改|修订|调整|丰富)(?![得的过了好])'
-_DELIVERY_KIND = re.compile(r'剧本正文|正文剧本|正文|分集大纲|集纲|故事梗概|梗概|大纲|人物小传|人设|人物分析|方案|方向|分镜|提示词|小说|短剧|剧本')
+_DELIVERY_KIND = re.compile(r'剧本正文|正文剧本|正文|分集大纲|分章大纲|章纲|细纲|卷纲|总纲|提纲|集纲|故事梗概|梗概|大纲|人物小传|人设|人物分析|方案|方向|分镜|提示词|小说|短剧|剧本')
 _OUTPUT_KINDS = {'剧本正文':'script', '正文剧本':'script', '正文':'script', '剧本':'script',
-                 '分集大纲':'outline', '集纲':'outline', '故事梗概':'outline', '梗概':'outline', '大纲':'outline',
+                 '分集大纲':'outline', '分章大纲':'outline', '章纲':'outline', '细纲':'outline',
+                 '卷纲':'outline', '总纲':'outline', '提纲':'outline', '集纲':'outline',
+                 '故事梗概':'outline', '梗概':'outline', '大纲':'outline',
                  '人物小传':'analysis', '人设':'analysis', '人物分析':'analysis', '方案':'analysis', '方向':'analysis',
                  '分镜':'document', '提示词':'document', '小说':'novel', '短剧':'script'}
 
@@ -171,6 +173,8 @@ def _delegation_source(rows, identifier, turn_id, *, allow_legacy=False):
 def _legacy_binary_original(text, row):
     """仅恢复已落盘Web旧包装；固定二进制提示不含附件正文，不能兼容自由文本展开。"""
     from hermes_constants import get_hermes_home
+    from .capability_selection import strip_model_switch_prefix
+    text = strip_model_switch_prefix(text)
     marker = '\n\n--- Attached Context ---\n\n'
     if (row.get('_session_source') != 'web' or type(row.get('_row_id')) is not int
             or row.get('display_metadata') or not text.startswith('【本轮语言偏好】\n')
@@ -208,16 +212,19 @@ def _legacy_binary_original(text, row):
 
 def source_for_turn(user_message, history, turn_id, *, allow_legacy=False):
     """只核对宿主当前user行，不从数据库猜最近一个同文消息。"""
+    from .capability_selection import strip_model_switch_prefix
     incoming = _text(user_message)
     if not incoming.strip() or not isinstance(history, list):
         return None
     latest = next((row for row in reversed(history) if isinstance(row, dict) and row.get('role') == 'user'), None)
+    normalized_incoming = strip_model_switch_prefix(incoming)
     if (not latest or latest.get('_compressed_summary') or latest.get('display_kind')
-            or incoming.lstrip().startswith(('[System:', '[CONTEXT', '[ASYNC', '[Your active task list'))):
+            or normalized_incoming.lstrip().startswith(('[System:', '[CONTEXT', '[ASYNC', '[Your active task list'))):
         return None
     staged = _text(latest.get('content'))
+    normalized_staged = strip_model_switch_prefix(staged)
     original = context_reference_original(latest.get('content'), latest.get('display_metadata'))
-    if original == '' or incoming not in {staged, original}:
+    if original == '' or (incoming not in {staged, original} and normalized_incoming not in {normalized_staged, strip_model_switch_prefix(original) if original is not None else None}):
         return None
     legacy_provenance = None
     if original is None and '--- Attached Context ---' in staged:
@@ -227,7 +234,7 @@ def source_for_turn(user_message, history, turn_id, *, allow_legacy=False):
         legacy_provenance = {'kind': 'studio_binary_reference_v1', 'message_row_id': latest['_row_id'],
                              'stored_message_sha256': hashlib.sha256(staged.encode()).hexdigest(),
                              'original_prefix_sha256': hashlib.sha256(original.encode()).hexdigest()}
-    authored = original if original is not None else incoming
+    authored = strip_model_switch_prefix(original if original is not None else incoming)
     wrapper = {}
     if authored.startswith('【本轮语言偏好】\n') and _STUDIO_BODY in authored:
         header, authored = authored.split(_STUDIO_BODY, 1)
@@ -298,7 +305,7 @@ def cancelled_delivery_plan(text):
 def _delivery_text(text):
     """参考对象不成为交付目标；明确先做的阶段优先于随后扩写计划。"""
     without_references = re.sub(
-        r'(?:根据|基于|参考|按照|对照|结合)[^，,。；;\n]{0,60}?(?:分集大纲|大纲|集纲|剧本|正文|原稿|前稿|方案|设定|资料|附件)', '', text)
+        r'(?:根据|基于|参考|按照|对照|结合)[^，,。；;\n]{0,60}?(?:分集大纲|分章大纲|大纲|章纲|细纲|卷纲|总纲|提纲|集纲|剧本|正文|原稿|前稿|方案|设定|资料|附件)', '', text)
     fragments = [part.strip() for part in re.split(r'[，,。；;\n]', without_references) if part.strip()]
     actions = [part for part in fragments if re.search(_CREATIVE_ACTION, part) and _DELIVERY_KIND.search(part)]
     first = next((part for part in actions if re.search(r'(?:^|现在|本轮)\s*先', part)), None)
@@ -321,13 +328,19 @@ def _output_kind(text):
         return 'analysis'
     target = _delivery_text(text)
     matches = list(_DELIVERY_KIND.finditer(target))
+    has_chapter_target = bool(re.search(rf'(?:第\s*{_NUMBER}\s*[章回]|下一[章回]|本[章回])', target)) and not re.search(r'集|剧本|短剧|分镜', target)
     if not matches:
-        return 'script'
+        # 剥离参考大纲/章纲后（如“根据章纲写第十一章”“继续写第十一章”“接着写下一章”），明确按章/回写作的目标归为小说正文。
+        return 'novel' if has_chapter_target else 'script'
     # 人设和故事梗概可以是一份提纲；短场景示例不会把方向分析变成整篇正文。
     kinds = {_OUTPUT_KINDS[item[0]] for item in matches}
     if kinds <= {'analysis','outline'}:
         return 'outline' if 'outline' in kinds else 'analysis'
-    return _OUTPUT_KINDS[matches[-1][0]]
+    result = _OUTPUT_KINDS[matches[-1][0]]
+    # “根据章纲写第十一章正文”中，通用词“正文”默认映射为 script，但目标明确是“第X章/回”且非大纲/剧本时应归为 novel。
+    if result == 'script' and has_chapter_target and matches[-1][0] == '正文':
+        return 'novel'
+    return result
 
 
 def _market(value):
@@ -416,6 +429,12 @@ def _authored_request(body):
     return text.strip()
 
 
+_SAVE_COMPLAINT_QUESTION = re.compile(
+    r'^(?:请(?:问)?)?(?:你|它|系统|助手)?\s*(?:怎么|为啥|为什么|为何)(?:一直|老是|总是|还是|还|根本|迟迟|死活)?'
+    r'(?:不|没|没有|未)(?:给我|帮我|把[^。！？\n]{0,30})?(?:保存|另存|存稿|归档|导出|生成文件|输出文件|写成文件|转成文件)'
+)
+
+
 def _read_only_intent(direct, *, question_only, exclusive_read):
     """只读来自请求动作或明确禁写，不由交付说明里的“检查/统计”等词触发。"""
     if question_only or exclusive_read:
@@ -424,7 +443,9 @@ def _read_only_intent(direct, *, question_only, exclusive_read):
     if _delivery_requested(direct):
         # 禁止重新创作仍可明确交付已有正文；真正只读或禁导出由上层/交付解析拒绝。
         return False
-    if re.search(r'(?:不|不要|不能|无需|禁止|不得)(?:再|重新)?(?:写稿|改稿|改写正文|重写正文|生成新稿|生成新集|保存(?:新)?稿件|保存新稿|另存|导出)', direct):
+    if _SAVE_COMPLAINT_QUESTION.search(direct.strip()):
+        return False
+    if re.search(r'(?:不|不要|(?<!能)不能|无需|禁止|不得)(?:再|重新)?(?:写稿|改稿|改写正文|重写正文|生成新稿|生成新集|保存(?:新)?稿件|保存新稿|另存|导出)', direct):
         return True
     prefix=r'(?:^|[。；;，,\n])\s*(?:(?:请|帮我|现在|本轮|本次|这轮|这一轮|先|再|重新|只|仅|做|实际)\s*)*'
     read_action=r'(?:只读|读取|阅读|回读|读完|查看|核对|核查|比对|检查|统计|分析|评估|审稿|解释|说明|记录(?:这些|这个|以下|上述))'
@@ -456,7 +477,14 @@ def extract(source, previous_task, *, known_names=(), selected_agent=''):
         if language == '中文':
             add('script_language', '简体中文', 'language=' + settings['language'], origin='studio_settings')
 
-    affirmative = re.sub(rf'(?:不要|不能|不必|无需|禁止|不得|不)(?:再|重新)?{_CREATIVE_ACTION}[^。！？;；\n]*', '', direct)
+    affirmative = re.sub(rf'(?:不要|(?<!能)不能|不必|无需|禁止|不得|不)(?:再|重新)?{_CREATIVE_ACTION}[^。！？;；\n]*', '', direct)
+    # 剥离指代历史已产出正文的定语（如“之前输出过的章纲”），防止历史引用被误判为本轮新创作。
+    affirmative = re.sub(
+        r'(?:之前|前面|刚才|刚刚|上面|上文|已有|已经|此前|先前)?(?:生成|输出|写|创作|撰写|修改|修订|润色|调整|整理)(?:过|好|完)的'
+        r'|(?:之前|前面|刚才|刚刚|上面|上文|此前|先前)(?:生成|输出|写|创作|撰写|修改|修订|润色|调整)的',
+        '',
+        affirmative,
+    )
     # 已选主 Agent 的“完整改编”是入口动作；先交付原作分析，不把附件或质疑提升为新阶段授权。
     from .agent_profiles import CAPABILITIES
     short_adaptation = bool(re.fullmatch(r'(?:请\s*)?完整改编[。！!\s]*', _authored_request(body)))
@@ -466,18 +494,21 @@ def extract(source, previous_task, *, known_names=(), selected_agent=''):
                     # “你给的版本太中国修仙了……重新生成”“重新生成一版”：句末的重新生成就是要新稿。
                     or re.search(r'(?:重新|再)(?:生成|写|出|创作)(?:一版|一遍|一份|一下)?[。！!\s]*(?:$|\n)', affirmative)
                     or short_adaptation)
-    question_only = bool(re.search(r'^(?:请(?:问)?)?(?:怎么|如何|为什么|解释|说明|教我)', affirmative.strip()))
+    question_only = (
+        bool(re.search(r'^(?:请(?:问)?)?(?:怎么|如何|为什么|解释|说明|教我)', affirmative.strip()))
+        and not _SAVE_COMPLAINT_QUESTION.search(affirmative.strip())
+    )
     if question_only:
         creative = False
-    continuation = bool(re.fullmatch(r'(?:请)?继续(?:写|下一集|上一任务|下一批)?[。！!\s]*', direct))
+    continuation = bool(re.fullmatch(r'(?:请)?继续(?:写|下一[集章]|上一任务|下一批)?[。！!\s]*', direct))
     # 系统建议卡片“按当前进度继续写下一批 3—4 集……”里“继续”不在句首，同样是要稿件。
     numbered_continuation = bool(re.search(rf'(?<![不别勿])(?<!不要|不用|暂停|停止)(?:继续|接着)(?:写|生成|输出|创作|撰写)?'
-                                           rf'(?:第\s*{_NUMBER}\s*集|下一集|下一批|后面|后续)', affirmative))
+                                           rf'(?:第\s*{_NUMBER}\s*[集章回]|下一[集章回]|下一批|后面|后续)', affirmative))
     continuation = continuation or numbered_continuation
     if continuation:
         creative = creative or numbered_continuation or bool(previous_task.get('creative'))
     exclusive_read = bool(re.search(r'(?:^|[。；;\n])\s*(?:(?:本轮|本次|现在|请)\s*)?(?:只读|仅(?:做)?(?:核对|核查|比对|读取)|只(?:做)?(?:核对|核查|比对|读取))', direct))
-    explicit_change = bool(re.search(rf'(?:^|[。；;，,\n])\s*(?:(?:请|然后|随后|再|读完后|阅读后|本轮|现在)\s*)*(?:再)?{_CREATIVE_ACTION}(?=第|这|该|正文|稿件|剧本|大纲|小说|前稿|原稿)', affirmative))
+    explicit_change = bool(re.search(rf'(?:^|[。；;，,\n])\s*(?:(?:请|然后|随后|再|读完后|阅读后|本轮|现在)\s*)*(?:再)?{_CREATIVE_ACTION}(?=第|这|该|正文|稿件|剧本|大纲|章纲|细纲|卷纲|总纲|提纲|小说|前稿|原稿)', affirmative))
     if exclusive_read and not explicit_change:
         creative = False
     read_only = not creative and _read_only_intent(direct,question_only=question_only,exclusive_read=exclusive_read)
@@ -486,7 +517,8 @@ def extract(source, previous_task, *, known_names=(), selected_agent=''):
         output_kind = 'analysis' if short_adaptation else _output_kind(affirmative)
     elif read_only and re.search(r'分析|评估|审稿', direct):
         output_kind = 'analysis'
-    if continuation and not re.search(r'大纲|集纲|梗概|人设|剧本|正文|小说|分镜|提示词|改编方向|analysis|方案', direct):
+    explicit_chapter_write = bool(re.search(rf'(?:第\s*{_NUMBER}\s*[章回]|下一[章回])', direct)) and not re.search(r'大纲|章纲|细纲|卷纲|总纲|提纲|集纲|梗概', direct)
+    if continuation and not explicit_chapter_write and not re.search(r'大纲|章纲|细纲|卷纲|总纲|提纲|集纲|梗概|人设|剧本|正文|小说|分镜|提示词|改编方向|analysis|方案', direct):
         output_kind = previous_task.get('output_kind') or output_kind
     delivery = _delivery_text(affirmative) if creative else direct
     requested_range = episode_range(delivery)

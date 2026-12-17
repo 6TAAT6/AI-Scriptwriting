@@ -31,6 +31,7 @@ applySkin('yaoye')
 document.documentElement.style.setProperty('--yy-mark-dark', `url("${markGradient}")`)
 function disconnected() { clearPreloadedBootstrap(); void purgeAccountCaches(); stopWorkspaceSync(); disconnectWorkspace() }
 function authenticated() { stopWorkspaceSync(); disconnectWorkspace(); startWorkspaceSync() }
-window.addEventListener('pagehide', () => workspace.abortInflightRequests())
+window.addEventListener('pagehide', () => { workspace.flushPendingDraftPersist(); workspace.abortInflightRequests() })
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') workspace.flushPendingDraftPersist() })
 root.render(<WorkspaceBoundary><MaintenanceGate><AuthGate onAuthenticated={authenticated} onLogout={disconnected}><App /></AuthGate></MaintenanceGate></WorkspaceBoundary>)
 if (import.meta.hot) import.meta.hot.dispose(() => { clearPreloadedBootstrap(); stopWorkspaceSync(); root.unmount(); gateway.stop() })

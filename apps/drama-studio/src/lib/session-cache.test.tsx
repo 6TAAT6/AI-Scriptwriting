@@ -333,6 +333,8 @@ test('热切本人会话 <10ms 秒开渲染缓存，并走 since_row_id + If-Non
     messagesEtag: '"msg-v2"',
     documentsRevision: 'doc-rev-2',
     documentsEtag: '"doc-v2"',
+    documentsComplete: true,
+    documentsProject: cachedProject,
     project: cachedProject,
     sources: []
   }, userA.profile)

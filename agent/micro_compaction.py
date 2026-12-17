@@ -146,7 +146,15 @@ class MicroCompactionMixin:
             )
             return None
 
-        message = response.choices[0].message
+        choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+        if not choices:
+            logger.info("micro-summarization returned empty choices")
+            return None
+        first_choice = choices[0]
+        message = first_choice.get("message") if isinstance(first_choice, dict) else getattr(first_choice, "message", None)
+        if message is None:
+            logger.info("micro-summarization returned choice without message")
+            return None
         content = message.get("content") if isinstance(message, dict) else getattr(message, "content", message)
         content = (content if isinstance(content, str) else str(content) if content else "").strip()
 
@@ -497,6 +505,9 @@ class MicroCompactionMixin:
         for msg in result:
             prev = merged[-1] if merged else None
             if _plain_user(msg) and _plain_user(prev):
+                # 写时拷贝 prev，避免后续 DB 同步遇到 stale_generation 回退时已原位污染共享历史字典。
+                prev = dict(prev)
+                merged[-1] = prev
                 prev["content"] = "\n\n".join(c for c in (prev["content"], msg["content"]) if c)
                 drop_stale_api_content(prev)  # merged content invalidates the api_content sidecar
                 # The originals stay in display history as compacted rows; showing the join too

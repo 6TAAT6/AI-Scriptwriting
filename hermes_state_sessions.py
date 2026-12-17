@@ -1810,23 +1810,26 @@ class SessionSessionsMixin:
         if not ids:
             return {}
         statuses: Dict[str, str] = {sid: "empty" for sid in ids}
-        rows = self._read_all(f"""
-            SELECT m.session_id, m.role,
-                   m.tool_calls IS NOT NULL AS has_tool_calls,
-                   m.finish_reason
-            FROM messages m
-            JOIN (
-                SELECT session_id, MAX(id) AS max_id
-                FROM messages
-                WHERE session_id IN ({_session_ids_placeholders(ids)})
-                GROUP BY session_id
-            ) latest ON m.id = latest.max_id
-        """, ids)
-        for row in rows:
-            statuses[row["session_id"]] = classify_session_status(
-                role=row["role"], has_tool_calls=bool(row["has_tool_calls"]),
-                finish_reason=row["finish_reason"],
-            )
+        # 分批（每批 500）查询，防止大工作区会话数超 999 触发 SQLite 变量数上限错误。
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            rows = self._read_all(f"""
+                SELECT m.session_id, m.role,
+                       m.tool_calls IS NOT NULL AS has_tool_calls,
+                       m.finish_reason
+                FROM messages m
+                JOIN (
+                    SELECT session_id, MAX(id) AS max_id
+                    FROM messages
+                    WHERE session_id IN ({_session_ids_placeholders(chunk)})
+                    GROUP BY session_id
+                ) latest ON m.id = latest.max_id
+            """, chunk)
+            for row in rows:
+                statuses[row["session_id"]] = classify_session_status(
+                    role=row["role"], has_tool_calls=bool(row["has_tool_calls"]),
+                    finish_reason=row["finish_reason"],
+                )
         return statuses
 
     def assert_export_safe(self, session_id: str, max_messages: Optional[int] = None) -> int:

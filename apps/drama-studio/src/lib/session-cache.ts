@@ -34,6 +34,9 @@ export interface CachedSessionSnapshot {
   messagesEtag?: string | null
   documentsRevision?: string | null
   documentsEtag?: string | null
+  /** 仅当 documentsProject 来自完整的 /session-documents 200 回执时为 true，才允许配对发起条件请求。 */
+  documentsComplete?: boolean
+  documentsProject?: ProjectSummary | null
   project: ProjectSummary | null
   sources: Artifact[]
   updatedAt: number
@@ -292,6 +295,12 @@ export class SelfSessionCache {
     void this.pendingPurgePromise.then(() => this.pruneForeignEntries(targetOwner, targetEpoch)).catch(() => {})
   }
 
+  /** 换票登录期间暂挂内存授权：禁止读写并清空内存热副本，保留持久化 IDB 待新身份校验后放行或清空。 */
+  suspend(): void {
+    this.authVerified = false
+    this.memory.clear()
+  }
+
   /** 同步撤销认证态、清空内存 LRU，并触发 IndexedDB 全量清空（清空完成前阻断全部读写）。 */
   purge(): Promise<void> {
     this.purgeEpoch += 1
@@ -415,6 +424,12 @@ export class SelfSessionCache {
     if (!this.isAuthorized(profile) || !isAllowedSelfSessionId(storedId)) return false
     const owner = this.owner!
     const epoch = this.purgeEpoch
+    const hasCompleteDocs = Boolean(
+      input.documentsComplete === true
+      && input.documentsProject
+      && input.documentsProject.artifacts.length > 0
+      && (input.documentsEtag || input.documentsRevision)
+    )
     const entry: CachedSessionSnapshot = {
       schema: 1,
       scopeKey: makeScopeKey(owner, storedId),
@@ -429,8 +444,10 @@ export class SelfSessionCache {
       latestRowId: input.latestRowId ?? extractLatestRowId(input.messages),
       dataVersion: input.dataVersion ?? null,
       messagesEtag: input.messagesEtag ?? null,
-      documentsRevision: input.documentsRevision ?? null,
-      documentsEtag: input.documentsEtag ?? null,
+      documentsRevision: hasCompleteDocs ? (input.documentsRevision ?? null) : null,
+      documentsEtag: hasCompleteDocs ? (input.documentsEtag ?? null) : null,
+      documentsComplete: hasCompleteDocs,
+      documentsProject: hasCompleteDocs ? (input.documentsProject ?? null) : null,
       project: input.project,
       sources: input.sources,
       // 保证同毫秒连续写入仍具有严格递增的时间戳，使 IndexedDB 最近 20 条 LRU 淘汰顺序确定。

@@ -152,18 +152,34 @@ function parseSuggestions(source: string): NextStepSuggestion[] {
 
 /** 部分中转会删掉代码围栏，只保留独占一行的协议名。 */
 function trailingInlineSuggestions(text: string, streaming: boolean): SuggestionMessage | null {
+  // 快速短路：非流式且全文无 studio-suggestions 标记，或流式态全文既无标记末尾也不可能命中半截前缀时直接返回。
+  const hasMarker = /studio-suggestions/i.test(text)
+  if (!hasMarker) {
+    if (!streaming) return null
+    const tailStart = text.lastIndexOf('\n') + 1
+    const lastTrimmed = text.slice(tailStart).trim().toLowerCase()
+    if (!lastTrimmed.startsWith('studio-') || lastTrimmed.length > MARKER.length || !MARKER.startsWith(lastTrimmed)) {
+      return null
+    }
+  }
   let fence = ''
   let offset = 0
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n')
+  const lastIndex = lines.length - 1
+  for (let i = 0; i <= lastIndex; i++) {
+    const line = lines[i]
     const boundary = /^\s*(`{3,}|~{3,})(.*)$/.exec(line)
     if (fence) {
       if (boundary && boundary[1][0] === fence[0] && boundary[1].length >= fence.length && !boundary[2].trim()) fence = ''
     } else if (boundary) {
       fence = boundary[1]
     } else {
-      const opening = /^[ \t]*studio-suggestions[ \t]*[:：][ \t]*/i.exec(line)
-      const tail = text.slice(offset).trim().toLowerCase()
-      const partial = streaming && tail.startsWith('studio-') && MARKER.startsWith(tail)
+      const opening = hasMarker ? /^[ \t]*studio-suggestions[ \t]*[:：][ \t]*/i.exec(line) : null
+      let partial = false
+      if (!opening && streaming && i === lastIndex) {
+        const lineTrimmed = line.trim().toLowerCase()
+        partial = lineTrimmed.startsWith('studio-') && lineTrimmed.length <= MARKER.length && MARKER.startsWith(lineTrimmed)
+      }
       if (opening || partial) {
         const prose = text.slice(0, offset).trimEnd()
         if (/(?:示例|代码|JSON|数据结构|格式示范)/i.test(prose.slice(-1200))) return null

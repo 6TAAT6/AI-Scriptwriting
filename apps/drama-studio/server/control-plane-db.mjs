@@ -24,6 +24,7 @@ export function openControlPlaneDb(dbPath, { mode = 0o600 } = {}) {
   mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(dbPath)
   let closed = false
+  let auxFilesSecured = false
   try {
     db.exec('PRAGMA journal_mode = WAL;')
     db.exec('PRAGMA synchronous = FULL;')
@@ -87,8 +88,11 @@ export function openControlPlaneDb(dbPath, { mode = 0o600 } = {}) {
       try {
         const result = fn(db)
         db.exec('COMMIT')
-        chmodBestEffort(`${dbPath}-wal`, mode)
-        chmodBestEffort(`${dbPath}-shm`, mode)
+        if (!auxFilesSecured) {
+          chmodBestEffort(`${dbPath}-wal`, mode)
+          chmodBestEffort(`${dbPath}-shm`, mode)
+          auxFilesSecured = true
+        }
         return result
       } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* 事务已回滚时忽略 */ }

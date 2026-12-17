@@ -42,6 +42,13 @@ def load_config():
     return _config_mod.load_config()
 
 
+def load_config_readonly():
+    return _config_mod.load_config_readonly()
+
+
+_ORIG_LOAD_CONFIG = load_config
+
+
 def get_compatible_custom_providers(config=None):
     return _config_mod.get_compatible_custom_providers(config)
 

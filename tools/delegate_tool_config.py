@@ -112,6 +112,13 @@ def _get_independent_completions() -> bool:
     completion messages that land as each finishes. Off = one consolidated message when the whole call is done."""
     return is_truthy_value(_cfg().get("independent_completions", False))
 
+def _get_prefix_stagger_seconds() -> float:
+    """delegation.prefix_stagger_seconds：批量同路由子代理等待首子代理预热提示词缓存的最长秒数（0 表示关闭，上限 60 秒）。"""
+    return _knob(
+        "prefix_stagger_seconds", None, lambda v: min(60.0, max(0.0, float(v))), 0.0,
+        "delegation.prefix_stagger_seconds=%r is not a number; the prompt-cache warm-up wait is off",
+    )
+
 def _get_worktree_isolation() -> bool:
     """delegation.worktree_isolation (bool, default False): each child gets its own
     git worktree off the parent's HEAD so parallel children never contend for one

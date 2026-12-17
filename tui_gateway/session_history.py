@@ -261,6 +261,138 @@ def _is_text_only_busy_payload(content: Any) -> bool:
     return isinstance(content, (str, int, float)) or (isinstance(content, dict) and _history_text_only_part(content))
 
 
+_MERGED_USER_SEGMENTS_KEY = "merged_user_segments"
+_MODEL_SWITCH_LINE_RE = re.compile(
+    r"^\[System: The active model for this chat has changed to [^\n\]]+\."
+    r"(?: From this point forward, use this runtime metadata when answering questions about what model/provider is active\.)?\]$"
+)
+_LEADING_GATEWAY_NOTICE_RE = re.compile(
+    r"^(\[System: (?:"
+    r"The active model for this chat has changed to [^\n\]]+\."
+    r"(?: From this point forward, use this runtime metadata when answering questions about what model/provider is active\.)?"
+    r"|The user has (?:changed|cleared) the (?:assistant's personality|personality overlay)\.[^\n\]]*"
+    r"|Your previous (?:response|tool call|message) [^\n\]]+"
+    r"|The previous response was cut off [^\n\]]+"
+    r"|Continue now\. Execute the required tool calls [^\n\]]+"
+    r"|This conversation is now being answered on a different interface: [^\n\]]+"
+    r"|These tools stay listed for this conversation [^\n\]]+"
+    r"|the previous turn ended UNFINISHED — [^\n\]]+"
+    r"|You edited code in this turn, [^\n\]]+"
+    r"|You are a Hermes kanban worker\. [^\n\]]+"
+    r")\])[ \t]*\r?\n(?:[ \t]*\r?\n)*"
+)
+_STUDIO_HEADER_START = "【本轮语言偏好】\n"
+_STUDIO_USER_MARKER = "\n\n【用户本轮消息】\n"
+
+
+def _has_merge_evidence(row: Any) -> bool:
+    """判断历史行是否带有 _merge_consecutive_users 留下的合并证据。"""
+    if not isinstance(row, dict):
+        return False
+    if row.get("_merged_turn_prefix") or row.get("_absorbed_row_ids"):
+        return True
+    for key in ("_absorbed_message_uids", "absorbed_message_uids"):
+        val = row.get(key)
+        if isinstance(val, list) and any(isinstance(item, str) and item for item in val):
+            return True
+        if isinstance(val, str) and val.strip() not in ("", "[]", "null"):
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, list) and any(isinstance(item, str) and item for item in parsed):
+                    return True
+            except (ValueError, TypeError):
+                pass
+    return False
+
+
+def _starts_with_complete_studio_block(text: str) -> bool:
+    """判断文本是否以完整的工作台控制头（含起止边界，兼容 CRLF）开头。"""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.startswith(_STUDIO_HEADER_START):
+        return False
+    marker_idx = norm.find(_STUDIO_USER_MARKER)
+    if marker_idx < 0:
+        return False
+    nested_header = norm.find(f"\n\n{_STUDIO_HEADER_START}", len(_STUDIO_HEADER_START))
+    return nested_header < 0 or nested_header > marker_idx
+
+
+def _sanitize_public_display_metadata(metadata: Any) -> dict | None:
+    """剔除仅供服务端重建真实分段边界使用的内部字段，不把原始标记偏移透传给前端。"""
+    if not isinstance(metadata, dict):
+        return metadata
+    if _MERGED_USER_SEGMENTS_KEY not in metadata:
+        return metadata
+    cleaned = {k: v for k, v in metadata.items() if k != _MERGED_USER_SEGMENTS_KEY}
+    return cleaned or None
+
+
+def _extract_trusted_merged_segments(text: str, row: Any) -> tuple[list[str] | None, bool] | None:
+    """若行内存在 _merge_consecutive_users 写入的可信分段跨度，直接按真实边界切出用户段并丢弃网关标记段。"""
+    if not isinstance(row, dict):
+        return None
+    meta = row.get("display_metadata")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except (ValueError, TypeError):
+            meta = None
+    raw = meta.get(_MERGED_USER_SEGMENTS_KEY) if isinstance(meta, dict) else None
+    if not (isinstance(raw, dict) and raw.get("content_len") == len(text) and isinstance(raw.get("segments"), list)):
+        return None
+    cursor = 0
+    user_segments: list[str] = []
+    for item in raw["segments"]:
+        if not isinstance(item, dict):
+            return None
+        start, end, kind = item.get("start"), item.get("end"), item.get("kind")
+        if (
+            type(start) is not int or type(end) is not int
+            or start < cursor or end < start or end > len(text)
+            or kind not in ("user", "gateway_notice")
+        ):
+            return None
+        cursor = end
+        if kind == "user":
+            piece = text[start:end]
+            if piece.strip():
+                user_segments.append(piece)
+    if not user_segments:
+        return None, True
+    return user_segments, False
+
+
+def _project_merged_user_segments(text: Any, row: Any = None) -> tuple[list[str] | None, bool]:
+    """返回 (可信用户分段列表或 None, 是否应作为纯系统提示隐藏)。
+    1) 优先依据 _merge_consecutive_users 记录的真实合并分段边界精确剥离网关标记；
+    2) 兼容历史库中尚无分段元数据的旧合并行，仅在行首剥离已知网关提示，绝不扫描句间或尾部用户引用。"""
+    if not isinstance(text, str):
+        return None, False
+    trusted = _extract_trusted_merged_segments(text, row)
+    if trusted is not None:
+        return trusted
+    if not text.lstrip().startswith("[System:"):
+        return None, False
+    cursor = text.lstrip()
+    peeled = 0
+    peeled_model_switch = False
+    while True:
+        match = _LEADING_GATEWAY_NOTICE_RE.match(cursor)
+        if not match:
+            break
+        peeled += 1
+        if _MODEL_SWITCH_LINE_RE.match(match.group(1)):
+            peeled_model_switch = True
+        cursor = cursor[match.end():]
+    if peeled == 0:
+        return None, False
+    if not cursor.strip() or cursor.lstrip().startswith("[System:"):
+        return None, True
+    if not (peeled_model_switch or _has_merge_evidence(row) or _starts_with_complete_studio_block(cursor)):
+        return None, True
+    return [cursor], False
+
+
 def _is_display_hidden_marker(role: str | None, text: str) -> bool:
     """Gateway notices (model-switch, personality) persist as role=user ``[System: …]`` rows so strict providers
     accept them mid-history; they must never render as a user bubble. Filtering in this one projection hides
@@ -582,7 +714,9 @@ def _enforce_resume_wire_budget(messages: list[dict]) -> tuple[list[dict], bool,
 
 def _cap_resume_payload_wire_bytes(payload: dict, *, include_tool_results: bool = False) -> dict:
     """对整份 session.resume result 载荷（含 inflight/open_requests/todo_state/info）实施 28MB 序列化硬上限。"""
-    if _wire_json_size({"jsonrpc": "2.0", "id": "x" * 64, "result": payload}) <= _RESUME_ENVELOPE_MAX_BYTES:
+    # 预留足够覆盖服务端允许的最大 128 字符请求编号（backend.mjs:550）及转义余量的外层 JSON-RPC 信封开销。
+    max_req_id = "x" * 160
+    if _wire_json_size({"jsonrpc": "2.0", "id": max_req_id, "result": payload}) <= _RESUME_ENVELOPE_MAX_BYTES:
         return payload
     # 1) 先收敛超大附属状态字段（inflight / todo_state / open_requests），避免附属字段单独撑破帧上限。
     inflight = payload.get("inflight")
@@ -599,16 +733,38 @@ def _cap_resume_payload_wire_bytes(payload: dict, *, include_tool_results: bool 
     for aux_key in ("todo_state", "open_requests"):
         if aux_key in payload and _wire_json_size(payload[aux_key]) > 512 * 1024:
             payload[aux_key] = _shrink_wire_value(payload[aux_key], str_limit=512)
-    # 2) 若整包仍超预算，从最旧可见消息依次裁剪并标明 messages_omitted=True，使前端自动走 HTTP 分页补齐。
+    # 2) 若整包仍超预算，按单次 O(N) 倒序字节预算保留最新消息并标明 messages_omitted=True，使前端自动走 HTTP 分页补齐。
     msgs = list(payload.get("messages") or [])
-    removed = False
-    while msgs and _wire_json_size({"jsonrpc": "2.0", "id": "x" * 64, "result": {**payload, "messages": msgs}}) > _RESUME_ENVELOPE_MAX_BYTES:
-        if len(msgs) == 1:
-            trimmed_only, _ = _trim_oversized_single_row(msgs[0], 2 * 1024 * 1024)
-            msgs = [trimmed_only] if _wire_json_size(trimmed_only) <= 4 * 1024 * 1024 else []
-            removed = True
+    if not msgs:
+        return payload
+    projected_shell = {**payload, "messages": []}
+    if "hydrating" not in projected_shell:
+        projected_shell["messages_omitted"] = True
+    if include_tool_results:
+        projected_shell["tool_results_complete"] = False
+    envelope_base = _wire_json_size({"jsonrpc": "2.0", "id": max_req_id, "result": projected_shell})
+    remaining = _RESUME_ENVELOPE_MAX_BYTES - envelope_base
+    kept_reversed: list[dict] = []
+    used = 0
+    for row in reversed(msgs):
+        row_size = _wire_json_size(row)
+        # json.dumps 默认列表分隔符 ", " 占 2 字节。
+        sep = 2 if kept_reversed else 0
+        if used + sep + row_size > remaining:
             break
-        msgs.pop(0)
+        kept_reversed.append(row)
+        used += sep + row_size
+    removed = len(kept_reversed) < len(msgs)
+    if kept_reversed:
+        kept_reversed.reverse()
+        msgs = kept_reversed
+    else:
+        single_budget = max(0, min(2 * 1024 * 1024, remaining))
+        if single_budget > 0:
+            trimmed_only, _ = _trim_oversized_single_row(msgs[-1], single_budget)
+            msgs = [trimmed_only] if _wire_json_size(trimmed_only) <= remaining else []
+        else:
+            msgs = []
         removed = True
     if removed:
         payload["messages"] = msgs
@@ -616,6 +772,9 @@ def _cap_resume_payload_wire_bytes(payload: dict, *, include_tool_results: bool 
             payload["messages_omitted"] = True
         if include_tool_results:
             payload["tool_results_complete"] = False
+        # 用真实生产序列化器做 O(1) 兜底复核，确保最终整帧严格不超过 _RESUME_ENVELOPE_MAX_BYTES。
+        while msgs and _wire_json_size({"jsonrpc": "2.0", "id": max_req_id, "result": payload}) > _RESUME_ENVELOPE_MAX_BYTES:
+            msgs.pop(0)
     return payload
 
 
@@ -640,6 +799,15 @@ def _history_to_messages_with_meta(
         content_text = _user_image_display_text(m.get("content")) if role == "user" else None
         if content_text is None:
             content_text = _coerce_message_text(m.get("content"), image_urls=image_urls)
+        display_segments: list[str] | None = None
+        if role == "user" and not m.get("display_kind"):
+            projected_segments, is_hidden_merged = _project_merged_user_segments(content_text, m)
+            if is_hidden_merged:
+                continue
+            if projected_segments is not None:
+                content_text = "\n\n".join(projected_segments)
+                if len(projected_segments) > 1:
+                    display_segments = [_DISCORD_TRIGGERING_NOTE_RE.sub(r"\1", seg) for seg in projected_segments]
         if _is_display_hidden_marker(role, content_text):
             continue
         if role == "user":
@@ -703,8 +871,12 @@ def _history_to_messages_with_meta(
         display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
         if display_kind:
             msg["display_kind"] = display_kind
+        if display_segments is not None:
+            msg["display_segments"] = display_segments
         if m.get("display_metadata"):
-            msg["display_metadata"] = m["display_metadata"]
+            public_meta = _sanitize_public_display_metadata(m["display_metadata"])
+            if public_meta:
+                msg["display_metadata"] = public_meta
         messages.append(msg)
     projected = project_history_commentary(messages, home=profile_home)
     if not include_tool_results:

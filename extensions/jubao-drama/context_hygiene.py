@@ -50,7 +50,11 @@ def _text_fields(row):
 
 
 def _parse_web_envelope(text):
-    if not isinstance(text, str) or not text.startswith(_CONTROL_START) or _USER_BODY not in text:
+    from .capability_selection import strip_model_switch_prefix
+    if not isinstance(text, str):
+        return None
+    text = strip_model_switch_prefix(text)
+    if not text.startswith(_CONTROL_START) or _USER_BODY not in text:
         return None
     return text.split(_USER_BODY, 1)[1]
 
@@ -259,7 +263,7 @@ def _result_field(row):
 
 
 def _text_digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return hashlib.blake2b(value.encode("utf-8", errors="surrogatepass"), digest_size=16).hexdigest()
 
 
 def _args_digest(raw) -> str:

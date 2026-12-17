@@ -138,30 +138,67 @@ def latest_user_content(request):
     return ""
 
 
-def invocation_commands(content):
+_MODEL_SWITCH_PREFIX = re.compile(
+    r"^(?:\[System: The active model for this chat has changed to [^\n\]]+\. "
+    r"From this point forward, use this runtime metadata when answering questions about what model/provider is active\.\]\s*\n\s*)+"
+)
+_STUDIO_CONTROL_START = "【本轮语言偏好】\n"
+
+
+def strip_model_switch_prefix(text):
+    """剥离切换模型与压缩合并时宿主前置的系统切换提示；仅当其后紧跟受信任工作台控制头时剥离，不接受正文伪造。"""
+    if not isinstance(text, str) or not text.startswith("[System: The active model for this chat has changed to "):
+        return text
+    stripped = _MODEL_SWITCH_PREFIX.sub("", text, count=1)
+    return stripped if stripped.startswith(_STUDIO_CONTROL_START) else text
+
+
+def declared_agent(content):
+    """从受信任工作台控制头的【本轮创作能力】读取当前生效的主 Agent，供历史回放对齐能力归属。"""
+    if not isinstance(content, str):
+        content = flatten_message_text(content if isinstance(content, list) else [content])
+    content = strip_model_switch_prefix(content)
+    marker = "\n\n【用户本轮消息】\n"
+    if not content.startswith(_STUDIO_CONTROL_START) or marker not in content:
+        return None
+    control = content.split(marker, 1)[0]
+    match = re.search(r"\n【本轮创作能力】\n([^\n]+)(?:\n|$)", control)
+    if not match:
+        return None
+    try:
+        payload = json.loads(match[1])
+    except ValueError:
+        return None
+    agent = payload.get("agent") if isinstance(payload, dict) else None
+    return agent if isinstance(agent, str) and agent in CAPABILITIES and CAPABILITIES[agent]["kind"] == "agent" else None
+
+
+def invocation_commands_status(content):
+    """解析受信任能力操作并显式区分合法命令、非法操作与空操作，避免非法操作退化为旧快照补齐。"""
     # 图片和音频只提供素材，不能把其元数据当作能力操作。
     if not isinstance(content, str):
         content = flatten_message_text(content if isinstance(content, list) else [content])
+    content = strip_model_switch_prefix(content)
     marker = "\n\n【用户本轮消息】\n"
-    if content.startswith("【本轮语言偏好】\n") and marker in content:
+    if content.startswith(_STUDIO_CONTROL_START) and marker in content:
         control, content = content.split(marker, 1)
         match = re.search(r"\n【本轮能力操作】\n([^\n]+)(?:\n|$)", control)
         if match:
             try:
                 operations = json.loads(match[1])
             except ValueError:
-                return []
+                return "invalid", []
             if not isinstance(operations, list) or len(operations) > len(CAPABILITIES):
-                return []
+                return "invalid", []
             commands = []
             for operation in operations:
                 if (not isinstance(operation, dict) or set(operation) != {"id", "action"}
                         or not isinstance(operation["id"], str) or operation["id"] not in CAPABILITIES
                         or operation["action"] not in ("enable", "disable")):
-                    return []
+                    return "invalid", []
                 commands.append(("调用" if operation["action"] == "enable" else "停用", operation["id"]))
             if operations:
-                return commands
+                return "commands", commands
     # 旧客户端可能把明确的“使用”指令保存为空操作；只恢复原始正文开头的直接指令。
     content = re.split(r"\n\n--- (?:Attached Context|Context Warnings) ---", content, maxsplit=1)[0]
     commands = []
@@ -172,7 +209,60 @@ def invocation_commands(content):
             break
         commands.append(("调用" if match[1] == "使用" else match[1], _NAMES[match[2]]))
         content = tail
-    return commands
+    return ("commands" if commands else "empty"), commands
+
+
+def invocation_commands(content):
+    return invocation_commands_status(content)[1]
+
+
+def replay_agent_selection(
+    content, selected, explicit_selection, *, owner, timestamp=None, bound_at=None, trusted_web=False
+):
+    """统一的会话历史能力回放：与实时 _apply_commands 保持整组操作校验一致，明确停用与非法操作绝不被旧快照覆盖，
+    仅在确无绑定时间与显式记录的历史缺口下才用受信任工作台声明补齐。"""
+    from .agent_profiles import AGENT_PROFILES
+
+    status, commands = invocation_commands_status(content)
+    changed = False
+    if status == "commands":
+        main_enables = [key for action, key in commands if key in AGENT_PROFILES and action != "停用"]
+        if len(set(main_enables)) > 1:
+            # 与实时 _apply_commands 对齐：同一消息内同时启用多名主 Agent 整组拒绝，不选中最后一名。
+            return selected, explicit_selection, False
+        for action, key in commands:
+            if action == "停用" and key in AGENT_PROFILES:
+                if selected is not None:
+                    changed = True
+                selected = None
+                explicit_selection = True
+        if main_enables:
+            next_selected = main_enables[-1]
+            if selected != next_selected:
+                changed = True
+            selected = next_selected
+            explicit_selection = True
+        for action, key in commands:
+            if key not in AGENT_PROFILES and owner == "independent-skills" and action != "停用":
+                if selected != owner:
+                    changed = True
+                selected = owner
+                explicit_selection = True
+        return selected, explicit_selection, changed
+    if status == "invalid":
+        # 非法能力操作维持现状，绝不降级读取可能过期的【本轮创作能力】快照。
+        return selected, explicit_selection, False
+    if not explicit_selection:
+        # 优先使用权威绑定时间；仅当存在已证实的绑定缺口（bound_at 缺失）且来自受信任工作台时才用声明补齐。
+        if bound_at is not None:
+            if isinstance(timestamp, (int, float)) and timestamp >= bound_at:
+                return owner, explicit_selection, (selected != owner)
+            return selected, explicit_selection, False
+        if trusted_web:
+            declared = declared_agent(content)
+            if declared in AGENT_PROFILES:
+                return declared, True, (selected != declared)
+    return selected, explicit_selection, False
 
 
 def _selection_record_kinds(session_id):

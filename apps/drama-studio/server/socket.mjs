@@ -105,7 +105,19 @@ export function createSocketBridge({
     let activeReadCount = 0
     const ready = new Promise(resolve => { readyResolve = resolve })
     const pending = new Map(), reservedIds = new Set(), questions = new Map(), deferredEvents = []
+    // 每个 WebSocket 连接独享流式投影缓冲，防止同一账号多标签页共享 backend.presentation.streams 导致文本串乱。
+    const streams = new Map()
     const controls = new Map()
+    const drainPendingOnClose = () => {
+      streams.clear()
+      if (!pending.size) return
+      const abandoned = [...pending.values()]
+      pending.clear()
+      // 已发送至原生网关的挂起请求不可伪造为明确失败（原生线程可能已启动）；标记为结果未知，由后续请求按原生状态核对解锁。
+      for (const call of abandoned) {
+        backend.notePendingDisconnected?.(call)
+      }
+    }
     const controlError = () => Object.assign(new Error('暂时无法核对创作状态，请稍后重试。'), { status: 503 })
     const closeControls = () => {
       for (const control of controls.values()) { clearTimeout(control.timer); control.reject(controlError()) }
@@ -177,7 +189,7 @@ export function createSocketBridge({
       if (!active()) return
       backend.noteEvent(frame)
       if (frame.params?.type === 'request.cancel') questions.delete(frame.params.payload?.id)
-      const projected = frame.method && frame.id !== undefined ? acceptRequest(frame) : await backend.presentation.event(entry.user, frame)
+      const projected = frame.method && frame.id !== undefined ? acceptRequest(frame) : await backend.presentation.event(entry.user, frame, streams)
       if (projected) send(projected)
     }
     const timer = setInterval(() => {
@@ -199,11 +211,12 @@ export function createSocketBridge({
         }
       }
       if (!hasPeer) backend.noteUserDisconnected?.(entry.user.id)
+      drainPendingOnClose()
       closeControls()
       upstream?.close()
       readyResolve(false)
     })
-    client.on('error', () => upstream?.close())
+    client.on('error', () => { drainPendingOnClose(); upstream?.close() })
     const processMessage = async (raw, binary, preParsed) => {
       // 无论读/旁路还是写通道，每条帧必须先实时执行 verifyActor(auth) 守住 0ms 即时撤权红线。
       await store.verifyActor(auth)
@@ -238,7 +251,7 @@ export function createSocketBridge({
         if (!active()) return
         maintenance?.assertPrompt(outgoing)
         if (outgoing.method === 'prompt.submit') backend.ownRuntime(entry.user, outgoing.params.session_id)
-        backend.noteRequest(outgoing)
+        backend.noteRequest(outgoing, entry.user)
         reservedIds.delete(frame.id)
         reservedId = undefined
         pending.set(frame.id, outgoing)
@@ -296,11 +309,13 @@ export function createSocketBridge({
       entry.upstream = upstream
       upstream.once('open', () => { const allowed = active(); readyResolve(allowed); if (!allowed) upstream.close() })
       upstream.on('error', error => {
+        drainPendingOnClose()
         closeControls()
         if (active()) console.error('studio websocket upstream error:', error?.message || 'unknown')
         backend.tokenValue = ''; readyResolve(false); client.close(1011, '创作服务暂时不可用。')
       })
       upstream.once('close', (code, reason) => {
+        drainPendingOnClose()
         closeControls()
         if (active()) console.error('studio websocket upstream closed:', code, String(reason || ''))
         readyResolve(false); client.close(1011, '创作连接已结束。')

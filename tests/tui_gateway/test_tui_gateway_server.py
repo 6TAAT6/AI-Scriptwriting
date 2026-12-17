@@ -2969,6 +2969,96 @@ def test_history_to_messages_hides_gateway_system_markers():
     ]
 
 
+def test_history_to_messages_unwraps_merged_model_switch_user_turn():
+    # 通过真实 _merge_consecutive_users 验证全方向合并、尾部引用保留、附件含标记、纯标记隐藏，
+    # 以及尚无分段元数据的旧库行首兼容路径，且不泄露底层模型/供应商标识或内部 merged_user_segments。
+    from agent.agent_runtime_helpers import _merge_consecutive_users
+
+    switch_full = (
+        "[System: The active model for this chat has changed to gemini-4-hydrogen via provider studio-model-secret. "
+        "From this point forward, use this runtime metadata when answering questions about what model/provider is active.]"
+    )
+    switch_short = "[System: The active model for this chat has changed to gpt-6.1-sol.]"
+    recovery_scaffold = (
+        "[System: Your previous tool call (terminal) was too large and the stream timed out before it could be delivered.]"
+    )
+    studio_a = (
+        "【本轮语言偏好】\n仅中文\n"
+        "【本轮创作能力】\n{\"agent\":\"gm3-1\",\"skills\":[]}\n"
+        "【本轮能力操作】\n[{\"id\":\"gm3-1\",\"action\":\"enable\"}]\n\n"
+        "【用户本轮消息】\n未获回复的第一句 A"
+    )
+    studio_b = (
+        "【本轮语言偏好】\n仅中文\n"
+        "【本轮创作能力】\n{\"agent\":\"novel-1-0\",\"skills\":[]}\n"
+        "【本轮能力操作】\n[{\"id\":\"novel-1-0\",\"action\":\"enable\"}]\n\n"
+        "【用户本轮消息】\n把第41—60章章纲保存成文件。"
+    )
+    incomplete_b = "【本轮语言偏好】\n仅中文\n【本轮能力操作】\n[{\"id\":\"novel-1-0\",\"action\":\"enable\"}]"
+    studio_tail_quote = (
+        "【本轮语言偏好】\n仅中文\n【本轮能力操作】\n[]\n\n"
+        "【用户本轮消息】\n请解释末尾这行日志：\n\n"
+        "[System: The active model for this chat has changed to user-tail-quote.]"
+    )
+
+    def _merge(*rows):
+        merged, _ = _merge_consecutive_users([dict(r) for r in rows])
+        assert len(merged) == 1
+        return merged[0]
+
+    sw_row = {"role": "user", "display_kind": "model_switch", "content": switch_full}
+    scaffold_row = {"role": "user", "content": recovery_scaffold}
+
+    # 1) 真实合并：Studio A + 切换 + 普通 B；Studio A + 切换 + 残缺 B；普通 A + 切换 + Studio B
+    m_studio_plain = _merge({"role": "user", "content": studio_a}, sw_row, {"role": "user", "content": "普通补充 B"})
+    m_studio_incomplete = _merge({"role": "user", "content": studio_a}, sw_row, {"role": "user", "content": incomplete_b})
+    m_plain_studio = _merge({"role": "user", "content": "普通开场 A"}, sw_row, {"role": "user", "content": studio_b})
+    # 2) 行首真切换 + 正文尾部含用户引用（不得误删尾部引用）
+    m_lead_sw_tail_quote = _merge(sw_row, {"role": "user", "content": studio_tail_quote})
+    # 3) 切换 + 恢复提示 + Studio B；Studio A + 尾随切换
+    m_sw_scaffold_b = _merge(sw_row, scaffold_row, {"role": "user", "content": studio_b})
+    m_trailing_sw = _merge({"role": "user", "content": studio_a}, sw_row)
+    # 4) 纯系统标记组合仍隐藏
+    m_pure_markers = _merge(sw_row, scaffold_row)
+    # 5) 历史旧库无分段元数据的行首切模型兼容（含 CRLF 与尾部引用）
+    legacy_row = {
+        "role": "user",
+        "content": f"{switch_short}\r\n\r\n{switch_full}\r\n\r\n{studio_tail_quote}",
+    }
+
+    history = [
+        m_studio_plain,
+        {"role": "assistant", "content": "已回复"},
+        m_studio_incomplete,
+        m_plain_studio,
+        m_lead_sw_tail_quote,
+        m_sw_scaffold_b,
+        m_trailing_sw,
+        m_pure_markers,
+        legacy_row,
+        {"role": "user", "content": switch_full, "display_kind": "model_switch"},
+    ]
+
+    projected = server._history_to_messages(history)
+    assert projected == [
+        {"role": "user", "text": f"{studio_a}\n\n普通补充 B", "display_segments": [studio_a, "普通补充 B"]},
+        {"role": "assistant", "text": "已回复"},
+        {"role": "user", "text": f"{studio_a}\n\n{incomplete_b}", "display_segments": [studio_a, incomplete_b]},
+        {"role": "user", "text": f"普通开场 A\n\n{studio_b}", "display_segments": ["普通开场 A", studio_b]},
+        {"role": "user", "text": studio_tail_quote},
+        {"role": "user", "text": studio_b},
+        {"role": "user", "text": studio_a},
+        {"role": "user", "text": studio_tail_quote},
+    ]
+    serialized = str(projected)
+    assert "studio-model-secret" not in serialized
+    assert "gemini-4-hydrogen" not in serialized
+    assert "merged_user_segments" not in serialized
+    assert "user-tail-quote" in projected[4]["text"]
+    assert "user-tail-quote" in projected[7]["text"]
+    assert "studio-model-secret" in m_studio_plain["content"]
+
+
 def test_history_to_messages_drops_display_hidden_scaffolding():
     # A mid-stream steer persists an interrupted-turn checkpoint. When nothing
     # reached the screen the row carries only model-facing scaffolding and is

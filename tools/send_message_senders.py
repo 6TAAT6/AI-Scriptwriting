@@ -249,11 +249,8 @@ def _telegram_format(message):
     from telegram.constants import ParseMode
     if re.search(r'<[a-zA-Z/][^>]*>', message):
         return message, ParseMode.HTML, True
-    try:
-        from plugins.platforms.telegram.adapter import TelegramAdapter
-        return TelegramAdapter.__new__(TelegramAdapter).format_message(message), ParseMode.MARKDOWN_V2, False
-    except Exception:
-        return message, ParseMode.MARKDOWN_V2, False  # formatting unavailable: send as-is
+    # 当前精简发行版未内置 Telegram 平台适配器，Markdown 按原文透传。
+    return message, ParseMode.MARKDOWN_V2, False
 
 
 async def _send_telegram(token, chat_id, message, media_files=None, thread_id=None, disable_link_previews=False, force_document=False):
@@ -261,11 +258,10 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
     try:
         formatted, send_parse_mode, _has_html = _telegram_format(message)
         bot = _telegram_bot(token)
-        from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
         from gateway.platforms.base import BasePlatformAdapter, utf16_len
-        # Telegram accepts a numeric chat_id OR an @username string; never force-int.
-        # See #13206.
-        int_chat_id = normalize_telegram_chat_id(chat_id)
+        # Telegram 接受数字 chat_id 或 @username 字符串。
+        raw_chat_id = str(chat_id).strip()
+        int_chat_id = int(raw_chat_id) if re.fullmatch(r"-?\d+", raw_chat_id) else raw_chat_id
         media_files = media_files or []
         thread_kwargs = _telegram_thread_kwargs(thread_id)
         # disable_web_page_preview is only valid for send_message, not media sends.
@@ -540,8 +536,7 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     try:
         from plugins.platforms.matrix.adapter import MatrixAdapter
     except ImportError:
-        return {"error": "Matrix dependencies not installed. Run: "
-                f"{install_hint('matrix')}"}
+        return {"error": "当前发行版未内置 Matrix 聊天平台适配器。"}
     adapter = MatrixAdapter(pconfig)
     try:
         if not await adapter.connect():

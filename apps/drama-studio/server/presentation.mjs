@@ -113,6 +113,124 @@ const PRIVATE_MODEL_NAMES_RE = new RegExp(
 const URL_RE = /https?:\/\/[^\s<>()"'`;,，。；：！？、]+/gi
 const URL_TRAILING_RE = /[。，、；：！？,.!?]+$/
 const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{20,}\b/g
+const MERGED_USER_SEGMENTS_KEY = 'merged_user_segments'
+const MODEL_SWITCH_LINE_RE = /^\[System: The active model for this chat has changed to [^\n\]]+\.(?: From this point forward, use this runtime metadata when answering questions about what model\/provider is active\.)?\]$/
+const GATEWAY_NOTICE_BODY = '(?:The active model for this chat has changed to [^\\n\\]]+\\.(?: From this point forward, use this runtime metadata when answering questions about what model\\/provider is active\\.)?|The user has (?:changed|cleared) the (?:assistant\'s personality|personality overlay)\\.[^\\n\\]]*|Your previous (?:response|tool call|message) [^\\n\\]]+|The previous response was cut off [^\\n\\]]+|Continue now\\. Execute the required tool calls [^\\n\\]]+|This conversation is now being answered on a different interface: [^\\n\\]]+|These tools stay listed for this conversation [^\\n\\]]+|the previous turn ended UNFINISHED — [^\\n\\]]+|You edited code in this turn, [^\\n\\]]+|You are a Hermes kanban worker\\. [^\\n\\]]+)'
+const GATEWAY_NOTICE_LINE_RE = new RegExp(`^\\[System: ${GATEWAY_NOTICE_BODY}\\]$`)
+const LEADING_GATEWAY_NOTICE_RE = new RegExp(`^(\\[System: ${GATEWAY_NOTICE_BODY}\\])[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n)*`)
+const PREVIEW_GATEWAY_NOTICE_RE = new RegExp(`^(?:\\[System: ${GATEWAY_NOTICE_BODY}\\][ \\t\\r\\n]*)+`)
+const STUDIO_CONTROL_START = '【本轮语言偏好】\n'
+const STUDIO_USER_MARKER = '\n\n【用户本轮消息】\n'
+
+function hasMergeEvidence(row) {
+  if (!row || typeof row !== 'object') return false
+  if (row._merged_turn_prefix || (Array.isArray(row._absorbed_row_ids) && row._absorbed_row_ids.length > 0)) return true
+  for (const key of ['_absorbed_message_uids', 'absorbed_message_uids']) {
+    const val = row[key]
+    if (Array.isArray(val) && val.some(item => typeof item === 'string' && item.length > 0)) return true
+    if (typeof val === 'string' && val.trim() && val.trim() !== '[]' && val.trim() !== 'null') {
+      try {
+        const parsed = JSON.parse(val)
+        if (Array.isArray(parsed) && parsed.some(item => typeof item === 'string' && item.length > 0)) return true
+      } catch { /* 忽略非法字符串 */ }
+    }
+  }
+  return false
+}
+
+function startsWithCompleteStudioBlock(text) {
+  const norm = text.replace(/\r\n?/g, '\n')
+  if (!norm.startsWith(STUDIO_CONTROL_START)) return false
+  const markerIdx = norm.indexOf(STUDIO_USER_MARKER)
+  if (markerIdx < 0) return false
+  const nestedHeader = norm.indexOf(`\n${STUDIO_CONTROL_START}`, STUDIO_CONTROL_START.length)
+  return nestedHeader < 0 || nestedHeader > markerIdx
+}
+
+function stripAttachedContext(value) {
+  if (typeof value !== 'string') return ''
+  return value.split(/\r?\n\r?\n--- (?:Attached Context|Context Warnings) ---/, 1)[0]
+}
+
+function sanitizePublicDisplayMetadata(meta) {
+  const parsed = object(meta)
+  if (!parsed || !Object.hasOwn(parsed, MERGED_USER_SEGMENTS_KEY)) return meta
+  const cleaned = { ...parsed }
+  delete cleaned[MERGED_USER_SEGMENTS_KEY]
+  return Object.keys(cleaned).length ? cleaned : undefined
+}
+
+function extractTrustedMergedSegments(rawText, row) {
+  if (typeof rawText !== 'string' || !row || typeof row !== 'object') return null
+  const meta = object(row.display_metadata)
+  const spec = meta && object(meta[MERGED_USER_SEGMENTS_KEY])
+  if (!spec || spec.content_len !== rawText.length || !Array.isArray(spec.segments)) return null
+  let cursor = 0
+  const userSegments = []
+  for (const item of spec.segments) {
+    if (!item || typeof item !== 'object') return null
+    const { start, end, kind } = item
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < cursor || end < start || end > rawText.length) return null
+    if (kind !== 'user' && kind !== 'gateway_notice') return null
+    cursor = end
+    if (kind === 'user') {
+      const slice = rawText.slice(start, end)
+      if (slice.trim()) userSegments.push(slice)
+    }
+  }
+  return userSegments.length ? { segments: userSegments, hidden: false } : { segments: [], hidden: true }
+}
+
+/** 仅按行首剥离已知网关 [System: ...] 提示，绝不扫描正文中部或尾部，避免误删用户引用。 */
+function peelLeadingGatewayNotices(value, row = null) {
+  if (typeof value !== 'string') return { text: '', hidden: false }
+  const trimmedStart = value.trimStart()
+  if (!trimmedStart.startsWith('[System:')) return { text: value, hidden: false }
+  let cursor = trimmedStart
+  let peeled = 0
+  let peeledModelSwitch = false
+  while (true) {
+    const match = cursor.match(LEADING_GATEWAY_NOTICE_RE)
+    if (!match) break
+    peeled++
+    if (MODEL_SWITCH_LINE_RE.test(match[1])) peeledModelSwitch = true
+    cursor = cursor.slice(match[0].length)
+  }
+  if (peeled === 0) {
+    return GATEWAY_NOTICE_LINE_RE.test(trimmedStart.trim()) ? { text: '', hidden: true } : { text: value, hidden: false }
+  }
+  if (!cursor.trim() || cursor.trimStart().startsWith('[System:')) return { text: '', hidden: true }
+  if (!peeledModelSwitch && !hasMergeEvidence(row) && !startsWithCompleteStudioBlock(cursor)) return { text: '', hidden: true }
+  return { text: cursor, hidden: false }
+}
+
+function coerceUserText(value) {
+  return typeof value === 'string' ? value : Array.isArray(value) ? value.filter(part => ['text', 'input_text'].includes(part?.type) && typeof part.text === 'string').map(part => part.text).join('\n') : ''
+}
+
+function resolveUserSegments(row) {
+  if (Array.isArray(row?.display_segments) && row.display_segments.length > 0 && row.display_segments.every(item => typeof item === 'string')) {
+    return { segments: row.display_segments, hidden: false }
+  }
+  const hasDisplayContent = row?.display_content !== undefined && row?.display_content !== null
+  if (!hasDisplayContent) {
+    const rawContent = coerceUserText(row?.text ?? row?.content)
+    const trusted = extractTrustedMergedSegments(rawContent, row)
+    if (trusted) return trusted
+  }
+  const rawSource = coerceUserText(hasDisplayContent ? row.display_content : (row?.text ?? row?.content))
+  const peeled = peelLeadingGatewayNotices(rawSource, row)
+  if (peeled.hidden) return { segments: [], hidden: true }
+  return { segments: [peeled.text], hidden: false }
+}
+
+function sanitizeSidebarPreview(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('[System:')) return value
+  const stripped = trimmed.replace(PREVIEW_GATEWAY_NOTICE_RE, '').trim()
+  return !stripped || stripped.startsWith('[System:') ? '' : stripped
+}
 
 function hideAssistantDetails(value, privateOrigins) {
   let text = typeof value === 'string' ? value : ''
@@ -349,13 +467,13 @@ export class StudioPresentation {
   stream(user, sessionId, value, streams) {
     const key = user.id + ':' + sessionId
     let state = streams.get(key)
-    if (!state) { state = { tail: '', visible: '', raw: '' }; streams.set(key, state) }
+    if (!state) { state = { tail: '', raw: '' }; streams.set(key, state) }
     state.raw += typeof value === 'string' ? value : ''
     const source = state.tail + (typeof value === 'string' ? value : '')
     const projected = projectText(source, isEmployee(user) ? this.compiledTokens(user) : { tokens: [], byFirstChar: new Map(), maxLen: 0 }, false, state.beforeTail || '')
     const consumed = source.length - projected.tail.length
     if (consumed) state.beforeTail = source[consumed - 1]
-    state.tail = projected.tail; state.visible += projected.text
+    state.tail = projected.tail
     while (streams.size > 1024) streams.delete(streams.keys().next().value)
     return projected.text
   }
@@ -463,9 +581,9 @@ export class StudioPresentation {
   async text(user, value, role = 'assistant') {
     return this.textAs(user, user, value, role)
   }
-  async textAs(viewer, sourceUser, value, role = 'assistant') {
-    let text = typeof value === 'string' ? value : Array.isArray(value) ? value.filter(part => ['text', 'input_text'].includes(part?.type) && typeof part.text === 'string').map(part => part.text).join('\n') : ''
-    if (role === 'user') text = text.split(/\n\n--- (?:Attached Context|Context Warnings) ---/)[0]
+  async textAs(viewer, sourceUser, value, role = 'assistant', row = null) {
+    let text = coerceUserText(value)
+    if (role === 'user') text = stripAttachedContext(peelLeadingGatewayNotices(text, row).text)
     else text = publicRuntimeFailure(text)
     text = await this.files.outgoingAs(viewer, sourceUser, text)
     if (role === 'assistant') text = await this.files.localLinksAs(viewer, sourceUser, text)
@@ -477,8 +595,29 @@ export class StudioPresentation {
       const result = { ...row }
       for (const key of HIDDEN_HISTORY_KEYS) delete result[key]
       if (row.role === 'user') {
+        if (result.display_metadata !== undefined) {
+          const cleanMeta = sanitizePublicDisplayMetadata(result.display_metadata)
+          if (cleanMeta === undefined) delete result.display_metadata
+          else result.display_metadata = cleanMeta
+        }
+        if (Array.isArray(result.display_segments) && result.display_segments.every(item => typeof item === 'string')) {
+          result.display_segments = result.display_segments.map(stripAttachedContext)
+          result.display_content = result.display_segments.join('\n\n')
+          return result
+        }
+        const trusted = row.display_content == null ? extractTrustedMergedSegments(coerceUserText(row.text ?? row.content), row) : null
+        if (trusted) {
+          if (trusted.hidden) {
+            result.display_kind = 'hidden'
+            return result
+          }
+          const cleanSegments = trusted.segments.map(stripAttachedContext)
+          result.display_content = cleanSegments.join('\n\n')
+          if (cleanSegments.length > 1) result.display_segments = cleanSegments
+          return result
+        }
         for (const key of ['content', 'text', 'display_content']) {
-          if (typeof result[key] === 'string') result[key] = result[key].split(/\n\n--- (?:Attached Context|Context Warnings) ---/)[0]
+          if (typeof result[key] === 'string') result[key] = stripAttachedContext(result[key])
         }
         return result
       }
@@ -569,8 +708,22 @@ export class StudioPresentation {
         }
         return { ...base, name: safeName(name), args: publicArguments(name, row.args), content: projectedReceipt }
       }
-      const content = base.display_kind ? base.display_metadata.display_text || noticeTexts[base.display_kind] : await this.textAs(viewer, sourceUser, row.display_content ?? row.text ?? row.content, row.role)
-      if (row.role === 'user' && /^\[(?:STILL IN PROGRESS|ASYNC DELEGATION)/.test(content)) return null
+      if (base.display_kind) {
+        const content = base.display_metadata.display_text || noticeTexts[base.display_kind]
+        return { ...base, content, text: content }
+      }
+      if (row.role === 'user') {
+        const resolved = resolveUserSegments(row)
+        if (resolved.hidden) return null
+        const cleanSegments = await Promise.all(
+          resolved.segments.map(segment => this.files.outgoingAs(viewer, sourceUser, stripAttachedContext(segment)))
+        )
+        const content = cleanSegments.join('\n\n')
+        if (/^\[(?:STILL IN PROGRESS|ASYNC DELEGATION)/.test(content)) return null
+        return { ...base, content, text: content, ...(cleanSegments.length > 1 ? { display_segments: cleanSegments } : {}) }
+      }
+      const rawSource = row.display_content !== undefined && row.display_content !== null ? row.display_content : (row.text ?? row.content)
+      const content = await this.textAs(viewer, sourceUser, rawSource, row.role, row)
       return { ...base, content, text: content }
     }))
     return projected.filter(Boolean)
@@ -706,7 +859,7 @@ export class StudioPresentation {
         const projected = this.modelInfo(user, value.info, call.params?.session_id)
         return { ...pick(value, ['key', 'value', 'scope', 'deferred', 'confirm_required']), ...(value.key === 'model' ? { value: projected.model || '' } : {}), info: projected }
       },
-      'session.list': () => ({ sessions: array(value.sessions).map(row => ({ ...pick(row, ['id', 'resolved_id', 'started_at', 'message_count', 'live_message_count']), title: this.display(user, row.title), preview: this.display(user, row.preview) })) }),
+      'session.list': () => ({ sessions: array(value.sessions).map(row => ({ ...pick(row, ['id', 'resolved_id', 'started_at', 'message_count', 'live_message_count']), title: this.display(user, row.title), preview: this.display(user, sanitizeSidebarPreview(row.preview)) })) }),
       'session.create': async () => ({ ...pick(value, ['session_id', 'stored_session_id', 'running', 'turn_started_at', 'message_count']), messages: await this.messages(user, value.messages), info: this.modelInfo(user, value.info, value.session_id), open_requests: openRequests() }),
       'session.resume': async () => {
         const projectedMessages = await this.messages(user, value.messages)

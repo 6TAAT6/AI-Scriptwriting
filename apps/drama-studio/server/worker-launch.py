@@ -39,6 +39,7 @@ def main():
         "PYTHONNOUSERSITE": "1", "HERMES_SERVE_HEADLESS": "1",
         "HERMES_DASHBOARD_SESSION_TOKEN": options["token"],
         "NO_PROXY": "127.0.0.1,localhost", "HERMES_RUNTIME_DIR": str(runtime),
+        "STUDIO_RESTRICTED_WORKER": "1",
     }
     if host == "linux":
         from linux_worker import launch

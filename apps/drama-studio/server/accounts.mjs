@@ -58,6 +58,8 @@ export class AccountStore {
     this.metaDb = metaDb
     this.sessionsFile = path.join(path.dirname(file), 'studio-sessions.json')
     this.sessions = new Map(); this.queue = Promise.resolve(); this.pendingOperations = 0; this.revoked = new Set(); this.sessionsDirty = false
+    // 单调记录已撤销令牌摘要及其过期时间，防止并发登录快照覆盖或落盘失败导致已撤销会话复活。
+    this.revokedSessionDigests = new Map()
     // 仅绑定单次请求内刚通过 verifyActor 的临时 auth 引用（一次性消费、零 TTL、绝不跨请求共享）。
     this.freshlyVerified = new WeakSet()
     // 维护 O(1) 账号主键、用户名与公司员工号索引，消除鉴权/登录热路径 O(N) 线性扫描。
@@ -177,14 +179,29 @@ export class AccountStore {
       this.sessions.set(tokenDigest, { userId, version, csrfToken: randomBytes(24).toString('base64url'), expires })
     }
   }
+  pruneRevokedDigests(nowMs = Date.now()) {
+    for (const [tokenDigest, until] of this.revokedSessionDigests) {
+      if (until <= nowMs && !this.sessions.has(tokenDigest)) this.revokedSessionDigests.delete(tokenDigest)
+    }
+  }
+  revokeSessionDigest(tokenDigest, expires = Date.now() + SESSION_TTL) {
+    const nowMs = Date.now()
+    const retainUntil = Math.max(Number.isFinite(expires) ? expires : 0, nowMs + 60_000)
+    this.revokedSessionDigests.set(tokenDigest, retainUntil)
+    this.sessions.delete(tokenDigest)
+    this.sessionsDirty = true
+    if (this.revokedSessionDigests.size > 4096) this.pruneRevokedDigests(nowMs)
+  }
   sessionRows(sessions = this.sessions) {
-    return [...sessions.entries()].map(([tokenDigest, session]) => ({
-      token_digest: tokenDigest,
-      user_id: session.userId,
-      version: session.version,
-      expires: session.expires,
-      ...(session.source === 'company' ? { source: 'company' } : {})
-    }))
+    return [...sessions.entries()]
+      .filter(([tokenDigest]) => !this.revokedSessionDigests.has(tokenDigest))
+      .map(([tokenDigest, session]) => ({
+        token_digest: tokenDigest,
+        user_id: session.userId,
+        version: session.version,
+        expires: session.expires,
+        ...(session.source === 'company' ? { source: 'company' } : {})
+      }))
   }
   async persistSessions(sessions = this.sessions) {
     const temp = `${this.sessionsFile}.${randomUUID()}.tmp`
@@ -199,10 +216,24 @@ export class AccountStore {
   }
   async commitSessions(mutator) {
     const next = new Map(this.sessions)
+    const now = Date.now()
+    // 每次提交顺手清理已过期及已撤销会话（含公司 SSO 会话），防止长期运行内存与磁盘持续膨胀。
+    for (const [tokenDigest, entry] of next) {
+      if (!entry || !Number.isFinite(entry.expires) || entry.expires <= now || this.revokedSessionDigests.has(tokenDigest)) {
+        next.delete(tokenDigest)
+      }
+    }
     const value = await mutator(next)
+    for (const tokenDigest of this.revokedSessionDigests.keys()) next.delete(tokenDigest)
     await this.persistSessions(next)
+    // 持久化异步期间若有并发 401 撤销发生，发布副本前必须再次剔除，确保撤销在内存中单调生效。
+    let revokedDuringPersist = false
+    for (const tokenDigest of this.revokedSessionDigests.keys()) {
+      if (next.delete(tokenDigest)) revokedDuringPersist = true
+    }
     this.sessions = next
-    this.sessionsDirty = false
+    this.sessionsDirty = revokedDuringPersist
+    this.pruneRevokedDigests(Date.now())
     return value
   }
   serialize(fn) {
@@ -243,10 +274,15 @@ export class AccountStore {
     } catch (error) {
       if (error instanceof StudioError && error.status === 401) {
         this.clearFreshVerification(auth)
-        this.sessions.delete(digest(auth.token)); this.sessionsDirty = true
+        const tokenDigest = digest(auth.token)
+        this.revokeSessionDigest(tokenDigest, current.expires)
         for (const fn of this.revoked) fn(null, auth.token)
         this.onCompanyInvalidated?.(current.user.id)
-        void this.serialize(() => this.persistSessions()).catch(() => {})
+        // 通过串行 commitSessions 持久化撤销；即使落盘失败也保持内存单调拒绝并记录错误，不静默吞错。
+        void this.serialize(() => this.commitSessions(next => { next.delete(tokenDigest) })).catch(persistError => {
+          this.sessionsDirty = true
+          console.error('studio session revocation persist failed:', persistError?.message || 'unknown')
+        })
       }
       throw error
     }
@@ -457,7 +493,12 @@ export class AccountStore {
   }
   authenticate(token, { activation = false } = {}) {
     if (!token) return null
-    const key = digest(token), session = this.sessions.get(key)
+    const key = digest(token)
+    if (this.revokedSessionDigests.has(key)) {
+      this.sessions.delete(key)
+      return null
+    }
+    const session = this.sessions.get(key)
     const user = session && this.usersById.get(session.userId)
     if (session?.source === 'company' && session.activationPending && activationRequired(user) && !activation) return null
     if (!session || session.expires <= Date.now() || !user?.enabled || user.version !== session.version ||

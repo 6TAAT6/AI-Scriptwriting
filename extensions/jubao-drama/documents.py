@@ -51,7 +51,7 @@ def _path(value, suffixes, *, writing=False) -> Path:
         raise ValueError("文件类型不支持，请使用 TXT、MD、DOCX、XLSX、XLS、XLSM、CSV 或 PDF")
     if restricted():
         return data_path(candidate, writing=writing)[1]
-    return candidate.absolute() if writing else unrestricted_material_path(candidate.absolute())
+    return candidate.absolute() if writing else unrestricted_material_path(candidate)
 
 
 def _text(value, limit=MAX_EXPORT_CHARACTERS, *, allow_empty=False) -> str:
@@ -666,8 +666,8 @@ def _word_numbering() -> bytes:
     return _bytes(numbering)
 
 
-# 小说章标题（“第一章 标题”）在 Word 里加粗并保持顶格；正文行以全角空格开头，不会被误认成标题。
-_NOVEL_CHAPTER = re.compile(r"^第[零〇一二三四五六七八九十百千两\d]+[章回](?:[ \t　].*)?$")
+# 小说章/卷标题（“第一章 标题”、“第一卷 卷名”）在 Word 里加粗并保持顶格；正文行以全角空格开头，不会被误认成标题。
+_NOVEL_CHAPTER = re.compile(r"^第[零〇一二三四五六七八九十百千两\d]+[章回卷](?:[ \t　].*)?$")
 _NOVEL_MARKDOWN = re.compile(r"(?m)^[ \t]{0,3}(?:#{1,6}[ \t]|[-*+][ \t]|\|)|\*\*[^*\n]+\*\*")
 
 
@@ -687,11 +687,37 @@ def export_document(text, destination, *, document_kind="script") -> dict:
     elif document_kind == "novel":
         # 小说正文逐段原样写入：段首两个全角空格是番茄等平台要求的排版，Markdown 转换会把它当空白去掉。
         lines = [line.rstrip() for line in visible_source.split("\n") if line.strip()]
-        entries = [{"kind": "paragraph", "text": line, "chapter": bool(_NOVEL_CHAPTER.match(line))} for line in lines]
-        plain_content = "\n".join(lines)
-        if _NOVEL_MARKDOWN.search(visible_source):
+        has_fullwidth_indent = any(line.startswith("　　") for line in lines)
+        if has_fullwidth_indent:
+            # 逐行保留全角双空格段首缩进，同时正确解析混排的 Markdown 标题与行内强调，避免 Word 残留字面 ##。
+            entries = []
+            cleaned_lines = []
+            for line in lines:
+                if line.startswith("　　"):
+                    text_line = "　　" + _markdown_inline(line[2:])
+                    entries.append({"kind": "paragraph", "text": text_line, "chapter": False})
+                    cleaned_lines.append(text_line)
+                    continue
+                heading = re.match(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$", line)
+                if heading:
+                    text_line = _markdown_inline(heading.group(2))
+                    entries.append({
+                        "kind": "paragraph", "text": text_line,
+                        "level": len(heading.group(1)),
+                        "chapter": bool(_NOVEL_CHAPTER.match(text_line)),
+                    })
+                    cleaned_lines.append(text_line)
+                    continue
+                text_line = _markdown_inline(line.strip())
+                entries.append({"kind": "paragraph", "text": text_line, "chapter": bool(_NOVEL_CHAPTER.match(text_line))})
+                cleaned_lines.append(text_line)
+            plain_content = "\n".join(cleaned_lines)
+        elif _NOVEL_MARKDOWN.search(visible_source):
             # 其他 Agent 用 Markdown 写的小说稿（正式版已有七十多份）照旧转换，Word 里不出现字面的 ## 和 **。
             entries, plain_content = _markdown_rows(visible_source)
+        else:
+            entries = [{"kind": "paragraph", "text": line, "chapter": bool(_NOVEL_CHAPTER.match(line))} for line in lines]
+            plain_content = "\n".join(lines)
     else:
         entries, plain_content = _markdown_rows(visible_source)
     document = ET.Element(f"{{{W}}}document")

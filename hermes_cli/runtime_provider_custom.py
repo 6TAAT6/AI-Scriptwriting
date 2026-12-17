@@ -193,7 +193,8 @@ def _get_named_custom_provider(requested_provider: str) -> Optional[Dict[str, An
     if not requested_norm or requested_norm == "auto" or _shadowed_by_builtin(requested_norm):
         return None
     rp = _rp()
-    config = rp.load_config()
+    # 只读扫描命名自定义供应商时默认走无深拷贝缓存；若测试替换了 load_config 则兼容调用替换版本。
+    config = rp.load_config_readonly() if rp.load_config is rp._ORIG_LOAD_CONFIG else rp.load_config()
     providers = config.get("providers")
     found = _match_new_style_provider(requested_norm, providers) if isinstance(providers, dict) else None
     if found:

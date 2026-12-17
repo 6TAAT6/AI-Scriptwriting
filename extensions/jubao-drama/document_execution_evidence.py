@@ -38,6 +38,8 @@ def _range(value):
 
 
 def _user_body(message):
+    from .capability_selection import strip_model_switch_prefix
+    message = strip_model_switch_prefix(message)
     marker = '\n\n【用户本轮消息】\n'
     if message.startswith('【本轮语言偏好】\n') and marker in message:
         message = message.split(marker, 1)[1]

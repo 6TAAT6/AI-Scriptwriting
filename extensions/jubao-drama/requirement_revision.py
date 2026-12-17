@@ -103,6 +103,11 @@ def prepare_save(state, session_id, agent_id, name, kind, content):
     """独立新稿照常保存；同名或同批集号的修改归回原稿，最多保留一版修订。"""
     if not state or kind == 'internal':
         return name, None, None
+    # 自带协议且自主交付稿件的 Agent（如小说 V1.2）不走剧本单轮一次修订额度限制。
+    from .agent_profiles import AGENT_PROFILES
+    profile = AGENT_PROFILES.get(agent_id or '', {})
+    if profile.get('own_protocol') and 'drama_agent_document' in profile.get('host_tools', ()):
+        return name, None, None
     current = cycle(state)
     digest = hashlib.sha256(content.encode()).hexdigest()
     targets = current['targets']

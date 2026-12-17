@@ -31,7 +31,7 @@ function loadPromptLanguage() {
 import { modelReasoning, type StudioModelOptions } from '../lib/reasoning'
 import { SessionActivity } from './session-activity'
 import { SessionPreferenceStore, defaultPreferences, type CreativePreferences, type PreferenceScope } from './session-preferences'
-import { $selectedSidebarProjectId, loadSidebar, patchSidebarSession, selectSidebarProject, sidebarSessionProjectId } from '../lib/sidebar'
+import { $selectedSidebarProjectId, canonicalSidebarSessionId, clearSessionRootAliases, loadSidebar, patchSidebarSession, registerSessionRootAlias, selectSidebarProject, sessionAliasFamily, sidebarSessionProjectId, syncSessionRootAliases } from '../lib/sidebar'
 
 export interface SessionSelection { storedId: string; runtimeId: string; info: SessionLiveInfo }
 export interface ComposerState extends CreativePreferences { text: string; attachments: FileAttachResult[]; busy: boolean; capabilityCommands?: CapabilityCommand[] }
@@ -46,6 +46,7 @@ export function clearConnectionErrorOnOpen(state: ConnectionState, navigation: N
 export interface WorkspaceApi {
   profile: string
   rpc<K extends keyof RpcMethods>(method: K, params: RpcMethods[K]['params']): Promise<RpcMethods[K]['result']>
+  prefetchSessions?(limit?: number, offset?: number): Promise<SessionListRow[] | null>
   materials(
     storedId: string,
     prefetchedMessages?: TranscriptMessage[],
@@ -61,6 +62,7 @@ export interface WorkspaceRefreshOptions {
   restoreId?: string
   projectsReady?: Promise<void>
   firstPageOnly?: boolean
+  onFirstPage?: () => void
 }
 
 export interface WorkspaceProjects {
@@ -170,7 +172,18 @@ export class Workspace {
   private readonly pendingSessions = new Map<string, SessionListRow>()
   private readonly forgottenSessions = new Map<string, number>()
   private readonly cancelledRestores = new Set<string>()
-  private readonly sessionDocMeta = new Map<string, { revision: string | null; etag: string | null }>()
+  // 将完整文稿库快照与 ETag/revision、profile、会话及主 Agent 原子绑定，仅完整匹配时允许发 304 条件请求。
+  private readonly sessionDocMeta = new Map<string, {
+    profile: string
+    storedId: string
+    agentId: string
+    revision: string | null
+    etag: string | null
+    project: ProjectSummary
+  }>()
+  private liveEventEpoch = 0
+  private lastCompletedRuntimeId = ''
+  private lastCompletedEventEpoch = 0
   private materialAbortController: AbortController | null = null
   private olderHistoryAbortController: AbortController | null = null
   private deletionGeneration = 0
@@ -231,6 +244,23 @@ export class Workspace {
     }
   }
 
+  flushPendingDraftPersist() {
+    if (this.draftPersistTimer !== null) {
+      clearTimeout(this.draftPersistTimer)
+      this.draftPersistTimer = null
+    }
+    if (!this.pendingDraftWrites.size) return
+    const updates = new Map(this.pendingDraftWrites)
+    this.pendingDraftWrites.clear()
+    if (this.unsubscribeDraftPurge) {
+      this.unsubscribeDraftPurge()
+      this.unsubscribeDraftPurge = null
+    }
+    const activeOwner = this.currentDraftOwner()
+    if (!activeOwner) return
+    persistComposerDraftUpdates(activeOwner, updates)
+  }
+
   private scheduleDraftPersist(key: string, draft: ComposerState | null) {
     const owner = this.currentDraftOwner()
     if (!owner) return
@@ -266,15 +296,42 @@ export class Workspace {
     return hydrated
   }
 
-  private rememberSessionDocMeta(storedId: string, revision: string | null, etag: string | null) {
-    if (!storedId || (!revision && !etag)) return
+  private rememberSessionDocMeta(
+    storedId: string,
+    revision: string | null,
+    etag: string | null,
+    project: ProjectSummary | null | undefined
+  ) {
+    if (!storedId) return
+    if ((!revision && !etag) || !project || !project.artifacts.length) {
+      this.sessionDocMeta.delete(storedId)
+      return
+    }
     this.sessionDocMeta.delete(storedId)
-    this.sessionDocMeta.set(storedId, { revision, etag })
+    this.sessionDocMeta.set(storedId, {
+      profile: this.api.profile,
+      storedId,
+      agentId: project.agentId || '',
+      revision,
+      etag,
+      project
+    })
     while (this.sessionDocMeta.size > MAX_SESSION_META_ENTRIES) {
       const oldest = this.sessionDocMeta.keys().next().value
       if (oldest === undefined) break
       this.sessionDocMeta.delete(oldest)
     }
+  }
+
+  private isSameProjectSnapshot(a: ProjectSummary | null, b: ProjectSummary | null): boolean {
+    if (a === b) return true
+    if (!a || !b) return false
+    if (a.id !== b.id || a.stage !== b.stage || a.agentId !== b.agentId || a.artifacts.length !== b.artifacts.length) return false
+    return a.artifacts.every((item, idx) => {
+      const other = b.artifacts[idx]
+      return other && item.id === other.id && item.contentSha256 === other.contentSha256
+        && item.downloadPath === other.downloadPath && item.path === other.path && item.content === other.content
+    })
   }
 
   get canAutoUpdate() {
@@ -305,6 +362,10 @@ export class Workspace {
     this.clearedDraftKeys.clear()
     this.draftAliases.clear()
     this.sessionDocMeta.clear()
+    this.liveEventEpoch = 0
+    this.lastCompletedRuntimeId = ''
+    this.lastCompletedEventEpoch = 0
+    clearSessionRootAliases()
     this.pendingProjects.clear()
     this.pendingSessions.clear()
     this.forgottenSessions.clear()
@@ -469,7 +530,7 @@ export class Workspace {
     this.editComposer({ imageModel: { model, provider } })
   }
 
-  async refresh({ background = false, restoreId = '', projectsReady, firstPageOnly = false }: WorkspaceRefreshOptions = {}): Promise<void> {
+  async refresh({ background = false, restoreId = '', projectsReady, firstPageOnly = false, onFirstPage }: WorkspaceRefreshOptions = {}): Promise<void> {
     const epoch = this.accountGeneration
     const refreshGeneration = ++this.refreshGeneration
     const activity = this.refreshActivity()
@@ -511,6 +572,7 @@ export class Workspace {
           merged.push(row)
         }
       }
+      syncSessionRootAliases(merged)
       this.navigation.set({
         ...this.navigation.get(),
         sessions: merged,
@@ -519,9 +581,9 @@ export class Workspace {
         error: ''
       })
       const draft = this.composer.get()
-      if (restoreId && !restored && !this.cancelledRestores.has(restoreId) && !this.forgottenSessions.has(restoreId)
+      if (restoreId && !restored && !this.opening && !this.cancelledRestores.has(restoreId) && !this.forgottenSessions.has(restoreId)
         && !this.session.get().storedId && !draft.text.trim() && !draft.attachments.length && !draft.busy
-        && sessions.some(row => row.id === restoreId && !this.forgottenSessions.has(row.id))) {
+        && sessions.some(row => (row.id === restoreId || row.resolved_id === restoreId) && !this.forgottenSessions.has(row.id))) {
         restored = true
         void (async () => {
           try {
@@ -531,8 +593,8 @@ export class Workspace {
           }
           const currentDraft = this.composer.get()
           if (epoch !== this.accountGeneration || refreshGeneration !== this.refreshGeneration
-            || this.cancelledRestores.has(restoreId) || this.forgottenSessions.has(restoreId)
-            || !this.navigation.get().sessions.some(row => row.id === restoreId)
+            || this.opening || this.cancelledRestores.has(restoreId) || this.forgottenSessions.has(restoreId)
+            || !this.navigation.get().sessions.some(row => row.id === restoreId || row.resolved_id === restoreId)
             || this.session.get().storedId || currentDraft.text.trim() || currentDraft.attachments.length || currentDraft.busy) return
           await this.open(restoreId)
         })()
@@ -552,6 +614,7 @@ export class Workspace {
     }
     const loadPage = async (offset: number) => {
       const page = await fetchPage(offset)
+      if (offset === 0) onFirstPage?.()
       if (offset > 0 && page.sessions.some(row => row?.id && scanSeenIds.has(row.id))) {
         driftDetected = true
       }
@@ -661,8 +724,57 @@ export class Workspace {
     this.navigation.set({ ...this.navigation.get(), error: '' })
     const restoreId = restorePrevious ? localStorage.getItem(this.storageKey()) || '' : ''
     const projectsReady = this.projects?.load()
-    const refreshPromise = this.refresh({ background: true, restoreId, projectsReady })
+    let liveFirstPageArrived = false
+    const refreshPromise = this.refresh({
+      background: true,
+      restoreId,
+      projectsReady,
+      onFirstPage: () => { liveFirstPageArrived = true }
+    })
     const initRefreshGen = this.refreshGeneration
+    // 容器冷启动期间并行走边缘只读预读通道，毫秒级先出侧栏历史对话列表；WS session.list 到达后无缝接管校准。
+    if (typeof this.api.prefetchSessions === 'function') {
+      void this.api.prefetchSessions(100, 0).then(prefetched => {
+        if (!prefetched || liveFirstPageArrived || epoch !== this.accountGeneration || initRefreshGen !== this.refreshGeneration) return
+        const seen = new Set<string>()
+        const merged: SessionListRow[] = []
+        const pending = [...this.pendingSessions.values()].reverse().filter(row => !this.pendingProjects.has(row.id))
+        for (const row of [...pending, ...prefetched]) {
+          if (!row?.id || seen.has(row.id) || this.forgottenSessions.has(row.id)) continue
+          seen.add(row.id)
+          merged.push(row)
+        }
+        syncSessionRootAliases(merged)
+        this.navigation.set({
+          ...this.navigation.get(),
+          sessions: merged,
+          loadingMore: prefetched.length >= 100,
+          historyIncomplete: !this.hasCompletedFullHistory,
+          error: ''
+        })
+        if (initGen === this.initGeneration) {
+          this.startup.set({ ...this.startup.get(), history: false })
+        }
+        const draft = this.composer.get()
+        if (restoreId && !this.opening && !this.cancelledRestores.has(restoreId) && !this.forgottenSessions.has(restoreId)
+          && !this.session.get().storedId && !draft.text.trim() && !draft.attachments.length && !draft.busy
+          && merged.some(row => row.id === restoreId || row.resolved_id === restoreId)) {
+          void (async () => {
+            try {
+              if (projectsReady) await projectsReady
+            } catch {
+              return
+            }
+            const currentDraft = this.composer.get()
+            if (epoch !== this.accountGeneration || initRefreshGen !== this.refreshGeneration
+              || this.opening || this.cancelledRestores.has(restoreId) || this.forgottenSessions.has(restoreId)
+              || !this.navigation.get().sessions.some(row => row.id === restoreId || row.resolved_id === restoreId)
+              || this.session.get().storedId || currentDraft.text.trim() || currentDraft.attachments.length || currentDraft.busy) return
+            await this.open(restoreId)
+          })()
+        }
+      }).catch(() => {})
+    }
     const historyRequests = Promise.allSettled([refreshPromise, projectsReady])
     const models = this.api.rpc('model.options', { profile: this.api.profile, explicit_only: true, include_unconfigured: false })
       .then(result => { if (epoch === this.accountGeneration) this.models.set(result as StudioModelOptions) })
@@ -856,10 +968,13 @@ export class Workspace {
   }
 
   forgetConversation(storedId: string) {
-    this.activity.forget(storedId)
-    // 只有删掉的正是当前或正在打开的对话才作废进行中的操作；删除其他聊天不能让当前对话的模型切换、
-    // 思考强度保存或流式增量失效（原先全局代次一变，当前对话的切换回执被丢弃、发送按钮一直禁用）。
-    const current = this.session.get().storedId === storedId || this.opening === storedId
+    const family = new Set([
+      ...this.draftFamily(storedId),
+      ...sessionAliasFamily(storedId, this.navigation.get().sessions)
+    ])
+    for (const id of family) this.activity.forget(id)
+    // 只有删掉的正是当前或正在打开的对话（含其压缩根/末端别名）才作废进行中的操作；删除其他聊天不影响当前对话。
+    const current = family.has(this.session.get().storedId) || family.has(this.opening)
     if (current) {
       this.abortInflightRequests()
       this.cancelStreamEvents()
@@ -867,17 +982,19 @@ export class Workspace {
       this.restoring.set(false)
     }
     this.clearDraft(storedId)
-    void sessionCache.delete(storedId, this.api.profile)
-    this.sessionDocMeta.delete(storedId)
-    this.preferences.remove(this.api.profile, ['session', storedId])
-    this.pendingProjects.delete(storedId)
-    this.pendingSessions.delete(storedId)
-    this.cancelledRestores.add(storedId)
-    if (this.restorePending === storedId) this.restorePending = ''
     this.deletionGeneration++
-    this.forgottenSessions.set(storedId, this.deletionGeneration)
+    for (const id of family) {
+      void sessionCache.delete(id, this.api.profile)
+      this.sessionDocMeta.delete(id)
+      this.preferences.remove(this.api.profile, ['session', id])
+      this.pendingProjects.delete(id)
+      this.pendingSessions.delete(id)
+      this.cancelledRestores.add(id)
+      this.forgottenSessions.set(id, this.deletionGeneration)
+    }
+    if (family.has(this.restorePending)) this.restorePending = ''
     const selected = this.session.get()
-    if (selected.storedId === storedId) {
+    if (family.has(selected.storedId)) {
       this.creationKey = randomId()
       this.draftProjectId = this.projects ? this.projects.selected() : this.draftProjectId
       this.session.set({ storedId: '', runtimeId: '', info: {} })
@@ -891,8 +1008,13 @@ export class Workspace {
       this.sources.set([])
       this.materialError.set('')
     }
-    if (localStorage.getItem(this.storageKey()) === storedId) localStorage.removeItem(this.storageKey())
-    this.navigation.set({ ...this.navigation.get(), sessions: this.navigation.get().sessions.filter(row => row.id !== storedId), loading: false })
+    const savedStored = localStorage.getItem(this.storageKey())
+    if (savedStored && family.has(savedStored)) localStorage.removeItem(this.storageKey())
+    this.navigation.set({
+      ...this.navigation.get(),
+      sessions: this.navigation.get().sessions.filter(row => !family.has(row.id) && (!row.resolved_id || !family.has(row.resolved_id))),
+      loading: false
+    })
   }
 
   newConversation(projectId: string | null = this.projects?.selected() ?? null) {
@@ -942,34 +1064,51 @@ export class Workspace {
   async open(storedId: string, { background = false } = {}): Promise<void> {
     if (this.composer.get().busy) return
     if (background && this.modelSwitch.get().saving) return
-    const keepInput = background && this.session.get().storedId === storedId
-    // 后台重读当前仍在运行的会话时，保留已经到达但尚未过32ms批处理窗口的正文增量。
-    // 切换到其他会话立即中止旧会话在途 HTTP 请求并清掉旧会话队列，释放浏览器并发连接槽位。
-    if (!keepInput) {
+    const currentSession = this.session.get()
+    const isSameStoredSession = Boolean(
+      currentSession.storedId
+      && (currentSession.storedId === storedId
+        || sessionAliasFamily(storedId, this.navigation.get().sessions).has(currentSession.storedId))
+    )
+    const keepInput = background && isSameStoredSession
+    const preserveLiveRuntime = isSameStoredSession && Boolean(currentSession.runtimeId)
+    // 重开当前已有实时运行态的会话时保留已排队正文增量，避免丢失 32ms 批处理窗口内的实时 delta；
+    // 切换至其他会话立即中止旧会话在途 HTTP 请求并清空旧流队列，释放浏览器并发连接槽位。
+    if (!preserveLiveRuntime) {
       this.abortInflightRequests()
       this.cancelStreamEvents()
+    } else if (!keepInput) {
+      this.abortInflightRequests()
     }
     const before = this.conversation.get()
+    const beforeRuntimeId = currentSession.runtimeId
+    const startLiveEventEpoch = this.liveEventEpoch
     const generation = ++this.generation
     this.opening = storedId
     const accountEpoch = this.accountGeneration, profile = this.api.profile
     this.stashDraft()
     this.reasoning.set({ saving: false, error: '' })
     this.modelSwitch.set({ saving: false, error: '' })
-    this.restoring.set(keepInput)
+    // 无论是后台重读还是主动点击重开同一会话（含缓存预填后双击），恢复完成前始终置 restoring=true，
+    // 保持画面可见无骨架闪屏，同时严格拦截发送、切模型与重复新建会话。
+    this.restoring.set(keepInput || isSameStoredSession)
 
     const cacheRef: { hit: CachedSessionSnapshot | null } = { hit: null }
+    let appliedCache = false
     let resumeSettled = false
     const applyCachedSnapshot = (snapshot: CachedSessionSnapshot) => {
       if (resumeSettled || generation !== this.generation || accountEpoch !== this.accountGeneration) return
       if (!sessionCache.isAuthorized(profile)) return
       cacheRef.hit = snapshot
+      appliedCache = true
       // 保持 loading=false 秒开可读与输入框可打字，同时置 restoring=true 拦截发送/传附件/切模型直至 session.resume 绑定真实 runtimeId。
       this.restoring.set(true)
       this.session.set({ storedId, runtimeId: '', info: snapshot.info ?? {} })
-      if (this.projects) this.projects.select(this.projects.owner(storedId))
+      const canonicalForCache = canonicalSidebarSessionId(storedId, this.navigation.get().sessions)
+      if (this.projects) this.projects.select(this.projects.owner(canonicalForCache))
+      // 缓存预填阶段始终使用只读占位 runtimeId，禁止在 session.resume 返回前提前吃进实时流造成残句闪屏。
       this.conversation.set({
-        runtimeId: snapshot.runtimeId || `cached:${storedId}`,
+        runtimeId: `cached:${storedId}`,
         entries: historyEntries(snapshot.messages),
         running: false,
         error: ''
@@ -979,8 +1118,9 @@ export class Workspace {
       this.materialError.set('')
       this.olderHistoryOffset.set(null)
       this.loadingOlderHistory.set(false)
-      if (snapshot.documentsRevision || snapshot.documentsEtag) {
-        this.rememberSessionDocMeta(storedId, snapshot.documentsRevision ?? null, snapshot.documentsEtag ?? null)
+      // 仅当缓存明确标记来自完整 /session-documents 200 且保存了独立完整快照时才恢复 ETag；旧格式缓存仅作界面预填。
+      if (snapshot.documentsComplete === true && snapshot.documentsProject?.artifacts?.length && (snapshot.documentsRevision || snapshot.documentsEtag)) {
+        this.rememberSessionDocMeta(storedId, snapshot.documentsRevision ?? null, snapshot.documentsEtag ?? null, snapshot.documentsProject)
       }
       this.composer.set({
         ...(this.readDraft(storedId) ?? { text: '', capabilityCommands: [], attachments: [], busy: false }),
@@ -990,8 +1130,8 @@ export class Workspace {
       this.navigation.set({ ...this.navigation.get(), loading: false, error: '' })
     }
 
-    // 仅在服务端鉴权通过后且为本人自属会话时启用秒开缓存；内存 LRU 同步 <10ms 渲染，未命中则与 resume 并行查 IndexedDB。
-    if (!background && sessionCache.isAuthorized(profile)) {
+    // 仅在切换至其他会话且服务端鉴权通过时启用秒开缓存；重开当前会话直接沿用屏幕现态，避免回退旧缓存并清空 runtimeId。
+    if (!background && !isSameStoredSession && sessionCache.isAuthorized(profile)) {
       const syncHit = sessionCache.getSync(storedId, profile)
       if (syncHit) {
         applyCachedSnapshot(syncHit)
@@ -1002,7 +1142,7 @@ export class Workspace {
         }).catch(() => {})
       }
     } else {
-      this.navigation.set({ ...this.navigation.get(), loading: !keepInput, error: '' })
+      this.navigation.set({ ...this.navigation.get(), loading: !keepInput && !isSameStoredSession, error: '' })
     }
 
     try {
@@ -1022,15 +1162,24 @@ export class Workspace {
       }
       if (generation !== this.generation) return
       resumeSettled = true
-      if (keepInput) this.flushStreamEvents()
-      // 恢复快照没有事件水位；同会话的新事件已到达时，保留实时结果并交给下一次同步重读。
-      if (result.session_id === before.runtimeId && this.conversation.get() !== before) {
+      if (preserveLiveRuntime) this.flushStreamEvents()
+      const liveAdvancedSameRuntime = Boolean(
+        preserveLiveRuntime
+        && !appliedCache
+        && result.session_id === beforeRuntimeId
+        && (this.liveEventEpoch !== startLiveEventEpoch || this.conversation.get() !== before)
+      )
+      // 后台静默重读期间若收到同一运行会话的实时事件，让步并标记待同步，避免旧快照覆盖新进展。
+      if (keepInput && liveAdvancedSameRuntime) {
         this.restorePending = storedId
         return
       }
       this.restorePending = ''
       this.opening = ''
       const selected = { runtimeId: result.session_id, storedId: result.stored_session_id || storedId, info: result.info }
+      if (storedId !== selected.storedId) {
+        registerSessionRootAlias(selected.storedId, storedId)
+      }
       const migrateDraft = storedId !== selected.storedId && accountEpoch === this.accountGeneration && profile === this.api.profile
       if (migrateDraft) {
         const previous = this.draftAliases.get(storedId), key = this.drafts.has(storedId) ? storedId : previous
@@ -1044,7 +1193,8 @@ export class Workspace {
       this.activity.scope(this.api.profile)
       this.activity.bind(selected.runtimeId, selected.storedId, Boolean(result.running ?? result.info.running))
       if (document.visibilityState !== 'hidden') { this.activity.markRead(storedId); this.activity.markRead(selected.storedId) }
-      if (this.projects) this.projects.select(this.projects.owner(selected.storedId))
+      const canonicalStoredId = canonicalSidebarSessionId(selected.storedId, this.navigation.get().sessions)
+      if (this.projects) this.projects.select(this.projects.owner(canonicalStoredId))
       const initialHistoryEntries = historyEntries(result.messages)
       const initialHistoryIds = new Set(initialHistoryEntries.map(entry => entry.id))
       const nextEntries: Entry[] = [...initialHistoryEntries]
@@ -1062,15 +1212,21 @@ export class Workspace {
         turn: restoreTurn(result)
       }
       const prevConv = this.conversation.get()
-      const convUnchanged = Boolean(
-        cachedHit
-        && prevConv.runtimeId === state.runtimeId
-        && prevConv.entries === state.entries
-        && prevConv.running === state.running
-        && prevConv.error === state.error
-        && JSON.stringify(prevConv.turn ?? null) === JSON.stringify(state.turn ?? null)
-      )
-      if (!convUnchanged) this.conversation.set(state)
+      // 主动重开期间只要同一 runtimeId 已消费实时事件（含同条回复上的新增流式文本、工具事件或完成事件），
+      // 绝不用迟到的旧快照回退正文或丢失 seenEvents 去重记录，改为保留领先状态并标记后台同步。
+      if (liveAdvancedSameRuntime) {
+        this.restorePending = selected.storedId
+      } else {
+        const convUnchanged = Boolean(
+          cachedHit
+          && prevConv.runtimeId === state.runtimeId
+          && prevConv.entries === state.entries
+          && prevConv.running === state.running
+          && prevConv.error === state.error
+          && JSON.stringify(prevConv.turn ?? null) === JSON.stringify(state.turn ?? null)
+        )
+        if (!convUnchanged) this.conversation.set(state)
+      }
       const resumedProject = historyProject(result.messages)
       const resumedSources = historySources(result.messages)
       if (!cachedHit || resumedProject) {
@@ -1104,14 +1260,25 @@ export class Workspace {
       // 仅当 resume 返回完整无裁剪的历史（prefetchedComplete）时才在此阶段写入缓存，避免不完整报文覆盖已有完整缓存。
       if (sessionCache.isAuthorized(profile) && prefetchedComplete) {
         const docMeta = this.sessionDocMeta.get(selected.storedId)
+        const hasVerifiedMeta = Boolean(docMeta && docMeta.profile === profile && docMeta.storedId === selected.storedId && docMeta.project.artifacts.length)
+        // 压缩旋转到新编号（storedId !== selected.storedId）时，绝不把旧编号的 ETag/完整文稿快照转存到新编号。
+        const sameCachedId = Boolean(cachedHit && cachedHit.storedId === selected.storedId)
+        const hasVerifiedCachedDocs = Boolean(
+          sameCachedId
+          && cachedHit?.documentsComplete === true
+          && cachedHit.documentsProject?.artifacts?.length
+          && (cachedHit.documentsEtag || cachedHit.documentsRevision)
+        )
         void sessionCache.set(selected.storedId, {
           runtimeId: selected.runtimeId,
           info: selected.info,
           messages: result.messages,
           latestRowId: extractLatestRowId(result.messages),
-          messagesEtag: cachedHit?.messagesEtag ?? null,
-          documentsRevision: docMeta?.revision ?? cachedHit?.documentsRevision ?? null,
-          documentsEtag: docMeta?.etag ?? cachedHit?.documentsEtag ?? null,
+          messagesEtag: sameCachedId ? (cachedHit?.messagesEtag ?? null) : null,
+          documentsRevision: hasVerifiedMeta ? docMeta!.revision : (hasVerifiedCachedDocs ? cachedHit!.documentsRevision ?? null : null),
+          documentsEtag: hasVerifiedMeta ? docMeta!.etag : (hasVerifiedCachedDocs ? cachedHit!.documentsEtag ?? null : null),
+          documentsComplete: hasVerifiedMeta || hasVerifiedCachedDocs,
+          documentsProject: hasVerifiedMeta ? docMeta!.project : (hasVerifiedCachedDocs ? cachedHit!.documentsProject! : null),
           project: this.project.get(),
           sources: this.sources.get()
         }, profile)
@@ -1200,6 +1367,7 @@ export class Workspace {
       documentsOnly?: boolean
       cachedSnapshot?: CachedSessionSnapshot
       incrementalSync?: boolean
+      force?: boolean
     }
   ) {
     const epoch = this.accountGeneration
@@ -1214,12 +1382,38 @@ export class Workspace {
     this.materialAbortController = controller
     const docMeta = this.sessionDocMeta.get(selected.storedId)
     const cachedSnapshot = options?.cachedSnapshot ?? sessionCache.getSync(selected.storedId, this.api.profile) ?? undefined
+    const activeAgentId = conversationSelection(this.conversation.get().entries).agent || ''
+    // 仅当存在同账号、同会话、同主 Agent 且来自完整 /session-documents 200 的非空快照时，才允许发送 If-None-Match 条件请求。
+    const metaValid = Boolean(
+      docMeta
+      && docMeta.profile === this.api.profile
+      && docMeta.storedId === selected.storedId
+      && (docMeta.etag || docMeta.revision)
+      && docMeta.project.artifacts.length > 0
+      && (!activeAgentId || !docMeta.agentId || docMeta.agentId === activeAgentId)
+    )
+    const cacheDocsValid = Boolean(
+      cachedSnapshot
+      && cachedSnapshot.ownerProfile === this.api.profile
+      && cachedSnapshot.storedId === selected.storedId
+      && cachedSnapshot.documentsComplete === true
+      && (cachedSnapshot.documentsEtag || cachedSnapshot.documentsRevision)
+      && cachedSnapshot.documentsProject
+      && cachedSnapshot.documentsProject.artifacts.length > 0
+      && (!activeAgentId || !cachedSnapshot.documentsProject.agentId || cachedSnapshot.documentsProject.agentId === activeAgentId)
+    )
+    const verifiedDocs = metaValid
+      ? { revision: docMeta!.revision, etag: docMeta!.etag, project: docMeta!.project }
+      : cacheDocsValid
+        ? { revision: cachedSnapshot!.documentsRevision ?? null, etag: cachedSnapshot!.documentsEtag ?? null, project: cachedSnapshot!.documentsProject! }
+        : null
+    const allowConditionalDocs = !options?.force && verifiedDocs !== null
     const incrementalOpts: MaterialsRequestOptions = {
       signal: controller.signal,
-      documentsRevision: docMeta?.revision ?? cachedSnapshot?.documentsRevision ?? undefined,
-      documentsEtag: docMeta?.etag ?? cachedSnapshot?.documentsEtag ?? undefined,
-      cachedProject: project ?? cachedSnapshot?.project ?? undefined,
-      ...(options?.incrementalSync && cachedSnapshot?.latestRowId ? {
+      documentsRevision: allowConditionalDocs ? (verifiedDocs!.revision ?? undefined) : undefined,
+      documentsEtag: allowConditionalDocs ? (verifiedDocs!.etag ?? undefined) : undefined,
+      cachedProject: allowConditionalDocs ? verifiedDocs!.project : undefined,
+      ...(options?.incrementalSync && !options?.force && cachedSnapshot?.latestRowId ? {
         sinceRowId: cachedSnapshot.latestRowId,
         messagesEtag: cachedSnapshot.messagesEtag ?? undefined,
         cachedMessages: cachedSnapshot.messages
@@ -1246,8 +1440,25 @@ export class Workspace {
         )
         if (!matches()) return
       }
-      if (materials.documentsRevision || materials.documentsEtag) {
-        this.rememberSessionDocMeta(selected.storedId, materials.documentsRevision ?? null, materials.documentsEtag ?? null)
+      if (materials.documentsUnchanged !== true) {
+        const authoritativeDocsProject = materials.documentsProject !== undefined ? materials.documentsProject : materials.project
+        if ((materials.documentsRevision || materials.documentsEtag) && authoritativeDocsProject?.artifacts?.length) {
+          this.rememberSessionDocMeta(
+            selected.storedId,
+            materials.documentsRevision ?? null,
+            materials.documentsEtag ?? null,
+            authoritativeDocsProject
+          )
+        } else {
+          this.sessionDocMeta.delete(selected.storedId)
+        }
+      } else if (verifiedDocs) {
+        this.rememberSessionDocMeta(
+          selected.storedId,
+          materials.documentsRevision ?? verifiedDocs.revision,
+          materials.documentsEtag ?? verifiedDocs.etag,
+          verifiedDocs.project
+        )
       }
       // 恢复帧因 28MB 上限省略较早消息或增量拉取返回新消息时，平滑对账更新对话并保留在途新增项。
       if ((options?.backfillTranscript || options?.incrementalSync) && materials.messages?.length && materials.messagesUnchanged !== true) {
@@ -1264,10 +1475,15 @@ export class Workspace {
       if (!documentsOnly) {
         this.olderHistoryOffset.set(materials.hasMoreHistory ? (materials.nextHistoryOffset ?? null) : null)
       }
-      // 等待期间的新交付与新附件优先于旧资料快照；文档无变更时跳过状态写入避免重绘。
-      if (materials.documentsUnchanged !== true && materials.project && projectMatchesSelection(materials.project, conversationSelection(this.conversation.get().entries))) {
+      // 等待期间的新交付与新附件优先于旧资料快照；收到 304 时若内存资料栏缺失或不完整，仍须将已校验快照回填至界面。
+      if (materials.project && projectMatchesSelection(materials.project, conversationSelection(this.conversation.get().entries))) {
         const current = this.project.get()
-        this.project.set(current === project ? mergeProjectArtifacts(materials.project, current) : mergeProjectArtifacts(current, materials.project))
+        const nextProject = current === project
+          ? mergeProjectArtifacts(materials.project, current)
+          : mergeProjectArtifacts(current, materials.project)
+        if (materials.documentsUnchanged !== true || !this.isSameProjectSnapshot(current, nextProject)) {
+          this.project.set(nextProject)
+        }
       }
       if (this.sources.get() === sources || materials.sources.length > this.sources.get().length) {
         const mergedSources = new Map(this.sources.get().map(item => [item.id, item]))
@@ -1283,6 +1499,8 @@ export class Workspace {
       if (sessionCache.isAuthorized(this.api.profile) && !this.conversation.get().running) {
         const latestMessages = materials.messages ?? prefetchedMessages ?? cachedSnapshot?.messages
         if (hasCompleteToolResults(latestMessages)) {
+          const latestMeta = this.sessionDocMeta.get(selected.storedId)
+          const hasCompleteDocs = Boolean(latestMeta && latestMeta.profile === this.api.profile && latestMeta.storedId === selected.storedId && latestMeta.project.artifacts.length)
           void sessionCache.set(selected.storedId, {
             runtimeId: selected.runtimeId,
             info: selected.info,
@@ -1290,8 +1508,10 @@ export class Workspace {
             latestRowId: materials.latestRowId ?? extractLatestRowId(latestMessages),
             dataVersion: materials.dataVersion ?? cachedSnapshot?.dataVersion ?? null,
             messagesEtag: materials.messagesEtag ?? cachedSnapshot?.messagesEtag ?? null,
-            documentsRevision: materials.documentsRevision ?? docMeta?.revision ?? cachedSnapshot?.documentsRevision ?? null,
-            documentsEtag: materials.documentsEtag ?? docMeta?.etag ?? cachedSnapshot?.documentsEtag ?? null,
+            documentsRevision: hasCompleteDocs ? latestMeta!.revision : null,
+            documentsEtag: hasCompleteDocs ? latestMeta!.etag : null,
+            documentsComplete: hasCompleteDocs,
+            documentsProject: hasCompleteDocs ? latestMeta!.project : null,
             project: this.project.get(),
             sources: this.sources.get()
           }, this.api.profile)
@@ -1353,10 +1573,16 @@ export class Workspace {
   }
 
   async ensureSession(): Promise<SessionSelection> {
-    if (this.session.get().runtimeId) {
-      const selected = this.session.get()
-      await this.bindSessionProject(selected)
-      return selected
+    if (this.restoring.get() || this.opening) {
+      throw new Error('正在恢复当前对话，请稍候。')
+    }
+    const current = this.session.get()
+    if (current.runtimeId) {
+      await this.bindSessionProject(current)
+      return current
+    }
+    if (current.storedId) {
+      throw new Error('当前对话尚未完成恢复，请重新打开后再发送。')
     }
     if (this.creating) return this.creating
     const creating = this.createSession()
@@ -1450,7 +1676,14 @@ export class Workspace {
       this.activity.bind(session.runtimeId, session.storedId, true)
       this.lastSubmissionId.set(entryId)
       try {
-        const projectId = this.pendingProjects.has(session.storedId) ? this.pendingProjects.get(session.storedId) ?? null : sidebarSessionProjectId(session.storedId)
+        const canonicalId = canonicalSidebarSessionId(session.storedId, this.navigation.get().sessions)
+        const projectId = this.pendingProjects.has(session.storedId)
+          ? this.pendingProjects.get(session.storedId) ?? null
+          : this.pendingProjects.has(canonicalId)
+            ? this.pendingProjects.get(canonicalId) ?? null
+            : this.projects
+              ? this.projects.owner(canonicalId)
+              : sidebarSessionProjectId(canonicalId, undefined, this.navigation.get().sessions)
         const { buildLanguageAwarePrompt } = loadedPromptLanguage ?? await loadPromptLanguage()
         if (epoch !== this.accountGeneration) return
         let prompt = buildLanguageAwarePrompt(text, draft.language, draft.region, capabilities, capabilityOperations(selectionDraft.commands), projectId)
@@ -1520,10 +1753,15 @@ export class Workspace {
 
   async interrupt(): Promise<void> {
     const epoch = this.accountGeneration
+    const generation = this.generation
     const current = this.conversation.get()
     if (current.turn?.state === 'running') this.conversation.set({ ...current, turn: { ...current.turn, stopRequested: true, status: '正在停止当前任务' } })
     try { await this.api.rpc('session.interrupt', { session_id: this.session.get().runtimeId, profile: this.api.profile }) }
-    catch { if (epoch === this.accountGeneration) this.conversation.set({ ...this.conversation.get(), error: '停止请求未确认，请检查连接。' }) }
+    catch {
+      if (epoch === this.accountGeneration && generation === this.generation) {
+        this.conversation.set({ ...this.conversation.get(), error: '停止请求未确认，请检查连接。' })
+      }
+    }
   }
 
   private cancelStreamEvents() {
@@ -1540,17 +1778,55 @@ export class Workspace {
       this.streamFlushTimer = null
     }
     if (!this.pendingStreamEvents.length) return
-    const events = this.pendingStreamEvents
+    const rawEvents = this.pendingStreamEvents
     this.pendingStreamEvents = []
-    let next = this.conversation.get()
-    for (const event of events) next = reduceEvent(next, event)
-    if (next !== this.conversation.get()) this.conversation.set(next)
+    // 合并同一运行会话、同一重放上下文且无 seq 的相邻纯文本 message.delta（正文载荷字段为 payload.text）。
+    const coalesced: StudioEvent[] = []
+    for (const event of rawEvents) {
+      const prev = coalesced[coalesced.length - 1]
+      if (
+        prev
+        && prev.type === 'message.delta'
+        && event.type === 'message.delta'
+        && prev.session_id === event.session_id
+        && prev.replayed === event.replayed
+        && prev.replayEpoch === event.replayEpoch
+        && prev.epoch === event.epoch
+        && typeof event.seq !== 'number'
+        && typeof prev.seq !== 'number'
+        && typeof prev.payload?.text === 'string'
+        && typeof event.payload?.text === 'string'
+      ) {
+        coalesced[coalesced.length - 1] = {
+          ...prev,
+          payload: { ...prev.payload, text: prev.payload.text + event.payload.text }
+        }
+      } else {
+        coalesced.push(event)
+      }
+    }
+    const previous = this.conversation.get()
+    let next = previous
+    for (const event of coalesced) next = reduceEvent(next, event)
+    if (next !== previous) {
+      this.liveEventEpoch++
+      this.conversation.set(next)
+    }
   }
 
   private applyEvent(event: StudioEvent) {
     this.activity.scope(this.api.profile)
     this.activity.observe(event, this.session.get(), document.visibilityState !== 'hidden', this.conversation.get().asyncPending ?? 0)
-    this.conversation.set(reduceEvent(this.conversation.get(), event))
+    const previous = this.conversation.get()
+    const next = reduceEvent(previous, event)
+    if (next !== previous) {
+      this.liveEventEpoch++
+      if (event.type === 'message.complete' && event.session_id) {
+        this.lastCompletedRuntimeId = event.session_id
+        this.lastCompletedEventEpoch = this.liveEventEpoch
+      }
+    }
+    this.conversation.set(next)
     if (event.type === 'request.cancel') this.requests.set(this.requests.get().filter(request => request.id !== event.payload.id))
     if (['message.complete', 'session.title', 'background.complete', 'subagent.complete'].includes(event.type)) {
       const isCurrent = event.session_id === this.session.get().runtimeId
@@ -1572,7 +1848,8 @@ export class Workspace {
       const id = this.session.get().storedId, title = String(event.payload.title)
       const pending = this.pendingSessions.get(id)
       if (pending) this.pendingSessions.set(id, { ...pending, title })
-      this.navigation.set({ ...this.navigation.get(), sessions: this.navigation.get().sessions.map(row => row.id === id ? { ...row, title } : row) })
+      const family = sessionAliasFamily(id, this.navigation.get().sessions)
+      this.navigation.set({ ...this.navigation.get(), sessions: this.navigation.get().sessions.map(row => (family.has(row.id) || (row.resolved_id && family.has(row.resolved_id))) ? { ...row, title } : row) })
     }
   }
 

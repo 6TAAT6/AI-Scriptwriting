@@ -81,6 +81,43 @@ def _override_replaces_content(msg: Dict, content: Any, override: Any) -> bool:
     )
 
 
+def _realign_merged_user_segments_after_override(
+    display_metadata: Any, old_content: Any, new_content: Any, prefix: Any, override: Any,
+) -> Any:
+    """持久化覆盖仅替换合并行的末段用户输入时，同步更新 merged_user_segments 的字符跨度。"""
+    if not (
+        isinstance(display_metadata, dict)
+        and isinstance(old_content, str)
+        and isinstance(new_content, str)
+        and isinstance(prefix, str)
+        and isinstance(override, str)
+    ):
+        return display_metadata
+    raw = display_metadata.get("merged_user_segments")
+    if not (isinstance(raw, dict) and raw.get("content_len") == len(old_content) and isinstance(raw.get("segments"), list)):
+        return display_metadata
+    if not (old_content == prefix or old_content.startswith(prefix + "\n\n")):
+        return display_metadata
+    kept = [
+        dict(seg)
+        for seg in raw["segments"]
+        if isinstance(seg, dict) and type(seg.get("end")) is int and seg["end"] <= len(prefix)
+    ]
+    if override:
+        start = len(prefix) + 2 if prefix else 0
+        kept.append({
+            "start": start,
+            "end": len(new_content),
+            "kind": "gateway_notice" if override.lstrip().startswith("[System:") else "user",
+        })
+    updated = dict(display_metadata)
+    if kept:
+        updated["merged_user_segments"] = {"content_len": len(new_content), "segments": kept}
+    else:
+        updated.pop("merged_user_segments", None)
+    return updated or None
+
+
 def _content_with_turn_override(msg: Dict, content: Any, override: Any) -> Any:
     """Replace only the absorbed current turn, leaving unanswered history intact. The join matches
     ``_merge_consecutive_users``; a row that no longer holds the prefix takes the plain override."""
@@ -205,11 +242,18 @@ def _db_flush_row(agent, msg: Dict, is_current_turn_user: bool) -> Dict[str, Any
     """Build the session-db row for ``msg``, applying the persist override to THIS row only."""
     role = msg.get("role", "unknown")
     content = msg.get("content")
+    display_metadata = msg.get("display_metadata")
     # api_content sidecar: exact bytes sent to the API when they differ from clean content (replay parity).
     api_content = msg.get("api_content") if isinstance(msg.get("api_content"), str) else None
     timestamp = msg.get("timestamp")
     if is_current_turn_user and role == "user":
+        old_content = content
         content, api_content = durable_user_row_content(agent, msg, content, api_content)
+        override = getattr(agent, "_persist_user_message_override", None)
+        if content != old_content and _override_replaces_content(msg, old_content, override):
+            display_metadata = _realign_merged_user_segments_after_override(
+                display_metadata, old_content, content, msg.get(MERGED_TURN_PREFIX), override
+            )
         ov_timestamp = getattr(agent, "_persist_user_message_timestamp", None)
         timestamp = timestamp if ov_timestamp is None else ov_timestamp
     if api_content == content:
@@ -231,7 +275,7 @@ def _db_flush_row(agent, msg: Dict, is_current_turn_user: bool) -> Dict[str, Any
         **{k: msg.get(k) for k in _ROW_REASONING_KEYS},
         "_compressed_summary": bool(msg.get(COMPRESSED_SUMMARY_METADATA_KEY)),
         "timestamp": timestamp, "api_content": api_content,
-        "display_kind": _summary_display_kind(msg), "display_metadata": msg.get("display_metadata"),
+        "display_kind": _summary_display_kind(msg), "display_metadata": display_metadata,
         # Load-bearing for restart drain-window recovery dedup.
         "platform_message_id": msg.get("platform_message_id") or msg.get("message_id"),
         "observed": bool(msg.get("observed")),
@@ -426,7 +470,17 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
-            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)
+            old_content = msg.get("content")
+            new_content = _content_with_turn_override(msg, old_content, override)
+            msg["content"] = new_content
+            if new_content != old_content and isinstance(msg.get("display_metadata"), dict):
+                realigned = _realign_merged_user_segments_after_override(
+                    msg.get("display_metadata"), old_content, new_content, msg.get(MERGED_TURN_PREFIX), override
+                )
+                if realigned is None:
+                    msg.pop("display_metadata", None)
+                else:
+                    msg["display_metadata"] = realigned
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)

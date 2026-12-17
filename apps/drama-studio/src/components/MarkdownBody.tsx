@@ -159,7 +159,8 @@ export const MARKDOWN_LEXER_OPTIONS = { gfm: true, breaks: false } as const
 const LEXER_OPTIONS = MARKDOWN_LEXER_OPTIONS
 const RAW_OPEN_TAG = /^<\s*(script|style|iframe|object|embed)\b/i
 const RAW_CLOSE_TAG = /^<\s*\/\s*(script|style|iframe|object|embed)\s*>/i
-const REF_DEF_PATTERN = /^\s*\[[^\]]+\]:\s+\S/m
+// 仅匹配标准 Markdown 引用式链接目标，避免中文剧本“[旁白]: …”“[注]: …”误触发全篇单块退化。
+const REF_DEF_PATTERN = /^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<[^>\r\n]+>|(?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)\S+)/m
 const LIST_ITEM_START = /^\s*(?:[-*+]|\d+[.)])\s+/
 const QUOTE_LINE = /^\s*>/
 const INDENTED_CONTINUATION = /^(?: {2,}|\t)/

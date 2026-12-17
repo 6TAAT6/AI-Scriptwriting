@@ -2,10 +2,6 @@
   <img src="assets/banner.png" alt="Hermes Agent" width="100%">
 </p>
 
-## 巨豹智能体正式版源码
-
-本仓库当前正式源码快照为 `20261210-v2.8.3-r1-formal`，工作区版本为 `2.8.3`。正式版包含剧本与小说创作工作区、独立创作 Agent 与技能、官方生图通道、稿件保存与核验、公司统一登录及高并发性能治理。完整目录、开发、测试与安全说明请查看 [README.md](README.md)。
-
 # Hermes Agent ☤
 
 <p align="center">

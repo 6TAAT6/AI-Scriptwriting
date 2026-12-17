@@ -72,8 +72,9 @@ def llm_request(request, *, session_id="", **_kwargs):
     blocked = lambda name: name in hidden or (isinstance(name, str) and name.startswith(prefixes) if prefixes else False)
     if not hidden or not any(blocked(_name(tool)) for tool in request["tools"]):
         return None
-    changed = deepcopy(request)
-    changed["tools"] = [tool for tool in changed["tools"] if not blocked(_name(tool))]
+    # 仅浅拷贝顶层请求字典并替换 tools 列表，避免每轮深拷贝整段对话历史与图片负载。
+    changed = dict(request)
+    changed["tools"] = [tool for tool in request["tools"] if not blocked(_name(tool))]
     choice = changed.get("tool_choice")
     if isinstance(choice, dict) and blocked(_name(choice)):
         changed["tool_choice"] = "auto"

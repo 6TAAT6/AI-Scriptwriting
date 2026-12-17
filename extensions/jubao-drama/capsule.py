@@ -11,15 +11,17 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import closing
 import hashlib
 import logging
 import re
 from threading import RLock
 
 from hermes_constants import hermes_home_key
+from plugins.plugin_storage import plugin_db
 
 from . import ledger, market, story_bible
-from .creative_scope import bind, project_from_message, scope_for
+from .creative_scope import bind, ensure_plugin_schema, lineage, project_from_message, scope_for
 
 _LOGGER = logging.getLogger(__name__)
 _USER_BODY = "\n\n【用户本轮消息】\n"
@@ -113,7 +115,7 @@ _MARKET_REVOKED = "四、目标市场\n（无特定市场限制。）"
 _AGENT_OVERRIDE_PREFIX = "【当前 Agent 覆盖规则】"
 _AGENT_OVERRIDE_REVOKED = _AGENT_OVERRIDE_PREFIX + "已恢复系统默认篇幅与字数报告规则。"
 
-_SECTION_ORDER = ("requirements", "bible", "progress", "market", "agent_override", "compliance")
+_SECTION_ORDER = ("static_rules", "requirements", "bible", "progress", "market", "agent_override", "compliance")
 _SECTION_RANK = {name: idx for idx, name in enumerate(_SECTION_ORDER)}
 _REVOCATIONS = {
     "market": _MARKET_REVOKED,
@@ -125,14 +127,110 @@ _REVOCATIONS = {
 # 仅保存已发出的胶囊块对应的分段映射，严格隔离多账号且有界 LRU 淘汰。
 _CAPSULE_SNAPSHOT_CACHE_MAX = 1024
 _CAPSULE_SNAPSHOT_CACHE: OrderedDict[tuple[str, str], dict[str, str]] = OrderedDict()
+# 记录会话冻结系统提示词是否已包含通用剧本静态规则（支持首轮小说切换为普通剧本后按需补齐）。
+_SYSTEM_RULES_FROZEN_CACHE_MAX = 1024
+_SYSTEM_RULES_FROZEN_CACHE: OrderedDict[tuple[str, str], bool] = OrderedDict()
 _CACHE_LOCK = RLock()
 
 
+def _init_system_rules_table(conn) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS drama_capsule_system_rules ("
+        "session_id TEXT PRIMARY KEY, "
+        "rules_frozen INTEGER NOT NULL"
+        ")"
+    )
+
+
+def _record_system_rules_state(session_id: str, frozen: bool) -> None:
+    if not session_id:
+        return
+    key = (hermes_home_key(), session_id)
+    with _CACHE_LOCK:
+        _SYSTEM_RULES_FROZEN_CACHE[key] = bool(frozen)
+        _SYSTEM_RULES_FROZEN_CACHE.move_to_end(key)
+        while len(_SYSTEM_RULES_FROZEN_CACHE) > _SYSTEM_RULES_FROZEN_CACHE_MAX:
+            _SYSTEM_RULES_FROZEN_CACHE.popitem(last=False)
+    try:
+        with closing(plugin_db("jubao-drama")) as conn:
+            ensure_plugin_schema(conn, "drama_capsule_system_rules", _init_system_rules_table)
+            conn.execute(
+                "INSERT INTO drama_capsule_system_rules (session_id, rules_frozen) VALUES (?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET rules_frozen=excluded.rules_frozen",
+                (session_id, 1 if frozen else 0),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _static_rules_frozen(session_id: str, system_prompt: str | None = None) -> bool:
+    """判断当前会话冻结的系统提示词是否已包含通用剧本静态规则。"""
+    if isinstance(system_prompt, str) and system_prompt:
+        return _SYSTEM_RULES_HEADER in system_prompt
+    if not session_id:
+        return True
+    home = hermes_home_key()
+    try:
+        chain = list(reversed(lineage(session_id)))
+    except Exception:
+        chain = [session_id]
+    with _CACHE_LOCK:
+        for sid in chain:
+            hit = _SYSTEM_RULES_FROZEN_CACHE.get((home, sid))
+            if hit is not None:
+                _SYSTEM_RULES_FROZEN_CACHE.move_to_end((home, sid))
+                return hit
+    try:
+        with closing(plugin_db("jubao-drama")) as conn:
+            ensure_plugin_schema(conn, "drama_capsule_system_rules", _init_system_rules_table)
+            for sid in chain:
+                row = conn.execute(
+                    "SELECT rules_frozen FROM drama_capsule_system_rules WHERE session_id=?",
+                    (sid,),
+                ).fetchone()
+                if row is not None:
+                    frozen = bool(row[0])
+                    with _CACHE_LOCK:
+                        _SYSTEM_RULES_FROZEN_CACHE[(home, sid)] = frozen
+                        _SYSTEM_RULES_FROZEN_CACHE.move_to_end((home, sid))
+                    return frozen
+    except Exception:
+        pass
+    return True
+
+
+def _initial_message_own_protocol(initial_user_message) -> bool:
+    """只读判断首轮消息是否启用自带完整协议的主 Agent；非法能力操作不退化为旧声明快照。"""
+    if initial_user_message is None:
+        return False
+    try:
+        from .agent_profiles import AGENT_PROFILES, CAPABILITIES
+        from .capability_selection import declared_agent, invocation_commands_status, latest_user_content
+        content = latest_user_content({"messages": [{"role": "user", "content": initial_user_message}]})
+        status, commands = invocation_commands_status(content)
+        if status == "invalid":
+            return False
+        selected = None
+        if status == "commands":
+            main = [key for action, key in commands if CAPABILITIES.get(key, {}).get("kind") == "agent" and action != "停用"]
+            if len(set(main)) == 1:
+                selected = main[-1]
+        else:
+            declared = declared_agent(content)
+            if declared in AGENT_PROFILES:
+                selected = declared
+        return bool(selected and AGENT_PROFILES.get(selected, {}).get("own_protocol"))
+    except Exception:
+        return False
+
+
 def system_prompt_rules(session_info=None) -> str:
-    """返回冻结进会话系统提示词的静态创作规则；子代理及已绑定自带协议会话跳过。"""
+    """返回冻结进会话系统提示词的静态创作规则；子代理及已绑定或首轮启用自带协议会话跳过并登记状态。"""
     from agent.delegation_context import is_delegated_child_context
     if is_delegated_child_context():
         return ""
+    sid = ""
     if isinstance(session_info, Mapping):
         if session_info.get("platform") == "subagent":
             return ""
@@ -141,9 +239,16 @@ def system_prompt_rules(session_info=None) -> str:
             try:
                 from .agent_profiles import own_protocol
                 if own_protocol(sid):
+                    _record_system_rules_state(sid, False)
                     return ""
             except Exception:
                 pass
+        if _initial_message_own_protocol(session_info.get("initial_user_message")):
+            if sid:
+                _record_system_rules_state(sid, False)
+            return ""
+    if sid:
+        _record_system_rules_state(sid, True)
     return _STATIC_SYSTEM_RULES
 
 
@@ -254,6 +359,8 @@ def _slice_capsule_block(text: str) -> str | None:
 
 def _section_marker(chunk: str) -> tuple[str, str | None] | None:
     """识别胶囊分段头部；返回 (section_key, explicit_value_or_None)。"""
+    if chunk == _SYSTEM_RULES_HEADER or chunk.startswith(_SYSTEM_RULES_HEADER):
+        return ("static_rules", None)
     if chunk == "一、要求清单" or chunk.startswith("一、要求清单\n"):
         return ("requirements", None)
     if chunk == "二、设定库" or chunk.startswith("二、设定库\n"):
@@ -344,7 +451,8 @@ def _extract_host_capsule_blocks(history) -> list[str]:
                  and isinstance(part.get("text"), str)),
                 None,
             )
-            trusted_web = isinstance(first_text, str) and first_text.startswith(_CONTROL_START)
+            from .capability_selection import strip_model_switch_prefix
+            trusted_web = isinstance(first_text, str) and strip_model_switch_prefix(first_text).startswith(_CONTROL_START)
             for part in content[1:]:
                 if not isinstance(part, dict) or part.get("type") not in {"text", "input_text"}:
                     continue
@@ -378,17 +486,17 @@ class CreativeCapsule:
         """供插件注册的冻结系统提示词回调入口。"""
         return system_prompt_rules(session_info)
 
-    def pre_llm_call(self, *, user_message="", session_id="", turn_id="", conversation_history=None, **_kwargs):
+    def pre_llm_call(self, *, user_message="", session_id="", turn_id="", conversation_history=None, system_prompt=None, **_kwargs):
         if not session_id:
             return None
         try:
-            return self._context(user_message, session_id, turn_id, conversation_history or [])
+            return self._context(user_message, session_id, turn_id, conversation_history or [], system_prompt=system_prompt)
         except Exception as exc:
             # 胶囊失败不能阻断创作；记录后按原上下文继续。
             _LOGGER.warning("创作胶囊生成失败（session=%s）: %s", session_id, exc, exc_info=True)
             return None
 
-    def _context(self, user_message, session_id, turn_id, history):
+    def _context(self, user_message, session_id, turn_id, history, *, system_prompt=None):
         from agent.delegation_context import is_delegated_child_context
         if is_delegated_child_context():
             return {"context": _CHILD_RULES}
@@ -443,8 +551,10 @@ class CreativeCapsule:
         from .capability_selection import active_skills
         compliance = _COMPLIANCE_NOTE if "content-compliance" in active_skills(session_id) else ""
 
-        # 静态规则（_RULES + _PREFLIGHT_RULES）已冻结在系统提示词前缀中；这里仅构造动态状态分段。
+        # 正常会话的静态规则已冻结在系统提示词前缀中；若首轮因自带协议跳过了冻结段，则在本窗口首次进入普通创作时补齐一次，保持系统前缀字节稳定。
+        rules_frozen = _static_rules_frozen(session_id, system_prompt)
         current_sections = {
+            "static_rules": "" if rules_frozen else _STATIC_SYSTEM_RULES,
             "requirements": "一、要求清单\n" + (requirements or "（暂无已记录的要求；本轮用户原话中的要求会在下一轮起列入。）"),
             "bible": "二、设定库\n" + (bible or "（设定库为空。）"),
             "progress": "三、当前进度（已保存稿件，最新在前）\n" + (current or "（本对话还没有保存稿件。）"),

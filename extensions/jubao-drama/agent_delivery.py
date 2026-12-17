@@ -12,14 +12,14 @@ from plugins.plugin_storage import plugin_db
 from .agent_documents import _documents, _receipt_is_valid, _tables, _reading_scope, document_action
 from .agent_document_delegation import delegated_document_ids
 from .agent_profiles import AGENT_PROFILES
-from .capability_selection import invocation_commands, document_owner
+from .capability_selection import invocation_commands, document_owner, replay_agent_selection
 from .child_readonly import is_readonly_child
 
 
 _KIND_WORDS = (
     ("analysis", r"(?:剧情|原剧|故事|人物|情节|结构)分析|分析报告|核心期待|创作依据|(?:改编|平替)(?:修订)?方案|方案对比|方案与|诊断|解构|骨架|评估|定位分析"),
-    ("outline", r"大纲|分集提纲|故事梗概"),
-    ("novel", r"小说|第[零〇一二三四五六七八九十百千\d]+[章节回]"),
+    ("outline", r"大纲|章纲|细纲|卷纲|总纲|提纲|故事梗概"),
+    ("novel", r"小说|第[零〇一二三四五六七八九十百千两\d]+[章节回]"),
     # “原剧本”指来源稿；“剧本分析、剧本示范”等是分析稿里的小节，都不是新交付的剧本正文。
     ("script", r"(?<!原)剧本(?:正文)?(?!.{0,6}(?:分析|解构|骨架|诊断|评估|示范|方案|定位))|正文(?:剧本)?"),
     ("document", r"项目档案|项目介绍|人物设定|人物小传|角色档案|世界观(?:设定|规则)?|创作方案|伏笔登记表|故事设定|(?:审稿|审读|审核)报告"),
@@ -36,7 +36,7 @@ _SCENE = re.compile(r"^\d+\s*[-—－]\s*\d+\s*场?(?:\s|$)")
 _TAIL = re.compile(r"^(?:下一步|后续建议|建议下一步|可选方向|创作笔记|交接摘要|内部记录|当前完成情况|Word\s*交付文件|下载(?:链接|文件)|已生成\s*Word|本批(?:已完成|完成情况)|请(?:选择|确认是否继续))(?:\s*[:：]|\s*$)")
 _TYPE_CAPTIONS = {
     "analysis": {"剧情分析", "原剧分析", "故事分析", "人物分析", "情节分析", "结构分析", "分析报告", "核心期待", "创作依据"},
-    "outline": {"大纲", "分集大纲", "分集提纲", "叙事大纲", "故事梗概"},
+    "outline": {"大纲", "分集大纲", "分集提纲", "叙事大纲", "故事梗概", "章纲", "分章大纲", "分章提纲", "细纲", "卷纲", "总纲", "提纲"},
     "script": {"剧本", "剧本正文", "正文", "剧本初稿"},
     "novel": {"小说", "小说正文", "小说初稿"},
     "document": {"项目档案", "项目介绍", "人物设定", "人物小传", "角色档案", "世界观", "世界观设定", "世界观规则", "创作方案", "故事设定", "伏笔登记表"},
@@ -210,16 +210,26 @@ def _owner(session_id):
 
 
 def _activation_time(session_id, agent_id):
-    """当前绑定只能证明此刻启用，不能把启用之前的消息归给当前 Agent。"""
+    """当前绑定只能证明此刻启用，不能把启用之前的消息归给当前 Agent；沿压缩祖先链查找避免轮换后失忆。"""
     if agent_id == "independent-skills":
         from .capability_selection import skills_activated_at
-        return skills_activated_at(session_id)
+        from .creative_scope import lineage
+        for sid in reversed(lineage(session_id)):
+            ts = skills_activated_at(sid)
+            if ts is not None:
+                return ts
+        return None
+    from .creative_scope import lineage
+    chain = lineage(session_id)
     with closing(plugin_db("jubao-drama")) as conn:
-        row = conn.execute(
-            "SELECT updated_at FROM drama_agent_sessions WHERE session_id=? AND agent_id=?",
-            (session_id, agent_id),
-        ).fetchone()
-    return float(row[0]) if row and row[0] is not None else None
+        for sid in reversed(chain):
+            row = conn.execute(
+                "SELECT updated_at FROM drama_agent_sessions WHERE session_id=? AND agent_id=?",
+                (sid, agent_id),
+            ).fetchone()
+            if row and row[0] is not None:
+                return float(row[0])
+    return None
 
 
 def _verify_exports(documents, exports, budget=32):
@@ -349,7 +359,9 @@ def _delivery_heading(title):
 
 def _title_kind(title):
     """回复里的标题：向用户提的问题、整句说明不是稿件标题（正式版曾把“3. 你打算融入哪些改编元素？”存成稿件）。"""
-    if re.search(r"[？?]", title) or (len(title) > 30 and re.search(r"[，。；]", title)):
+    # 屏蔽书名号内部标点后再做长度与句子标点判定，避免《发配死峰后，我靠捡废徒成仙》这类含逗号书名把长标题误判成句子。
+    check = re.sub(r"《[^》\n]+》", "《书名》", title)
+    if re.search(r"[？?]", check) or (len(check) > 30 and re.search(r"[，。；]", check)):
         return None
     return _kind(title)
 
@@ -363,6 +375,10 @@ def _kind(title):
     if re.search(r"(?:审稿|审读|审核)报告", title):
         return "document"
     kinds = [kind for kind, pattern in _KIND_WORDS if re.search(pattern, title)]
+    # 标题本身是大纲/章纲/细纲/卷纲/总纲（如“第1—10章章纲”“总纲与六卷卷纲”）且未含“小说/正文”时，
+    # 不因标题里的“第X章”被误判为混合“大纲+小说正文”而丢弃整份大纲。
+    if "outline" in kinds and "novel" in kinds and not re.search(r"小说|正文", title):
+        kinds = [kind for kind in kinds if kind != "novel"]
     if len(kinds) > 1 and re.search(r"与|及|和|、|/|&", title):
         return None
     return kinds[0] if kinds else None
@@ -442,6 +458,8 @@ def _clean(text):
 NOVEL_CHAPTER_REQUIRED = "请先从带章名的独立标题开始写出完整小说正文，例如‘第一章 雨夜来信’。"
 _NAMED_CHAPTER = re.compile(r"^第[ \t]*([零〇一二三四五六七八九十百千两\d]+)[ \t]*([章回])"
                             r"[ \t　:：·—-]+([^\s:：·—-].*)$")
+# 允许小说章标题前出现独立卷标题（如“第一卷 潜龙入渊”），不因紧跟章标题被误判为空章。
+_NOVEL_VOLUME = re.compile(r"^第[ \t]*[零〇一二三四五六七八九十百千两\d]+[ \t]*卷(?:[ \t　:：·—-].*)?$")
 _CHAPTER_HANDOFF = re.compile(r"^(?:本章|(?:测试)?样章|正文|修订稿).{0,60}[，。；]"
                               r"(?:下面|下文|以下)(?:是|为|交付|提交).{0,18}(?:正文|全文)[。！：:]?$")
 _NOVEL_TAIL = re.compile(r"^(?:(?:正文|写作|格式|章节|本章)?自查(?:结果|说明)?|章后说明)$")
@@ -457,14 +475,26 @@ def _novel_chapter_title(line):
 
 
 def novel_chapter_body(text):
-    """以带章名的标题定位小说正文，沿用宿主清理规则并规范存稿段落。"""
+    """以带章名的标题定位小说正文，保留紧邻首章的独立卷标题，严格拒绝相邻空章及跨卷空章。"""
     from .documents import _markdown_inline
 
     lines = text.splitlines()
-    start = next((index for index, line in enumerate(lines) if _novel_chapter_title(line)), None)
-    if start is None:
+    first_chapter = next((index for index, line in enumerate(lines) if _novel_chapter_title(line)), None)
+    if first_chapter is None:
         return ""
-    parts = []
+    start = first_chapter
+    # 若首章标题前紧邻一条合法独立卷标题（忽略中间空行），将其纳入正文起点。
+    probe = first_chapter - 1
+    while probe >= 0 and not lines[probe].strip():
+        probe -= 1
+    if probe >= 0 and not lines[probe].startswith("　") and _NOVEL_VOLUME.fullmatch(_plain_line(lines[probe])):
+        start = probe
+
+    parts: list[str] = []
+    saw_chapter = False
+    in_chapter = False
+    chapter_has_body = False
+    last_is_volume = False
     for line in _clean("\n".join(lines[start:])).splitlines():
         if not line.strip():
             continue
@@ -472,14 +502,30 @@ def novel_chapter_body(text):
             break
         title = _novel_chapter_title(line)
         if title:
-            if parts and not parts[-1].startswith("　　"):
+            if in_chapter and not chapter_has_body:
                 return ""
             parts.append(title)
+            saw_chapter = True
+            in_chapter = True
+            chapter_has_body = False
+            last_is_volume = False
+        elif not line.startswith("　") and _NOVEL_VOLUME.fullmatch(_plain_line(line)):
+            # 拒绝空章后紧跟卷标题，以及连续两条无章节的空卷标题。
+            if (in_chapter and not chapter_has_body) or last_is_volume:
+                return ""
+            parts.append(_plain_line(line))
+            in_chapter = False
+            chapter_has_body = False
+            last_is_volume = True
         else:
             paragraph = _markdown_inline(line.strip())
             if paragraph:
+                if not in_chapter:
+                    return ""
                 parts.append("　　" + paragraph)
-    return "\n\n".join(parts) if parts and parts[-1].startswith("　　") else ""
+                chapter_has_body = True
+                last_is_volume = False
+    return "\n\n".join(parts) if (saw_chapter and in_chapter and chapter_has_body and parts[-1].startswith("　　")) else ""
 
 
 def _normalise_for_dedupe(content, kind):
@@ -573,6 +619,34 @@ def _merge_numbered_sections(manuscripts, text):
     return [{"name": f"{title}{label}", "content": content, "kind": kind}]
 
 
+def _outline_subitem_belongs(parent_name, sub_name, sub_kind, sub_lines, *, separate=False):
+    """判断大纲/章纲父标题下的子标题是否属于父大纲内部章目；遇到独立正文、样章、超范围章节或明确分件即切开。"""
+    if sub_kind == "outline":
+        return True
+    if sub_kind != "novel":
+        return False
+    if re.search(r"正文|样章|试读|初稿|完整稿|小说|剧本", sub_name):
+        return False
+    from .reply_text import _named_unit_numbers
+    parent_units = _named_unit_numbers(parent_name)
+    sub_units = _named_unit_numbers(sub_name)
+    if parent_units and sub_units and not (sub_units <= parent_units):
+        return False
+    # 检测子节正文是否为长篇叙事正文而非章纲条目（无列表/结构化字段，且出现多段叙事或首行缩进/对白）。
+    body_lines = [line.strip() for line in sub_lines if line.strip() and line.strip() not in {"---", "***", "___"}]
+    bullet_or_field = sum(
+        1 for line in body_lines
+        if re.match(r"^(?:[-*+]\s+|\d+[.、]\s*|(?:\*{0,2})?(?:首句对话|本章目标|核心冲突|剧情推进|情绪兑现|伏笔|钩子|章末|人物|爽点|节奏|场景|阻力|代价))", line)
+    )
+    prose_paras = sum(
+        1 for line in body_lines
+        if len(line) >= 35 and not re.match(r"^(?:[-*+]\s+|\d+[.、]\s*|#)", line)
+    )
+    if body_lines and bullet_or_field == 0 and (prose_paras >= 2 or (separate and prose_paras >= 1)):
+        return False
+    return True
+
+
 def _manuscripts(response, user_message="", *, allow_fallback=True):
     text = _clean(response)
     # 交付摘要不是新正文。它与同轮真实工具回执的关联由历史协调器完成。
@@ -618,12 +692,31 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
         start, level, name, kind = item
         if not kind:
             continue
-        end = next((row[0] for row in headings[position + 1:] if row[1] <= level and row[3]), len(lines))
-        descendants = {row[3] for row in headings[position + 1:] if row[0] < end and row[3]}
-        if descendants - {kind}:
-            continue
         if boundaries and start < boundaries[-1][4]:
             continue
+        end = next((row[0] for row in headings[position + 1:] if row[1] <= level and row[3]), len(lines))
+        if kind == "outline":
+            # 遇到独立正文/样章/超范围章节/剧本等异类子产物时，在其起点截断并保留前段大纲，不再整份吞并或丢弃父标题。
+            split_at = None
+            for sub_idx in range(position + 1, len(headings)):
+                sub_start, sub_level, sub_name, sub_kind = headings[sub_idx]
+                if sub_start >= end:
+                    break
+                if not sub_kind:
+                    continue
+                sub_end = next((row[0] for row in headings[sub_idx + 1:] if row[0] < end and row[1] <= sub_level and row[3]), end)
+                if not _outline_subitem_belongs(name, sub_name, sub_kind, lines[sub_start + 1:sub_end], separate=bool(separate)):
+                    split_at = sub_start
+                    break
+            if split_at is not None:
+                prefix_body = "\n".join(lines[start + 1:split_at]).strip()
+                if len(prefix_body) < 40:
+                    continue
+                end = split_at
+        else:
+            descendants = {row[3] for row in headings[position + 1:] if row[0] < end and row[3]}
+            if descendants - {kind}:
+                continue
         boundaries.append((start, level, name, kind, end))
     if boundaries:
         manuscripts = []
@@ -665,45 +758,8 @@ def _auto_capture_allowed(user_message):
     """只采用本轮直接保存意图；引用、附件和对白不改变自动交付权限。"""
     if not isinstance(user_message, str):
         return True
-    marker = "\n\n【用户本轮消息】\n"
-    body = user_message.split(marker, 1)[1] if user_message.startswith("【本轮语言偏好】\n") and marker in user_message else user_message
-    body = re.split(r"\n\n--- (?:Attached Context|Context Warnings) ---", body, maxsplit=1)[0]
-    body = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*$|\Z)", "", body)
-    body = re.sub(r'(?:撤回|取消)(?:刚才|之前)?[“「"](?:不保存|不另存|只读|不导出)[”」"](?:的)?(?:要求|限制|指令)', "撤回不保存要求", body)
-    body = re.sub(r'“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"|`[^`\n]*`', "", body)
-    lead = r"(?:(?:本|这(?:一)?)(?:轮|次)|当前|最后|现在|请|并且|并|也|且|但是|但|改为|需要|可以|允许|然后|随后|直接|务必|帮我)"
-    directives = []
-    for line in body.splitlines():
-        line = line.strip()
-        if not line or line.startswith((">", "@file:", "△")):
-            continue
-        # 角色名开头的冒号行是原稿，不是对当前任务的直接要求。
-        if re.match(r"^[^\s:：。！？!?；;，,、]{1,16}[:：]", line) and not re.match(rf"^(?:{lead}|要求|任务|注意|修改|补充)", line):
-            continue
-        for sentence in re.split(r"[。！？!?；;\n]", line):
-            if re.search(r"[:：]", sentence):
-                heading, quoted = re.split(r"[:：]", sentence, maxsplit=1)
-                label = re.sub(rf"^(?:{lead}\s*)*", "", heading.strip())
-                # “本轮要求：”引出直接要求；其他冒号后的材料或对白不提升为新指令。
-                sentence = quoted if label in {"", "要求", "任务", "注意", "修改", "补充"} else heading
-            directives.extend(re.split(r"[，,、]", sentence))
-    allowed = True
-    for clause in directives:
-        clause = re.sub(r"^\s*(?:[-*+]\s+|\d+[.、]\s*)", "", clause).strip()
-        if not clause:
-            continue
-        direct = re.sub(rf"^(?:{lead}\s*)*", "", clause)
-        if re.match(r"(?:撤回|取消).{0,12}(?:不保存|不另存|只读|不导出)(?:的)?(?:要求|限制|指令)?", direct):
-            allowed = True
-            continue
-        direct = re.sub(r"^(?:不改稿|不重写|不要改稿|不要重写)(?:也|且|并)?", "", direct)
-        denied = re.match(r"(?:不要|不再|不用|无需|禁止|不得|不)(?:再|另行|自动|重新)?(?:保存|另存|存稿|导出|生成(?:新)?(?:稿件|文档|文件|Word))", direct)
-        readonly = re.match(r"(?:只读|仅(?:做)?(?:读取|阅读|核查|核对|检查|分析|查看)|只(?:做)?(?:读取|阅读|核查|核对|检查|分析|查看))", direct)
-        if denied or readonly:
-            allowed = False
-        elif re.match(r"(?:保存|另存|导出|生成.{0,8}(?:文档|文件|Word)|(?:把|将)[^:：]*(?:保存|另存|导出|生成.{0,8}(?:文档|文件|Word)))", direct):
-            allowed = True
-    return allowed
+    from .delivery_authorization import parse_save_directive
+    return parse_save_directive(user_message)["auto_allowed"]
 
 
 def _capture_ids(session_id, owner, assistant_response, source_id, user_message, scope_sessions=None, preferred_ids=(), *, allow_create=True, reprocess_empty=False):
@@ -1042,9 +1098,16 @@ def reconcile_session_documents(session_id):
     origins = {session_id, *(row["session_id"] for row in messages if row.get("session_id"))}
     allowed_sessions = {origin for origin in origins if _owner(origin) == owner}
     managed_markers = {origin: _managed_turn_markers(origin, owner) for origin in allowed_sessions}
-    from .delivery_authorization import history_turns, recoverable_turns
+    from .delivery_authorization import FINAL_TEXT_FINISH_REASONS, history_turns, recoverable_turns
     authorized_turns = history_turns(session_id, rows=messages)
     recoverable = recoverable_turns(session_id, authorized_turns)
+    session_sources = {}
+    state_db = get_hermes_home() / "state.db"
+    if state_db.is_file():
+        from hermes_state import SessionDB
+        with closing(SessionDB(state_db, read_only=True)) as database:
+            getter = database.get_session_light if hasattr(database, "get_session_light") else database.get_session
+            session_sources = {origin: (getter(origin) or {}).get("source") for origin in allowed_sessions}
     with closing(plugin_db("jubao-drama")) as conn:
         _source_tables(conn)
         if allowed_sessions:
@@ -1076,19 +1139,15 @@ def reconcile_session_documents(session_id):
             user_message = text
             turn_documents = []
             managed_turn = _managed_turn_for_row(row, managed_markers.get(origin, set()))
-            for action, key in invocation_commands(text):
-                if key in AGENT_PROFILES:
-                    selected = None if action == "停用" else key
-                    explicit_selection_seen = True
-                elif owner == "independent-skills" and action != "停用":
-                    # 只启用独立技能的对话：本条消息起的回复归独立技能稿件。
-                    selected = owner
-                    explicit_selection_seen = True
-            if not explicit_selection_seen:
-                timestamp = row.get("timestamp")
-                bound_at = activated.get(row.get("session_id", session_id))
-                if isinstance(timestamp, (int, float)) and bound_at is not None and timestamp >= bound_at:
-                    selected = owner
+            selected, explicit_selection_seen, _ = replay_agent_selection(
+                text,
+                selected,
+                explicit_selection_seen,
+                owner=owner,
+                timestamp=row.get("timestamp"),
+                bound_at=activated.get(origin),
+                trusted_web=(session_sources.get(origin) == "web"),
+            )
             continue
         origin = row.get("session_id", session_id)
         if row.get("role") == "assistant":
@@ -1113,7 +1172,7 @@ def reconcile_session_documents(session_id):
             continue
         if (row.get("role") != "assistant" or row.get("tool_calls") or selected != owner
                 or origin not in allowed_sessions
-                or row.get("finish_reason") in {"length", "content_filter", "error", "agent_error", "cancelled", "interrupted", "abort", "failed"}):
+                or row.get("finish_reason") not in FINAL_TEXT_FINISH_REASONS):
             continue
         source = str(row["id"])
         digest = hashlib.sha256(text.encode()).hexdigest()

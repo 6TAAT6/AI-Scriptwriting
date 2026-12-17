@@ -66,16 +66,21 @@ def _ws_auth_mode() -> str:
 
 
 async def _broadcast_event(app: Any, channel: str, payload: str) -> None:
-    """Fan out one publisher frame to every subscriber on `channel`."""
+    """Fan out one publisher frame concurrently with per-subscriber timeout."""
     event_channels, event_lock = _get_event_state(app)
     async with event_lock:
         subs = list(event_channels.get(channel, ()))
-    for sub in subs:
+    if not subs:
+        return
+
+    async def _send_one(sub: Any) -> None:
         try:
-            await sub.send_text(payload)
+            await asyncio.wait_for(sub.send_text(payload), timeout=5.0)
         except Exception:
-            # Subscriber went away mid-send; /api/events' finally removes it.
+            # Subscriber went away or stalled mid-send; /api/events' finally removes it.
             _log.warning("broadcast send failed for subscriber on %s", channel, exc_info=True)
+
+    await asyncio.gather(*(_send_one(sub) for sub in subs), return_exceptions=True)
 
 
 def _channel_or_close_code(ws: WebSocket) -> Optional[str]:

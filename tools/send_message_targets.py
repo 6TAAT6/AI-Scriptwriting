@@ -59,8 +59,10 @@ def _parse_telegram(ref):
     parsed = _parse_regex_groups(_TELEGRAM_TOPIC_TARGET_RE)(ref)
     if parsed:
         return parsed
-    from plugins.platforms.telegram.telegram_ids import parse_telegram_username_target
-    return _parse_nonempty(parse_telegram_username_target(ref) or "")
+    stripped = ref.strip()
+    if stripped.startswith("@") and len(stripped) > 1 and " " not in stripped:
+        return (stripped, None)
+    return None
 
 
 # (regex, chat_id template, thread comes from group 2) — thread form before bare id.

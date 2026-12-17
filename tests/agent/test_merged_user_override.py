@@ -61,3 +61,24 @@ def test_empty_gateway_timestamp_turn_preserves_all_unanswered_rows_on_live_and_
         assert _db_flush_row(agent, messages[1], True)["content"] == expected
         # A later non-empty override on the same row joins like the merge does.
         assert _db_flush_row(_agent_persisting("later"), messages[1], True)["content"] == expected + "\n\nlater"
+
+
+def test_merged_user_segments_stay_aligned_after_persist_override():
+    from tui_gateway.session_history import _project_merged_user_segments
+
+    switch_marker = "[System: The active model for this chat has changed to secret-m via provider secret-p.]"
+    messages = [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "display_kind": "model_switch", "content": switch_marker},
+        {"role": "user", "content": "[2026-12-16T10:00:00+0800] 真实用户正文"},
+    ]
+    assert repair_message_sequence(None, messages) == 1
+    agent = _agent_persisting("真实用户正文")
+    flushed = _db_flush_row(agent, messages[1], True)
+    segs, hidden = _project_merged_user_segments(flushed["content"], flushed)
+    assert hidden is False
+    assert segs == ["真实用户正文"]
+    agent._apply_persist_user_message_override(messages)
+    live_segs, live_hidden = _project_merged_user_segments(messages[1]["content"], messages[1])
+    assert live_hidden is False
+    assert live_segs == ["真实用户正文"]

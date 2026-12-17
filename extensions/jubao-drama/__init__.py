@@ -105,6 +105,10 @@ def _business_error(tool_name: str, exc: BaseException, *, retryable: bool | Non
         reason = "invalid_tool_arguments"
         action = "按错误说明修正参数后重新调用：save/check 先在回复中写出正文再传 from_reply=true，或用 document_id 核验已保存稿件。"
         retryable = True
+    elif tool_name == "drama_material_import" and isinstance(exc, ValueError):
+        reason = "invalid_tool_arguments"
+        action = "请按错误说明核对上传文件、路径与读取参数后重试；不要猜测文件路径。"
+        retryable = True
     else:
         reason = "workflow_precondition"
         action = "先读取当前项目状态，按错误提示完成前置阶段后再调用该工具。"
@@ -603,7 +607,6 @@ def register(ctx):
     ctx.register_hook("on_session_start", lambda **_kwargs: None)
     ctx.register_hook("pre_api_request", reply_text.pre_api_request)
     ctx.register_hook("post_api_request", reply_text.post_api_request)
-    ctx.register_hook("pre_llm_call", context_hygiene.prepare_replay)
     ctx.register_hook("transform_api_messages", context_hygiene.transform_api_messages)
     ctx.register_hook("pre_llm_call", pre_llm_selection)
     ctx.register_hook("transform_tool_result", transform_clarify_result)
@@ -677,7 +680,9 @@ def register(ctx):
             "title": {"type": "string"}, "mode": {"type": "string", "enum": sorted(MODES)},
             "region": {"type": "string", "enum": ["中国", "北美", "欧美"], "description": "新项目选择中国或北美；欧美仅用于兼容旧项目。受众地区不改变已确认的故事世界。"},
             "language": {"type": "string", "enum": ["bilingual", "chinese"]},
-            "request": {"type": "string"}}, "required": ["title"]}}, _safe_business_result("drama_project_create", _create_handler),
+            "request": {"type": "string"},
+            "outline_batch_size": {"type": "integer", "minimum": 1, "description": "可选：每批大纲集数，默认 4。"},
+            "script_batch_size": {"type": "integer", "minimum": 1, "description": "可选：每批剧本集数，默认 2。"}}, "required": ["title"]}}, _safe_business_result("drama_project_create", _create_handler),
         description="创建一个剧本工作流项目。", emoji="🎬")
     ctx.register_tool("drama_project_status", "jubao_drama", {
         "name": "drama_project_status", "description": "读取剧本项目的正式阶段状态（精简视图）；需要某批或原稿全文时传 batch_id（原稿为 source）。",

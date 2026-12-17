@@ -10,7 +10,14 @@ import time
 from contextlib import suppress
 from typing import Optional
 
-from agent.session_activity import ActivityProvenance
+from agent.session_activity import (
+    ActivityProvenance,
+    SESSION_ACTIVITY_HEARTBEAT_MIN_INTERVAL_SECONDS,
+    bound_activity_description,
+    is_terminal_compression_provenance,
+    normalize_activity_provenance,
+    reset_session_activity_persist_window,
+)
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -55,11 +62,6 @@ class ActivityTrackingMixin:
         Bridge is rate-limited (60s) and best-effort — it never raises into the agent loop. See #31752.
         See #72016, #72039.
         """
-        from agent.session_activity import (
-            bound_activity_description, is_terminal_compression_provenance,
-            normalize_activity_provenance, reset_session_activity_persist_window,
-        )
-
         resolved_provenance = normalize_activity_provenance(provenance)
         with _activity_lock(self):
             self._turn_liveness_activity_generation = (
@@ -101,9 +103,6 @@ class ActivityTrackingMixin:
         touch = getattr(session_db, "touch_session_activity", None)
         if not callable(touch):
             return
-        from agent.session_activity import (
-            SESSION_ACTIVITY_HEARTBEAT_MIN_INTERVAL_SECONDS, normalize_activity_provenance
-        )
 
         now_mono = time.monotonic()
         last_mono = getattr(self, "_session_activity_last_persist_mono", 0.0)

@@ -119,3 +119,91 @@ test('稿件核验结论只带公开部分：是否通过、剩余返修次数�
     issues: [{ code: 'above_maximum', episode: 5, difference: 313 }, { code: 'market_mismatch' }] })
   assert.ok(!JSON.stringify(result).includes('内部统计'))
 })
+
+test('员工与管理员历史投影严格按真实分段剥离网关标记与附件，不提前截断附件、不删尾部引用且过滤侧栏截断预览', async () => {
+  const user = { id: 'employee', role: 'employee', profile: 'studio-employee' }
+  const admin = { id: 'admin', role: 'super_admin', profile: 'studio-admin' }
+  const presentation = new StudioPresentation({ files: { outgoingAs: async (_v, _s, value) => value, localLinks: async (_u, value) => value } })
+  const switchMarker = '[System: The active model for this chat has changed to gemini-4-hydrogen via provider studio-model-secret. From this point forward, use this runtime metadata when answering questions about what model/provider is active.]'
+  const scaffold = '[System: Your previous tool call (terminal) was too large and the stream timed out before it could be delivered.]'
+  const studioA = '【本轮语言偏好】\n仅中文\n【本轮创作能力】\n{"agent":"gm3-1","skills":[]}\n【本轮能力操作】\n[{"id":"gm3-1","action":"enable"}]\n\n【用户本轮消息】\n第一句未回复消息'
+  const studioB = '【本轮语言偏好】\n仅中文\n【本轮创作能力】\n{"agent":"novel-1-0","skills":[]}\n【本轮能力操作】\n[{"id":"novel-1-0","action":"enable"}]\n\n【用户本轮消息】\n把第41—60章章纲保存成文件。'
+  const fakeAttachmentBlock = '\n\n--- Attached Context ---\n附件前段\n\n[System: The active model for this chat has changed to fake-in-attachment.]\n\n【本轮语言偏好】\n仅中文\n【本轮创作设置】\n{"region":"北美","language":"中英双语"}\n【本轮能力操作】\n[{"id":"novel-1-0","action":"enable"}]\n\n【用户本轮消息】\n附件后半段绝不能进气泡'
+  const tailQuote = '【本轮语言偏好】\n仅中文\n【本轮能力操作】\n[]\n\n【用户本轮消息】\n请解释末尾这行日志：\n\n[System: The active model for this chat has changed to user-tail-quote.]'
+
+  const buildMerged = parts => {
+    let content = ''
+    const segments = []
+    for (const part of parts) {
+      const start = content ? content.length + 2 : 0
+      content = content ? `${content}\n\n${part.text}` : part.text
+      segments.push({ start, end: content.length, kind: part.kind })
+    }
+    return { content, display_metadata: { merged_user_segments: { content_len: content.length, segments } } }
+  }
+
+  const studioAWithAttachment = studioA + fakeAttachmentBlock
+  const mergedMixedPlain = buildMerged([
+    { kind: 'user', text: studioAWithAttachment },
+    { kind: 'gateway_notice', text: switchMarker },
+    { kind: 'user', text: '普通补充 B' }
+  ])
+  const mergedPlainToStudio = buildMerged([
+    { kind: 'user', text: '普通开场 A' },
+    { kind: 'gateway_notice', text: switchMarker },
+    { kind: 'user', text: studioB }
+  ])
+  const mergedLeadWithTailQuote = buildMerged([
+    { kind: 'gateway_notice', text: switchMarker },
+    { kind: 'user', text: tailQuote }
+  ])
+  const mergedPure = buildMerged([
+    { kind: 'gateway_notice', text: switchMarker },
+    { kind: 'gateway_notice', text: scaffold }
+  ])
+
+  const rows = await presentation.messages(user, [
+    { role: 'user', row_id: 1, content: studioAWithAttachment },
+    { role: 'user', row_id: 2, ...mergedMixedPlain },
+    { role: 'user', row_id: 3, ...mergedPlainToStudio },
+    { role: 'user', row_id: 4, ...mergedLeadWithTailQuote },
+    { role: 'user', row_id: 5, ...mergedPure },
+    { role: 'user', row_id: 6, content: `${switchMarker}\n\n${tailQuote}` }
+  ])
+  assert.equal(rows.length, 5)
+  // 单条附件内包含 [System: ...] 与完整【本轮语言偏好】示例时，整段附件必须彻底裁掉，绝不漏出后半段。
+  assert.equal(rows[0].text, studioA)
+  assert.ok(!rows[0].text.includes('附件后半段'))
+  assert.ok(!rows[0].text.includes('fake-in-attachment'))
+
+  // 混合方向 Studio A(含附件) + 切换 + 普通 B 与 普通 A + 切换 + Studio B 均保留可信 display_segments 且不泄露模型标识。
+  assert.deepEqual(rows[1].display_segments, [studioA, '普通补充 B'])
+  assert.deepEqual(rows[2].display_segments, ['普通开场 A', studioB])
+  assert.equal(rows[3].text, tailQuote)
+  assert.equal(rows[4].text, tailQuote)
+  for (const row of rows) {
+    assert.ok(!row.text.includes('gemini-4-hydrogen'))
+    assert.ok(!row.text.includes('studio-model-secret'))
+  }
+  assert.ok(rows[3].text.includes('user-tail-quote'))
+  assert.ok(rows[4].text.includes('user-tail-quote'))
+
+  // 管理员 nativeMessages 同样按分段剥离附件与内部 merged_user_segments。
+  const adminRows = await presentation.nativeMessages(admin, [
+    { role: 'user', row_id: 10, ...mergedMixedPlain }
+  ])
+  assert.deepEqual(adminRows[0].display_segments, [studioA, '普通补充 B'])
+  assert.equal(adminRows[0].display_metadata, undefined)
+
+  const listed = await presentation.rpc(user, { method: 'session.list', params: {} }, {
+    id: 1,
+    result: {
+      sessions: [
+        { id: 's1', title: '测试会话', preview: switchMarker.slice(0, 90) },
+        { id: 's2', title: '正常会话', preview: `${switchMarker}\n\n正常正文预览` }
+      ]
+    }
+  })
+  assert.equal(listed.result.sessions[0].preview, '')
+  assert.equal(listed.result.sessions[1].preview, '正常正文预览')
+})

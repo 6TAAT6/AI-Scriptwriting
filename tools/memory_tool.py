@@ -437,4 +437,6 @@ registry.register(
         **{k: args.get(k) for k in ("content", "old_text", "new_text", "operations")}),
     check_fn=check_memory_requirements,
     emoji="🧠",
-    dynamic_schema_overrides=_build_memory_schema_overrides)
+    dynamic_schema_overrides=_build_memory_schema_overrides,
+    compat_args=("action", "content", "old_text", "new_text"),
+    self_checked_args=("target", "operations"))

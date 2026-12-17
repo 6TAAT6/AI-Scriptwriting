@@ -796,4 +796,5 @@ registry.register(
     check_fn=check_delegate_requirements,
     emoji="🔀",
     dynamic_schema_overrides=_build_dynamic_schema_overrides,
+    compat_args=("goal", "context", "images", "max_iterations", "output_schema", "role", "background"),
 )

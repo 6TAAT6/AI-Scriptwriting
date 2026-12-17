@@ -781,6 +781,7 @@ def _ensure_session_row(agent: Any, pending_cli_message: Any) -> None:
 def _collect_pre_llm_call_context(
     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
     messages: List[Any], conversation_history: Optional[List[Any]],
+    active_system_prompt: Optional[str] = None,
 ) -> str:
     """Run ``pre_llm_call`` plugins; their context is injected into the user message
     (never the system prompt). Oversized per-hook context is spilled to disk so a
@@ -801,6 +802,7 @@ def _collect_pre_llm_call_context(
             platform=getattr(agent, "platform", None) or "",
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
+            system_prompt=active_system_prompt if isinstance(active_system_prompt, str) else "",
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
@@ -1120,7 +1122,13 @@ def build_turn_context(
 
     # System prompt is cached per session for prefix caching.
     if agent._cached_system_prompt is None:
-        restore_or_build_system_prompt(agent, system_message, conversation_history)
+        # 仅在首轮首次构建系统提示词期间透传本轮原始消息，供自带协议插件在首轮就准确跳过无关静态规则。
+        agent._initial_turn_user_message = original_user_message
+        try:
+            restore_or_build_system_prompt(agent, system_message, conversation_history)
+        finally:
+            if hasattr(agent, "_initial_turn_user_message"):
+                delattr(agent, "_initial_turn_user_message")
     active_system_prompt = agent._cached_system_prompt
 
     # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
@@ -1160,6 +1168,7 @@ def build_turn_context(
         agent, effective_task_id=effective_task_id, turn_id=turn_id,
         original_user_message=original_user_message, messages=messages,
         conversation_history=conversation_history,
+        active_system_prompt=active_system_prompt,
     )
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context
@@ -1327,6 +1336,10 @@ def build_api_messages(
     # survives fresh request construction / process resume via session model_config.
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
     apply_rejected_thinking_suppression(agent, api_messages)
+
+    # 复用当前路由已缓存的缩图字节，保证后续轮次和重放与已发送前缀字节一致，避免重复 413 或破坏提示词缓存。
+    from agent.conversation_compression_image_shrink import apply_cached_image_shrinks
+    apply_cached_image_shrinks(agent, api_messages)
 
     # Final system message = cached prompt + ephemeral additions (API-time only).
     # Plugin/recall context goes into the user message, never the system prompt: the

@@ -103,6 +103,12 @@ export function authorizeAccountCaches(user: StudioUser | null): void {
   pruneForeignAccountMetadataStorage(nextOwner)
 }
 
+/** 换票登录期间暂挂缓存读写并清内存图片副本，暂不清空同账号本地持久化缓存；若后续切号/失权/未激活则立即全清。 */
+export function suspendAccountCaches(): void {
+  imageCache.clearAll()
+  sessionCache.suspend()
+}
+
 /** 立即同步清空内存 LRU、图片 ObjectURL、常规草稿与账号级元数据键，并触发 IndexedDB 清空（清空完成前阻断读取）。 */
 export function purgeAccountCaches(): Promise<void> {
   imageCache.clearAll()

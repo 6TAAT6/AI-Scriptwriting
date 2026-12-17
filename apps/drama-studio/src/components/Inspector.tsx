@@ -9,7 +9,7 @@ import { SourceImage } from './SourceImage'
 import { isDocumentFile, isImageFile } from '../../shared/attachments.mjs'
 import { saveBlob } from '../lib/download'
 import { documentVersion } from '../lib/document-names'
-import { latestDocumentVersions } from '../lib/document-versions'
+import { latestDocumentVersions, resolveLatestDocumentVersion } from '../lib/document-versions'
 import './Inspector.css'
 
 /** 稿件只展示版本与下载信息，修改内容由正文中的说明呈现。 */
@@ -57,15 +57,12 @@ export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
   const [previewBusy, setPreviewBusy] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [truncated, setTruncated] = useState(false)
-  // App 只保留打开面板时的快照；项目回执刷新后，用同一 id 的最新 artifact
-  // 补齐 Word 路径和状态，避免用户需要关闭再重新打开稿件。
+  // 复用稿件列表的前版摘要校验规则：仅唯一、无环、已验签的后继才自动跟随；跨编号时整体替换，绝不把旧稿 Word 路径/校验态混入新版。
   const activeSelected = useMemo(() => {
     if (!selected) return null
-    const artifacts = project?.artifacts ?? []
-    const latest = artifacts.find(artifact => artifact.id === selected.id)
-      ?? (selected.path ? artifacts.find(artifact => artifact.path && artifact.path === selected.path) : undefined)
-      ?? (selected.path ? artifacts.find(artifact => artifact.downloadPath && artifact.downloadPath === selected.path) : undefined)
-    return latest ? { ...selected, ...latest } : selected
+    const resolved = resolveLatestDocumentVersion(selected, project?.artifacts ?? [])
+    if (!resolved) return selected
+    return resolved.crossedId ? resolved.artifact : { ...selected, ...resolved.artifact }
   }, [project, selected])
   const previewPath = activeSelected?.path ?? ''
   const hasInlineContent = Boolean(activeSelected?.content)
@@ -125,7 +122,7 @@ export function Inspector({ selected, onSelect, onClose }: InspectorProps) {
   }
   const refresh = async () => {
     setRefreshing(true)
-    try { await workspace.loadMaterials() }
+    try { await workspace.loadMaterials(undefined, undefined, { force: true }) }
     finally { setRefreshing(false) }
   }
   const allFiles: Artifact[] = [...(project?.artifacts ?? []), ...sources, ...draftAttachments.map(file => ({ id: file.path, name: file.name, path: file.path, kind: 'source' as const }))]

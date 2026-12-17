@@ -131,6 +131,11 @@ def _name_for_episodes(name, content, kind):
         # 稿件列表里不会出现同一批稿件的几种叫法。
         return name[:named.start()] + label + name[named.end():] if len(named[0]) <= 12 else name
     work = (re.search(r"《[^》]{1,30}》", name) or [""])[0]
+    if kind == "outline":
+        # 保留原有版本或细纲标签（如“细纲 V1”“大纲 V2”），避免校正集号时丢掉版本号。
+        suffix_match = re.search(r"((?:分集)?(?:细纲|大纲)(?:\s*[Vv]\d+(?:\.\d+)*)?)$", name.strip())
+        if suffix_match:
+            return f"{work}{label} {suffix_match[1]}"
     return f"{work}{label} {'剧本正文' if kind == 'script' else '分集大纲'}"
 
 
@@ -167,14 +172,16 @@ def _save(args, session_id, agent_id, *, automatic_capture=False):
             if state:
                 state.setdefault("rejected_drafts", {})[digest] = retained_id
             return retained_id, True
+        scope = _reading_scope(session_id, agent_id) or [session_id]
+        scope_placeholders = ",".join("?" for _ in scope)
         with closing(plugin_db("jubao-drama")) as conn:
             _tables(conn)
             # 外层validation_lock将目标预算领取、真实插入和质量回执串成一次交付。
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT d.id,d.content FROM agent_documents d LEFT JOIN agent_document_delivery e ON e.document_id=d.id "
-                "WHERE d.session_id=? AND d.agent_id=? AND d.name=? AND COALESCE(e.kind,'document')=? ORDER BY d.rowid",
-                (session_id, agent_id, name, kind),
+                f"SELECT d.id,d.content FROM agent_documents d LEFT JOIN agent_document_delivery e ON e.document_id=d.id "
+                f"WHERE d.session_id IN ({scope_placeholders}) AND d.agent_id=? AND d.name=? AND COALESCE(e.kind,'document')=? ORDER BY d.rowid",
+                (*scope, agent_id, name, kind),
             ).fetchall()
             existing = next((row[0] for row in rows if row[1] == content), None)
             identifier = existing or uuid4().hex
@@ -188,11 +195,13 @@ def _save(args, session_id, agent_id, *, automatic_capture=False):
 
 
 def _version_number(document, session_id, agent_id):
-    """同一对话、同名稿件按保存先后编号，从 1 开始。"""
+    """同一对话谱系内、同名稿件按保存先后编号，从 1 开始（跨压缩轮换不重置为第1版）。"""
+    scope = _reading_scope(session_id, agent_id) or [session_id]
+    placeholders = ",".join("?" for _ in scope)
     with closing(plugin_db("jubao-drama")) as conn:
         rows = [row[0] for row in conn.execute(
-            "SELECT id FROM agent_documents WHERE session_id=? AND agent_id=? AND name=? ORDER BY rowid",
-            (session_id, agent_id, document["name"]))]
+            f"SELECT id FROM agent_documents WHERE session_id IN ({placeholders}) AND agent_id=? AND name=? ORDER BY rowid",
+            (*scope, agent_id, document["name"]))]
     return rows.index(document["id"]) + 1 if document["id"] in rows else max(1, len(rows))
 
 
@@ -226,14 +235,10 @@ def _export(document, session_id, agent_id):
 
 
 def _reading_scope(session_id, agent_id):
-    state = get_hermes_home() / "state.db"
-    lineage = [session_id]
-    if state.is_file():
-        from hermes_state import SessionDB
-        with closing(SessionDB(state, read_only=True)) as database:
-            lineage = database._resume_lineage_ids(session_id)
+    from .creative_scope import lineage as _lineage
+    chain = _lineage(session_id)
     allowed = []
-    for identifier in lineage:
+    for identifier in chain:
         try:
             owner = document_owner(identifier)
         except PermissionError:

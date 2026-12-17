@@ -7,7 +7,8 @@ import { activityDescriptor, activityLabel, argumentSummary, blockedResult, fail
 import { historyNotice, nativeEvent, settleThinking, type NativeSubagent } from './native-activity'
 import { attachedFiles, attachedImages, attachmentText } from './attachments'
 import { isSupportedFile } from '../../shared/attachments.mjs'
-import { savedCapabilitySelection, savedCapabilityCommands, splitCapabilityDraft, capabilityCommands, selectionAfter, type CapabilitySelection, type CapabilityCommand } from './capabilities'
+import { savedCapabilityCommandsFromSegments, savedCapabilitySelectionFromSegments, splitCapabilityDraft, type CapabilitySelection, type CapabilityCommand } from './capabilities'
+import { messageDisplayValue, parseMessageUserSegments, parseSingleUserSegment } from './studio-control'
 import { publicError, publicRuntimeFailure } from '../../shared/public-errors.mjs'
 
 export interface Activity {
@@ -114,10 +115,9 @@ export function publicText(value: unknown, fallback = '创作服务暂时不可�
   return publicError(value, fallback)
 }
 
-export function userDisplayText(text: string): string {
-  const body = text.startsWith('【本轮语言偏好】\n') && text.includes('\n\n【用户本轮消息】\n') ? text.slice(text.indexOf('\n\n【用户本轮消息】\n') + '\n\n【用户本轮消息】\n'.length) : text
-  const content = splitCapabilityDraft(body.split(/\n\n--- (?:Attached Context|Context Warnings) ---/)[0]).body
-  const visible = attachedImages(content).length ? content.replace(/(?:\n\[screenshot\])+\s*$/, '') : content
+function formatUserSegmentBody(rawBody: string): string {
+  const content = splitCapabilityDraft(rawBody).body
+  const visible = attachedImages(content).length ? content.replace(/(?:\r?\n\[screenshot\])+\s*$/, '') : content
   return visible.replace(/@file:(?:`([^`]+)`|"([^"]+)"|([^\s]+))/g, (_match, quoted, doubleQuoted, plain) => {
     const path = String(quoted || doubleQuoted || plain)
     const name = path.split(/[\\/]/).pop()!
@@ -125,6 +125,10 @@ export function userDisplayText(text: string): string {
     if (path.startsWith('/') && isSupportedFile(path)) return ''
     return `附件：${name}`
   }).trim()
+}
+
+export function userDisplayText(text: string): string {
+  return formatUserSegmentBody(parseSingleUserSegment(text, true).body)
 }
 
 /** 紧凑历史省略的回执从当前会话的正式消息恢复；不覆盖正在流式返回的操作。 */
@@ -159,9 +163,9 @@ export function historyEntries(messages: TranscriptMessage[]): Entry[] {
   const entries: Entry[] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]
-    if (message.display_kind === 'hidden') continue
+    if (message.display_kind === 'hidden' || (message as { _compressed_summary?: boolean })._compressed_summary === true) continue
     const id = String(message.row_id ?? `history-${index}`)
-    const raw = attachmentText(message.text ?? message.content)
+    const raw = attachmentText(messageDisplayValue(message))
     const notice = historyNotice(message, id, raw)
     if (notice) {
       entries.push(notice)
@@ -191,11 +195,15 @@ export function historyEntries(messages: TranscriptMessage[]): Entry[] {
     if (message.role !== 'user' && message.role !== 'assistant') continue
     if (message.role === 'user' && raw.startsWith('[STILL IN PROGRESS — this is the active request, restated after the compaction boundary')) continue
     if (message.role === 'user') turnId = id
-    const text = message.role === 'user' ? userDisplayText(raw) : publicRuntimeFailure(raw)
-    const images = message.role === 'user' ? attachedImages(raw) : []
-    const attachments = message.role === 'user' ? attachedFiles(raw) : []
-    const commands = message.role === 'user' ? savedCapabilityCommands(raw) ?? capabilityCommands(raw) : []
-    const capabilities = message.role === 'user' ? savedCapabilitySelection(raw, selection) ?? selectionAfter(selection ?? { skills: [] }, raw, commands) : undefined
+    const userSegments = message.role === 'user' ? parseMessageUserSegments(message) : null
+    const attachmentSource = userSegments ? userSegments.map(segment => segment.body).join('\n\n') : raw
+    const text = userSegments
+      ? userSegments.map(segment => formatUserSegmentBody(segment.body)).filter(Boolean).join('\n\n')
+      : publicRuntimeFailure(raw)
+    const images = userSegments ? attachedImages(attachmentSource) : []
+    const attachments = userSegments ? attachedFiles(attachmentSource) : []
+    const commands = userSegments ? savedCapabilityCommandsFromSegments(userSegments) : []
+    const capabilities = userSegments ? savedCapabilitySelectionFromSegments(userSegments, selection) : undefined
     if (capabilities) selection = capabilities
     if (!text.trim() && !images.length && !attachments.length && !commands.length) continue
     entries.push({ id, role: message.role, turnId, text, calls: [], ...(capabilities ? { capabilities, capabilityCommands: commands } : {}), ...(images.length ? { images } : {}), ...(attachments.length ? { attachments } : {}) })

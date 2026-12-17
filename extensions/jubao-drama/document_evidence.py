@@ -72,9 +72,40 @@ _EPISODE_OUTLINE_TITLE = re.compile(
     r"^第[ \t]*(?:[0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})[ \t]*集[ \t]+\S[^\n]{0,79}\n"
 )
 _OTHER_OUTLINE_HEADING = re.compile(
-    r"^[\t >*+\-#]*(?:《[^》\n]+》[ \t]*)?第[ \t]*[0-9〇零一二三四五六七八九十百千两]+[ \t]*[集章回]"
-    r"(?=[ \t*#：:·—\-（(《【]|$)", re.MULTILINE,
+    r"^[\t >*+\-#]*(?:《[^》\n]+》[ \t\u3000]*)?第[ \t\u3000]*[0-9〇零一二三四五六七八九十百千两]+[ \t\u3000]*[集章回](?=[ \t\u3000*#：:·—\-（(《【]|$)",
+    re.MULTILINE,
 )
+# 仅放行正文最末尾、具备明确标签边界与说明内容的单行过渡引用（如“第2集 预告：……”或“第2集衔接：……”），
+# 绝不影响首行主标题（例如“第1集 伏笔成真”），也不放行其后仍有正文的多集提交。
+_TRAILING_TRANSITION_NOTE = re.compile(
+    r"^第[ \t\u3000]*[0-9〇零一二三四五六七八九十百千两]+[ \t\u3000]*集(?:"
+    r"[ \t\u3000·—\-（(【]*(?:衔接|预告|伏笔|呼应|对应|铺垫|过渡|钩子|承接)[）)】]*[ \t\u3000]*[：:][ \t\u3000]*\S.*"
+    r"|[ \t\u3000]*[：:][ \t\u3000]*(?:衔接|预告|伏笔|呼应|对应|铺垫|过渡|钩子|承接)[^\n]*\S.*"
+    r")$"
+)
+
+
+def _is_trailing_transition_note(plain_line: str) -> bool:
+    return bool(_TRAILING_TRANSITION_NOTE.fullmatch(plain_line.strip()))
+
+
+def _secondary_headings_allowed(body_lines: list[str]) -> bool:
+    """核对首行主标题之后的正文行：全角分隔与紧连集号的过渡标签均纳入拦截，仅允许正文最末一条非空行是带说明的过渡引用。"""
+    from .agent_delivery import _plain_line
+
+    non_empty = [(idx, _plain_line(line)) for idx, line in enumerate(body_lines) if line.strip()]
+    if not non_empty:
+        return True
+    last_idx = non_empty[-1][0]
+    for idx, plain in non_empty:
+        is_heading = bool(_OTHER_OUTLINE_HEADING.match(plain))
+        is_transition = _is_trailing_transition_note(plain)
+        if not is_heading and not is_transition:
+            continue
+        if idx == last_idx and is_transition:
+            continue
+        return False
+    return True
 
 
 _EPISODE_OUTLINE_SAVE_NOTE = re.compile(
@@ -84,22 +115,29 @@ _EPISODE_OUTLINE_SAVE_NOTE = re.compile(
 
 
 def episode_outline_from_reply(text):
-    """提取当前已展示的一份细纲，保留正文，用独立集标题排除前后说明。"""
+    """提取当前已展示的一份细纲，保留正文，用独立集标题排除前后说明，与长度校验共享过渡引用判定。"""
     from .agent_delivery import _clean, _plain_line, split_glued_heading
 
     lines = split_glued_heading(re.sub(r"(?s)<think>.*?</think>", "", text)).splitlines()
-    headings = [(index, title) for index, line in enumerate(lines)
-                if _OTHER_OUTLINE_HEADING.match(title := _plain_line(line))]
-    if len(headings) != 1:
+    # 先定位首个满足单集主标题规则的行（不因标题含“伏笔”等词被排除）。
+    primary = None
+    for idx, line in enumerate(lines):
+        plain = _plain_line(line)
+        if _OTHER_OUTLINE_HEADING.match(plain):
+            primary = (idx, plain)
+            break
+    if primary is None:
         return ""
-    start, title = headings[0]
+    start, title = primary
     if not _EPISODE_OUTLINE_TITLE.fullmatch(title + "\n"):
         return ""
     body = _clean("\n".join(lines[start + 1:]))
     head, boundary, tail = body.rpartition("\n\n")
     if boundary and _EPISODE_OUTLINE_SAVE_NOTE.fullmatch(_plain_line(tail)):
         body = head.rstrip()
-    return title + "\n\n" + body if body else ""
+    if not body or not _secondary_headings_allowed(body.splitlines()):
+        return ""
+    return title + "\n\n" + body
 
 
 def episode_outline_scope_error(message):
@@ -114,7 +152,7 @@ def check_episode_outline_length(content, *, session_id: str = "", turn_id: str 
     source, _ = visible_manuscript(content.replace("\r\n", "\n").replace("\r", "\n"))
     source = source.lstrip()
     heading = _EPISODE_OUTLINE_TITLE.match(source)
-    if not heading or _OTHER_OUTLINE_HEADING.search(source, heading.end()):
+    if not heading or not _secondary_headings_allowed(source[heading.end():].splitlines()):
         return episode_outline_scope_error("需要一份使用独立集标题的单集细纲，不能同时提交多个集或章。")
     actual = _counts(source[heading.end():])["han_characters"]
     minimum, maximum, target = _OUTLINE_MIN_HAN, _OUTLINE_MAX_HAN, _OUTLINE_TARGET_HAN

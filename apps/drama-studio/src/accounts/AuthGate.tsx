@@ -4,7 +4,7 @@ import markDark from '../assets/jubao-mark-dark.png?inline'
 import { ArrowLeft, ArrowRight, LoaderCircle } from 'lucide-react'
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Brand } from '../components/Brand'
-import { $authenticationNotice, $currentUser, activateCompanyAccount, clearAuthentication, completeCompanyLogin, consumeCompanySwitchIntent, expireAuthentication, launchCompanyLogin, loadCurrentUser, login, loginOptions, logout, startCompanyLogin, type StudioUser } from './api'
+import { $authenticationNotice, $currentUser, activateCompanyAccount, clearAuthentication, completeCompanyLogin, consumeCompanySwitchIntent, expireAuthentication, launchCompanyLogin, loadCurrentUser, login, loginOptions, logout, startCompanyLogin, suspendAuthentication, type StudioUser } from './api'
 import { FormNotice, PasswordField } from './Fields'
 import { LoginBackdrop } from './LoginBackdrop'
 import './accounts.css'
@@ -39,7 +39,8 @@ export function AuthGate({ children, onAuthenticated, onLogout }: AuthGateProps)
       const companyIntent = params.get('company_login')
       setLoading(true); setError('')
       if (launch || ticket || companyIntent) {
-        clearAuthentication()
+        if (companyIntent) clearAuthentication()
+        else suspendAuthentication()
         window.history.replaceState(null, '', window.location.pathname + window.location.search)
       }
       if (companyIntent === '1' || companyIntent === 'switch') {

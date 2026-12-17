@@ -876,6 +876,7 @@ def evict_idle_readonly(
                     _ro_pool.pop(entry_id, None)
                     popped.append(entry.db)
         else:
+            _ro_pool_epoch += 1
             for entry_id, entry in list(_ro_pool.items()):
                 if entry.path == target_path:
                     _ro_pool.pop(entry_id, None)

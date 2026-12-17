@@ -2831,11 +2831,10 @@ def _seed_tokens_singleton(seed: _Seeder, auth_store: Dict[str, Any]) -> None:
 
 def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
     seed = _Seeder(provider, entries)
-    auth_store = _load_auth_store()
     if provider == "anthropic":
         _seed_anthropic_singletons(seed)
     elif provider == "nous":
-        _seed_nous_singleton(seed, auth_store)
+        _seed_nous_singleton(seed, _load_auth_store(readonly=True))
     elif provider == "copilot":
         _seed_copilot_singleton(seed)
     elif provider == "qwen-oauth":
@@ -2847,11 +2846,11 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
         # this gate the removal is undone on the next load_pool().
         if provider == "openai-codex" and seed.is_suppressed(provider, "device_code"):
             return seed.result
-        _seed_tokens_singleton(seed, auth_store)
+        _seed_tokens_singleton(seed, _load_auth_store(readonly=True))
     return seed.result
 
 
-def get_env_prefer_dotenv(key: str) -> str:
+def get_env_prefer_dotenv(key: str, *, _env_file: Optional[Dict[str, str]] = None) -> str:
     """Resolve a credential env var, preferring ~/.hermes/.env over os.environ.
 
     The user's config file is authoritative; stale env vars from parent
@@ -2861,7 +2860,7 @@ def get_env_prefer_dotenv(key: str) -> str:
     value from the active secret scope (set by apply_onepassword_secrets());
     otherwise every provider auth attempt would receive a URL instead of a key.
     """
-    env_file = load_env()
+    env_file = load_env() if _env_file is None else _env_file
     raw = env_file.get(key, "").strip()
     scoped_value = (_get_secret(key, "") or "").strip()
     if raw.startswith("op://") and scoped_value:
@@ -2921,7 +2920,12 @@ _ENV_BASE_URL_RESOLVERS = {
 }
 
 
-def _env_key_var_candidates(env_vars: List[str], entries: List[PooledCredential]) -> List[str]:
+def _env_key_var_candidates(
+    env_vars: List[str],
+    entries: List[PooledCredential],
+    *,
+    _env_file: Optional[Dict[str, str]] = None,
+) -> List[str]:
     """*env_vars*, their numbered siblings, and the ``env:VAR`` names already persisted.
 
     ``VAR_2``, ``VAR_3``, ... are tried for every declared VAR until the first
@@ -2934,10 +2938,11 @@ def _env_key_var_candidates(env_vars: List[str], entries: List[PooledCredential]
     declare would otherwise stay empty forever and be silently dropped
     from rotation by ``_available_entries``.
     """
+    env_file = load_env() if _env_file is None else _env_file
     names = list(env_vars)
     for base in env_vars:
         n = 2
-        while get_env_prefer_dotenv(f"{base}_{n}"):
+        while get_env_prefer_dotenv(f"{base}_{n}", _env_file=env_file):
             names.append(f"{base}_{n}")
             n += 1
     for entry in entries:
@@ -2958,8 +2963,9 @@ def _seed_from_env(provider: str, entries: List[PooledCredential]) -> Tuple[bool
         return seed.result
 
     if provider == "openrouter":
-        for env_var in _env_key_var_candidates(["OPENROUTER_API_KEY"], entries):
-            token = get_env_prefer_dotenv(env_var)
+        env_file = load_env()
+        for env_var in _env_key_var_candidates(["OPENROUTER_API_KEY"], entries, _env_file=env_file):
+            token = get_env_prefer_dotenv(env_var, _env_file=env_file)
             if token and seed.upsert(
                 f"env:{env_var}",
                 _env_payload(env_var=env_var, token=token, base_url=OPENROUTER_BASE_URL),
@@ -2971,18 +2977,20 @@ def _seed_from_env(provider: str, entries: List[PooledCredential]) -> Tuple[bool
     if not pconfig or pconfig.auth_type != AUTH_TYPE_API_KEY:
         return seed.result
 
+    # 单次播种只读一次 .env，避免为每个候选键重复打开与解析文件。
+    env_file = load_env()
     env_url = ""
     if pconfig.base_url_env_var:
-        env_url = get_env_prefer_dotenv(pconfig.base_url_env_var).rstrip("/")
+        env_url = get_env_prefer_dotenv(pconfig.base_url_env_var, _env_file=env_file).rstrip("/")
 
     env_vars = list(pconfig.api_key_env_vars)
     if provider == "anthropic":
         env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
-    env_vars = _env_key_var_candidates(env_vars, entries)
+    env_vars = _env_key_var_candidates(env_vars, entries, _env_file=env_file)
 
     resolve_base_url = _ENV_BASE_URL_RESOLVERS.get(provider)
     for env_var in env_vars:
-        token = get_env_prefer_dotenv(env_var)
+        token = get_env_prefer_dotenv(env_var, _env_file=env_file)
         if not token:
             continue
         base_url = env_url or pconfig.inference_base_url
@@ -3068,6 +3076,13 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
 
 
 def load_pool(provider: str) -> CredentialPool:
+    from agent.secret_scope import batch_env_file_reads
+
+    with batch_env_file_reads():
+        return _load_pool_impl(provider)
+
+
+def _load_pool_impl(provider: str) -> CredentialPool:
     provider = (provider or "").strip().lower()
     if provider in SINGLE_USE_REFRESH_POOL_PROVIDERS:
         # One-time heal for installs that forked this grant across profiles

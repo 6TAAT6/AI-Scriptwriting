@@ -8,6 +8,7 @@ in neither chain (undocumented, shifting allow-list): main provider or explicit
 ``auxiliary.<task>.provider`` only. HTTP 402 in call_llm() falls through the chain.
 """
 
+import asyncio
 import contextlib
 import contextvars
 import functools
@@ -20,6 +21,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import urlparse, parse_qs, urlunparse
@@ -878,8 +880,8 @@ def _apply_user_default_headers(headers: dict | None) -> dict | None:
     alias wins over both). Mirrors ``AIAgent._apply_user_default_headers`` so a custom endpoint behind a
     WAF rejecting ``User-Agent`` / ``X-Stainless-*`` works for aux calls. SECURITY: never log values."""
     try:
-        from hermes_cli.config import cfg_get, load_config
-        _cfg = load_config()
+        from hermes_cli.config import cfg_get, load_config_readonly
+        _cfg = load_config_readonly()
         user_headers = cfg_get(_cfg, "model", "default_headers")
         alias_headers = cfg_get(_cfg, "model", "extra_headers")
         if isinstance(alias_headers, dict) and alias_headers:
@@ -2178,10 +2180,19 @@ def _read_codex_singleton_token() -> Optional[str]:
 def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
     """Try each API-key provider in PROVIDER_REGISTRY order; (client, model) or (None, None)."""
     try:
-        from hermes_cli.auth import PROVIDER_REGISTRY, resolve_api_key_provider_credentials
+        from agent.secret_scope import batch_env_file_reads
+        from hermes_cli.auth import PROVIDER_REGISTRY, batch_auth_store_reads, resolve_api_key_provider_credentials
     except ImportError:
         logger.debug("Could not import PROVIDER_REGISTRY for API-key fallback")
         return None, None
+    with batch_env_file_reads(), batch_auth_store_reads():
+        return _resolve_api_key_provider_impl(PROVIDER_REGISTRY, resolve_api_key_provider_credentials)
+
+
+def _resolve_api_key_provider_impl(
+    PROVIDER_REGISTRY: Dict[str, Any],
+    resolve_api_key_provider_credentials: Callable[[str], Dict[str, Any]],
+) -> Tuple[Optional[OpenAI], Optional[str]]:
     for provider_id, pconfig in PROVIDER_REGISTRY.items():
         if pconfig.auth_type != "api_key":
             continue
@@ -2500,8 +2511,8 @@ def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
 # api_key/base_url read the full config so ``custom`` aux tasks can inherit main creds.
 _read_main_model = functools.partial(_read_main_field, "model", readonly=True)
 _read_main_provider = functools.partial(_read_main_field, "provider", readonly=True, lower=True)
-_read_main_api_key = functools.partial(_read_main_field, "api_key", readonly=False)
-_read_main_base_url = functools.partial(_read_main_field, "base_url", readonly=False)
+_read_main_api_key = functools.partial(_read_main_field, "api_key", readonly=True)
+_read_main_base_url = functools.partial(_read_main_field, "base_url", readonly=True)
 
 
 def _resolve_moa_aggregator(preset_name: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -2510,9 +2521,9 @@ def _resolve_moa_aggregator(preset_name: Optional[str]) -> Tuple[Optional[str], 
     "moa" is virtual — aux tasks skip the fan-out and use the aggregator slot; shared so lookup can't drift.
     """
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config_readonly
         from hermes_cli.moa_config import resolve_moa_preset
-        preset = resolve_moa_preset(load_config().get("moa") or {}, preset_name or None)
+        preset = resolve_moa_preset(load_config_readonly().get("moa") or {}, preset_name or None)
         agg = preset.get("aggregator") or {}
         agg_provider = str(agg.get("provider") or "").strip()
         agg_model = str(agg.get("model") or "").strip()
@@ -3193,7 +3204,7 @@ def _mark_provider_unhealthy(
 
 def _is_provider_unhealthy(label: str, base_url: Optional[str] = None) -> bool:
     """True iff this provider endpoint is unhealthy and unexpired; lazily evicts expired entries."""
-    if not label:
+    if not label or not _aux_unhealthy_until:
         return False
     key = _unhealthy_cache_key(label, base_url)
     expires_at = _aux_unhealthy_until.get(key)
@@ -3355,8 +3366,8 @@ def _transient_retry_count() -> int:
     """Same-provider retries for a transient blip: ``auxiliary.transient_retries``
     (default 2), clamped to [0, 6]; config-read failures fall back to default."""
     try:
-        from hermes_cli.config import cfg_get, load_config
-        val = cfg_get(load_config(), "auxiliary", "transient_retries")
+        from hermes_cli.config import cfg_get, load_config_readonly
+        val = cfg_get(load_config_readonly(), "auxiliary", "transient_retries")
         return _DEFAULT_TRANSIENT_RETRIES if val is None else max(0, min(int(val), 6))
     except Exception:
         return _DEFAULT_TRANSIENT_RETRIES
@@ -3897,8 +3908,16 @@ def _retry_same_provider_sync(*, resolved_provider: str, resolved_api_mode: Opti
     retry_client, retry_kwargs = _prepare_same_provider_retry(
         task=task, resolved_provider=resolved_provider, resolved_api_mode=resolved_api_mode, async_mode=False, **prep,
     )
+    retry_base = str(getattr(retry_client, "base_url", "") or prep.get("resolved_base_url") or "")
     return _validate_llm_response(
-        _relay_sync_completion(retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode), task,
+        _relay_sync_completion(
+            retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode,
+            create=lambda request: _create_with_progress(
+                retry_client, request, task,
+                force_stream=_provider_requires_stream(resolved_provider, retry_base),
+            ),
+        ),
+        task,
     )
 
 
@@ -3906,8 +3925,17 @@ async def _retry_same_provider_async(*, resolved_provider: str, resolved_api_mod
     retry_client, retry_kwargs = _prepare_same_provider_retry(
         task=task, resolved_provider=resolved_provider, resolved_api_mode=resolved_api_mode, async_mode=True, **prep,
     )
+    retry_base = str(getattr(retry_client, "base_url", "") or prep.get("resolved_base_url") or "")
+    _force_stream = _provider_requires_stream(resolved_provider, retry_base)
+
+    async def _acreate(request: Dict[str, Any]) -> Any:
+        return await _acreate_with_progress(retry_client, request, task, force_stream=_force_stream)
+
     return _validate_llm_response(
-        await _relay_async_completion(retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode),
+        await _relay_async_completion(
+            retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode,
+            create=_acreate,
+        ),
         task,
     )
 
@@ -4290,8 +4318,16 @@ async def _call_fallback_candidate_async(
     )
 
     async def _send(client: Any, request_kwargs: Dict[str, Any], dest: _FallbackDestination) -> Any:
+        _force_stream = _provider_requires_stream(dest.provider, dest.base_url)
+
+        async def _acreate(request: Dict[str, Any]) -> Any:
+            return await _acreate_with_progress(client, request, task, force_stream=_force_stream)
+
         return _validate_llm_response(
-            await _relay_async_completion(client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode),
+            await _relay_async_completion(
+                client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
+                create=_acreate,
+            ),
             task,
         )
     from agent.auxiliary_fallback_recovery import send_with_parameter_rungs_async
@@ -5568,6 +5604,27 @@ def resolve_provider_client(
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
     original_provider = (provider or "").strip().lower()
+    if original_provider == "main":
+        # 显式回退主运行时：严格锁定当前主会话的供应商、模型、端点、凭据与协议；
+        # 仅在运行时确实未提供凭据时才按同一主供应商选池，主路由不可用时直接返回 (None, None)，绝不落回目录默认辅助模型。
+        runtime = _normalize_main_runtime(main_runtime)
+        main_provider, main_model, runtime_base, runtime_key, runtime_mode = _main_route_target(runtime, model)
+        target_model = model or main_model
+        target_base = explicit_base_url or runtime_base
+        target_key = explicit_api_key if explicit_api_key is not None else runtime_key
+        if not target_key and main_provider:
+            _main_pe = _peek_pool_entry(_normalize_aux_provider(main_provider))
+            if _main_pe is not None:
+                target_key = _pool_runtime_api_key(_main_pe) or target_key
+        target_mode = _canonical_api_mode(str(api_mode or runtime_mode or "")).lower() or None
+        if main_provider and target_model and main_provider.lower() not in {"auto", "moa", "main", ""}:
+            routed = _try_main_provider_route(main_provider, target_model, target_base, target_key, target_mode)
+            if routed and routed[0] is not None:
+                routed_client, routed_model = routed[0], routed[1] or target_model
+                if async_mode:
+                    routed_client, routed_model = _to_async_client(routed_client, routed_model, is_vision=is_vision)
+                return routed_client, routed_model
+        return None, None
     provider = _normalize_aux_provider(provider)
     api_mode = _canonical_api_mode(str(api_mode or "")).lower() or None
     # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
@@ -5927,8 +5984,12 @@ def _client_cache_key(
     task: Optional[str] = None, model: Optional[str] = None,
 ) -> tuple:
     runtime = _normalize_main_runtime(main_runtime)
-    # `auto` resolves through the main runtime and task-specific policy, so both join the key.
-    runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
+    # `auto` 与 `main` 均通过当前主运行时解析真实路由，因此完整主运行时标识必须纳入缓存键。
+    runtime_key = (
+        tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS)
+        if provider in {"auto", "main"}
+        else ()
+    )
     task_key = (task or "", _task_prefers_fast_model(task)) if provider == "auto" else ""
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would
@@ -5952,11 +6013,14 @@ def _current_event_loop() -> Any:
 def _store_cached_client(cache_key: tuple, client: Any, default_model: Optional[str], *, bound_loop: Any = None) -> None:
     if isinstance(client, _AuxProbeClientStub):
         return  # probe stubs must never be cached — the next hit would get a dud client
+    old_client = None
     with _client_cache_lock:
         old_entry = _client_cache.get(cache_key)
         if old_entry is not None and old_entry[0] is not client:
-            _close_cached_client(old_entry[0])
+            old_client = old_entry[0]
         _client_cache[cache_key] = (client, default_model, bound_loop)
+    if old_client is not None:
+        _close_cached_client(old_client)
 
 
 def _refresh_nous_auxiliary_client(
@@ -6153,6 +6217,8 @@ def _get_cached_client(
         provider, async_mode=async_mode, base_url=base_url, api_key=api_key, api_mode=api_mode,
         main_runtime=main_runtime, is_vision=is_vision, task=task, model=model,
     )
+    evicted_client = None
+    evicted_close_async = False
     with _client_cache_lock:
         if cache_key in _client_cache:
             cached_client, cached_default, cached_loop = _client_cache[cache_key]
@@ -6161,15 +6227,18 @@ def _get_cached_client(
             )
             if loop_ok and not _is_client_transport_poisoned(cached_client):
                 return cached_client, _compat_model(cached_client, model, cached_default)
-            # Stale async entry or poisoned/closed transport — evict. Only a closed owner loop may be
-            # awaited here; a live foreign loop stays force-neutered.
-            _close_cached_client(cached_client, close_async=cached_loop is not None and cached_loop.is_closed())
+            # Stale async entry or poisoned/closed transport — evict under lock, close outside lock.
+            evicted_client = cached_client
+            evicted_close_async = cached_loop is not None and cached_loop.is_closed()
             del _client_cache[cache_key]
+    if evicted_client is not None:
+        _close_cached_client(evicted_client, close_async=evicted_close_async)
     # Build outside the lock. For pool-backed providers derive the key from the pool entry:
     # resolve_api_key_provider_credentials prefers env vars, which would bypass pool rotation
     # and retry an exhausted key.
     effective_api_key = api_key
-    if not effective_api_key:
+    is_explicit_main = str(provider or "").strip().lower() == "main"
+    if not effective_api_key and not (is_explicit_main and (runtime.get("api_key") or "").strip()):
         _pe = _peek_pool_entry(_normalize_aux_provider(provider))
         if _pe is not None:
             effective_api_key = _pool_runtime_api_key(_pe) or api_key
@@ -6185,8 +6254,17 @@ def _get_cached_client(
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
     if client is not None:
+        to_close = None
+        to_close_async = False
         with _client_cache_lock:
             existing_entry = _client_cache.get(cache_key)
+            existing_usable = False
+            if existing_entry is not None and not _is_client_transport_poisoned(existing_entry[0]):
+                existing_usable = not async_mode or (
+                    existing_entry[2] is not None
+                    and existing_entry[2] is current_loop
+                    and not existing_entry[2].is_closed()
+                )
             if existing_entry is None or _is_client_transport_poisoned(existing_entry[0]):
                 if existing_entry is not None:
                     del _client_cache[cache_key]
@@ -6195,11 +6273,15 @@ def _get_cached_client(
                 while len(_client_cache) >= _CLIENT_CACHE_MAX_SIZE:
                     del _client_cache[next(iter(_client_cache))]
                 _client_cache[cache_key] = (client, default_model, current_loop)
-            else:
-                built_client = client
+            elif existing_usable:
+                to_close = client
+                to_close_async = async_mode
                 client, default_model, _ = existing_entry
-                # Race loser was never exposed to a caller — safe to close now.
-                _close_cached_client(built_client, close_async=async_mode)
+            else:
+                # 另一活跃事件循环已占用同键：不跨循环复用，当前调用保留自建客户端并在其自身循环上使用。
+                pass
+        if to_close is not None:
+            _close_cached_client(to_close, close_async=to_close_async)
     return client, _compat_model(client, model, default_model)
 
 
@@ -6297,6 +6379,11 @@ def _resolve_task_provider_model(
     but a first-class provider + base_url keeps the provider identity so its auth/transport
     shaping still applies. api_mode is "chat_completions", "codex_responses", or None (auto).
     """
+    if str(provider or "").strip().lower() == "main":
+        # 显式回退主运行时：不继承 auxiliary.<task> 的供应商、模型、端点、密钥或协议，全部交由主运行时决定。
+        if model and model.lower() == "auto":
+            model = None
+        return "main", model, base_url, api_key, None
     cfg_provider = cfg_model = cfg_base_url = cfg_api_key = resolved_api_mode = None
     if task:
         task_config = _get_auxiliary_task_config(task)
@@ -6318,7 +6405,8 @@ def _resolve_task_provider_model(
         model = None
     if cfg_model and cfg_model.lower() == "auto":
         cfg_model = None
-    resolved_model = model or cfg_model
+    # 显式指定 provider="main" 时绝不继承配置里可能失效的 auxiliary.<task>.model，直接交由主运行时决定模型。
+    resolved_model = model or (None if str(provider or "").strip().lower() == "main" else cfg_model)
     # Any moa:// facade endpoint belongs to the facade, not the aggregator's real provider —
     # drop it (mirrors _resolve_auto_route()).
     if provider and str(provider).strip().lower() == "moa":
@@ -6576,7 +6664,11 @@ def _get_task_extra_body(task: str) -> Dict[str, Any]:
 # Keyed by profile home as well: the limit is the profile's ``auxiliary.<task>.max_concurrency``, and two
 # multiplexed profiles with different limits would otherwise rebuild (and reset) one shared semaphore.
 _aux_sync_semaphores: Dict[Tuple[str, str], Tuple[int, threading.BoundedSemaphore]] = {}
-_aux_async_semaphores: Dict[Tuple[str, str, int], Tuple[int, Any]] = {}
+# 仅对事件循环持有弱集合追踪，信号量表直接挂在循环实例自身，彻底避免 WeakKeyDictionary[loop -> Semaphore -> loop] 引用环。
+_aux_async_semaphore_loops: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_aux_async_semaphores_fallback: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str], Tuple[int, Any]]]" = (
+    weakref.WeakKeyDictionary()
+)
 _aux_sem_lock = threading.Lock()
 
 
@@ -6621,14 +6713,35 @@ def _acquire_async_aux_semaphore(task: Optional[str]):
     except RuntimeError:
         return None
     from hermes_constants import hermes_home_key
-    return _cached_semaphore(_aux_async_semaphores, (hermes_home_key(), task, id(loop)), limit, asyncio.Semaphore)
+    sub_key = (hermes_home_key(), task)
+    with _aux_sem_lock:
+        per_loop = getattr(loop, "_hermes_aux_semaphores", None)
+        if per_loop is None:
+            try:
+                per_loop = {}
+                setattr(loop, "_hermes_aux_semaphores", per_loop)
+                _aux_async_semaphore_loops.add(loop)
+            except (AttributeError, TypeError):
+                per_loop = _aux_async_semaphores_fallback.get(loop)
+                if per_loop is None:
+                    per_loop = {}
+                    _aux_async_semaphores_fallback[loop] = per_loop
+        entry = per_loop.get(sub_key)
+        if entry is None or entry[0] != limit:
+            per_loop[sub_key] = entry = (limit, asyncio.Semaphore(limit))
+        return entry[1]
 
 
 def _reset_aux_semaphores() -> None:
     """Drop cached semaphores (test helper)."""
     with _aux_sem_lock:
         _aux_sync_semaphores.clear()
-        _aux_async_semaphores.clear()
+        for loop in list(_aux_async_semaphore_loops):
+            per_loop = getattr(loop, "_hermes_aux_semaphores", None)
+            if isinstance(per_loop, dict):
+                per_loop.clear()
+        _aux_async_semaphore_loops.clear()
+        _aux_async_semaphores_fallback.clear()
 
 
 # Anthropic-compatible endpoints reached via the OpenAI SDK wrapper; their image content blocks
@@ -7129,8 +7242,8 @@ def _provider_requires_stream(provider: str, base_url: Optional[str]) -> bool:
     if base_url_host_matches(_url, "copilot.tencent.com") or _is_managed_local_endpoint(_url):
         return True
     try:
-        from hermes_cli.config import load_config
-        markers = (load_config() or {}).get("auxiliary", {}).get("stream_only_base_urls") or []
+        from hermes_cli.config import load_config_readonly
+        markers = (load_config_readonly() or {}).get("auxiliary", {}).get("stream_only_base_urls") or []
         if isinstance(markers, (list, tuple)):
             return any(
                 isinstance(marker, str) and marker.strip() and marker.strip().lower() in _url
@@ -7677,7 +7790,7 @@ def _prepare_aux_request(
 
 class _LadderStep(NamedTuple):
     """A provider request the ladder asks its driver to perform. kind: "call" (client, kwargs) |
-    "retry_same_provider" (provider, model) | "fallback" (fb_client, fb_model, fb_label)."""
+    "wait" (seconds,) | "retry_same_provider" (provider, model) | "fallback" (fb_client, fb_model, fb_label)."""
     kind: str
     args: tuple
 
@@ -7930,13 +8043,8 @@ def _ladder_credential_rungs(
     # is skipped and ``first_err`` is handed to the provider-fallback chain as-is.
     if pool_provider and _credential_rung_accepts(first_err):
         recovery_err = first_err
-        # Skip the extra retry for clear payment/quota errors — the endpoint won't accept
-        # another request with the same exhausted key.
-        if _is_rate_limit_error(first_err) and not _is_payment_error(first_err):
-            resp, recovery_err = yield from _rung(
-                _LadderStep("call", (client, kwargs)), _credential_rung_accepts)
-            if recovery_err is None:
-                return resp, None
+        # 同凭证 429 短退避重发已统一由上方的 rate_limit_retry_rungs 承担，此处不再二次重发，
+        # 避免重复打同一凭证或绕过长冷却跳过策略。
         if _recover_provider_pool(pool_provider, recovery_err, failed_api_key=_client_api_key):
             logger.info("Auxiliary %s%s: recovered %s via credential-pool rotation after %s",
                         task or "call", tag, pool_provider, type(recovery_err).__name__)
@@ -8095,6 +8203,18 @@ def _aux_recovery_ladder(
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
         kwargs.get("timeout"), request_provider or resolved_provider)
     resp, first_err, kwargs = yield from _ladder_parameter_rungs(first_err, route, kwargs, max_tokens)
+    if first_err is None:
+        return resp
+    # 遭遇非欠费 429 瞬时限流时先同凭证短退避重试 1 次（<=5s），再走凭证轮换或备选路由；
+    # 接收所有可继续恢复/回退的错误（含 503 等瞬时传输错），避免重试换得新错误时跳过备选链。
+    from agent.auxiliary_rate_limit_backoff import rate_limit_retry_rungs
+
+    resp, first_err = yield from rate_limit_retry_rungs(
+        first_err,
+        route,
+        kwargs,
+        lambda exc: _credential_rung_accepts(exc) or any(pred(exc) for pred, _ in _FALLBACK_REASONS),
+    )
     if first_err is None:
         return resp
     client_is_nous = (resolved_provider == "nous"
@@ -8284,6 +8404,8 @@ def _ladder_step_call(
     step: _LadderStep, req: _PreparedAuxRequest, retry_kwargs: Dict[str, Any], candidate_kwargs: Dict[str, Any],
 ) -> Tuple[str, tuple, Dict[str, Any]]:
     """Resolve a ladder step into ``(kind, args, kwargs)`` for the sync/async performer."""
+    if step.kind == "wait":
+        return "wait", step.args, {}
     if step.kind == "call":
         return "call", step.args, dict(provider=req.resolved_provider, api_mode=req.resolved_api_mode)
     if step.kind == "retry_same_provider":
@@ -8435,8 +8557,22 @@ def _call_llm_impl(
                 req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=False)
         def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+            if kind == "wait":
+                time.sleep(float(args[0]))
+                return None
             if kind == "call":
-                return _validate_llm_response(_relay_sync_completion(*args, **kw), task)
+                step_client, step_kwargs = args
+                step_base = str(getattr(step_client, "base_url", "") or req.base_info or req.resolved_base_url or "")
+                return _validate_llm_response(
+                    _relay_sync_completion(
+                        step_client, step_kwargs, **kw,
+                        create=lambda request: _create_with_progress(
+                            step_client, request, task,
+                            force_stream=_provider_requires_stream(req.request_provider, step_base),
+                        ),
+                    ),
+                    task,
+                )
             if kind == "retry":
                 return _retry_same_provider_sync(**kw)
             return _call_fallback_candidate_sync(*args, **kw)
@@ -8590,8 +8726,21 @@ async def _async_call_llm_impl(
                 req = _rebuild_poisoned_request(req, retry_kwargs, async_mode=True)
         async def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+            if kind == "wait":
+                await asyncio.sleep(float(args[0]))
+                return None
             if kind == "call":
-                return _validate_llm_response(await _relay_async_completion(*args, **kw), task)
+                step_client, step_kwargs = args
+                step_base = str(getattr(step_client, "base_url", "") or req.base_info or req.resolved_base_url or "")
+                _step_force_stream = _provider_requires_stream(req.request_provider, step_base)
+
+                async def _step_acreate(request: Dict[str, Any]) -> Any:
+                    return await _acreate_with_progress(step_client, request, task, force_stream=_step_force_stream)
+
+                return _validate_llm_response(
+                    await _relay_async_completion(step_client, step_kwargs, **kw, create=_step_acreate),
+                    task,
+                )
             if kind == "retry":
                 return await _retry_same_provider_async(**kw)
             fb_client, fb_model, fb_label = args

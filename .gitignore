@@ -319,3 +319,21 @@ native/fts5_cjk/*.so
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+.research/
+
+# 巨豹智能体本地发版快照、临时产物与运行态（严禁提交到云端代码库）
+tasks/*
+!tasks/*.md
+apps/drama-studio/dist/
+apps/desktop/release/
+deliverables/
+outputs/
+test_durations.json
+.codex/
+.DS_Store
+*.db
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+

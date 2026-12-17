@@ -310,7 +310,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(90deg); }
   .composer-tools .icon-button, .composer-tools .text-button, .composer-tools .select-menu-trigger { min-height: 44px; }
   .composer-tools .icon-button { min-width: 44px; }
   .agent-slash-menu button { min-height: 44px; }
-  .composer-hint { font-size: 12px; }.composer-hint > span:last-child { display: none; }
+  .composer-hint { font-size: 12px; }
   .composer-settings > span { display: inline; }.composer-settings { padding: 6px; }
   .composer-tools { gap: 3px; }.toolbar-divider { margin: 0; }.conversation-dock { padding: 0 14px max(12px, env(safe-area-inset-bottom)); }
   .transcript-content { padding: 23px 21px 14px; }.user-message > div { max-width: 94%; }.markdown { font-size: 14px; }

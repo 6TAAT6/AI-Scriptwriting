@@ -34,14 +34,47 @@ class OutsideAccountPath(PermissionError):
     不应像越权调用那样让整轮停止（正式 11-26 有 33 次读稿因此整轮暂停）。"""
 
 
-def _account_relative(value: Path, home: Path) -> Path | None:
-    """模型偶尔把账号目录之前的前缀抄错：11-25 晚起 aigateway 的 gemini-3.8-flash 会把路径里的 hermes 写成 h3rm3s，
-    账号目录名本身是对的。资料根目录（attachments/workspace）的上一级正好是本账号目录名时，取资料根目录及其后的部分
-    放回本账号目录下重新解析。纯字面换算，不探测其他位置；账号目录名不同（别人的账号或抄错一位）一律不换算。"""
+def _safe_relative_parts(parts: tuple[str, ...]) -> bool:
+    return len(parts) >= 2 and not any(part in {".", ".."} or part.startswith(".") for part in parts)
+
+
+def _bare_attachment(value: Path, home: Path) -> Path | None:
+    """模型偶尔省略整段目录只传附件文件名（如“定稿.docx”）：仅当本账号 attachments/ 下存在同名普通文件时定位。"""
     parts = value.parts
+    if value.is_absolute() or len(parts) != 1:
+        return None
+    name = parts[0]
+    if name in {".", ".."} or name.startswith("."):
+        return None
+    candidate = home / "attachments" / name
+    if not candidate.is_symlink() and candidate.is_file():
+        return candidate
+    return None
+
+
+def _account_relative(value: Path, home: Path) -> Path | None:
+    """模型偶尔把账号目录之前的前缀抄错，或抄漏账号之前的中间目录：
+    1) 11-25 晚起 aigateway 的 gemini-3.8-flash 会把路径里的 hermes 写成 h3rm3s，账号目录名本身是对的：
+       资料根目录（attachments/workspace）的上一级正好是本账号目录名时，取资料根目录及其后部分放回本账号目录；
+    2) 12-15 正式版 gpt-6.3-astra 等模型会把 .../state/profiles/jubao-drama/attachments/xxx 抄漏中间目录成
+       .../jubao-hermes-clone/attachments/xxx：仅当资料根目录之前的前缀严格是本账号目录的祖先目录（不可能是
+       其他账号目录或拼错的账号目录），且本账号内换算出的同名普通文件真实存在时，才换算到本账号目录。
+    纯同账号换算，绝不探测或泄露其他账号。"""
+    parts = value.parts
+    ancestors = frozenset(home.parents)
     for index in range(len(parts) - 2, 0, -1):
-        if parts[index] in _DATA_ROOTS and parts[index - 1] == home.name:
-            return home.joinpath(*parts[index:])
+        if parts[index] not in _DATA_ROOTS:
+            continue
+        rel_parts = parts[index:]
+        if not _safe_relative_parts(rel_parts):
+            return None
+        if parts[index - 1] == home.name:
+            return home.joinpath(*rel_parts)
+        prefix = Path(*parts[:index])
+        if prefix in ancestors:
+            candidate = home.joinpath(*rel_parts)
+            if not candidate.is_symlink() and candidate.is_file():
+                return candidate
     return None
 
 
@@ -269,6 +302,8 @@ def data_path(value: Path, *, writing=False) -> tuple[Path, Path]:
         candidate = home.joinpath(*parts[1:])
     elif not value.is_absolute() and parts and parts[0] in {"attachments", "workspace"}:
         candidate = home / value
+    elif not writing and not value.is_absolute():
+        candidate = _bare_attachment(value, home) or (home / "workspace" / value)
     else:
         candidate = value if value.is_absolute() else home / "workspace" / value
     roots = ("workspace",) if writing else ("attachments", "workspace")
@@ -288,13 +323,23 @@ def data_path(value: Path, *, writing=False) -> tuple[Path, Path]:
     return home, candidate
 
 
-def unrestricted_material_path(candidate: Path) -> Path:
-    """不受限账号（超级管理员）读取时同样纠正抄错的账号目录前缀：原路径不存在、本账号下换算出的文件存在才换。"""
-    if candidate.exists():
+def unrestricted_material_path(value: Path) -> Path:
+    """不受限账号（超级管理员）读取时同样纠正抄错的目录前缀、抄漏的中间目录或纯文件名：
+    原路径不存在、且本账号下换算出的普通非符号链接文件真实存在时才换算。"""
+    candidate = value.absolute()
+    if candidate.exists() or candidate.is_symlink():
         return candidate
-    repaired = _account_relative(candidate, get_hermes_home().absolute())
-    if repaired is not None and repaired.is_file():
-        _LOGGER.info("资料路径不存在，已按资料根目录换算到本账号：%s -> %s", candidate, repaired)
+    home = get_hermes_home().absolute()
+    repaired = _bare_attachment(value, home)
+    if repaired is None and not value.is_absolute() and value.parts and value.parts[0] in _DATA_ROOTS:
+        if _safe_relative_parts(value.parts):
+            rel_candidate = home / value
+            if not rel_candidate.is_symlink() and rel_candidate.is_file():
+                repaired = rel_candidate
+    if repaired is None:
+        repaired = _account_relative(candidate, home)
+    if repaired is not None and not repaired.is_symlink() and repaired.is_file():
+        _LOGGER.info("资料路径不存在，已按资料根目录换算到本账号：%s -> %s", value, repaired)
         return repaired
     return candidate
 
@@ -329,7 +374,11 @@ def _parent_descriptor(candidate: Path, *, writing=False):
 
 def read_document_bytes(source: Path, limit: int) -> bytes:
     if not restricted():
-        if not source.is_file() or source.is_symlink():
+        if source.is_symlink():
+            raise ValueError("材料必须是存在的普通文件，不能是目录或符号链接")
+        if not source.exists():
+            raise FileNotFoundError("资料文件不存在，请核对实际上传或保存的文件。")
+        if not source.is_file():
             raise ValueError("材料必须是存在的普通文件，不能是目录或符号链接")
         with source.open("rb") as handle:
             return handle.read(limit + 1)
@@ -385,22 +434,39 @@ def llm_request(request, **_kwargs):
         from .child_readonly import project_tools
         changed = project_tools(request, session_id=str(_kwargs.get("session_id") or ""))
     else:
-        changed = deepcopy(request)
+        # 仅对顶层请求与实际改动的 system/developer 消息写时浅拷贝，避免每轮深拷贝整段用户/助手历史。
+        changed = dict(request)
     # 只变换请求中的系统身份段；用户稿件、历史回复和工具回执保持原字节内容。
     for key in ("messages", "input"):
         values = changed.get(key)
         if not isinstance(values, list):
             continue
-        for message in values:
+        new_values = None
+        for idx, message in enumerate(values):
             if not isinstance(message, dict) or message.get("role") not in {"system", "developer"}:
                 continue
             content = message.get("content")
             if isinstance(content, str):
-                message["content"] = _product_instructions(content)
+                cleaned = _product_instructions(content)
+                if cleaned != content:
+                    if new_values is None:
+                        new_values = list(values)
+                    new_values[idx] = {**message, "content": cleaned}
             elif isinstance(content, list):
-                for block in content:
+                new_blocks = None
+                for b_idx, block in enumerate(content):
                     if isinstance(block, dict) and isinstance(block.get("text"), str):
-                        block["text"] = _product_instructions(block["text"])
+                        cleaned = _product_instructions(block["text"])
+                        if cleaned != block["text"]:
+                            if new_blocks is None:
+                                new_blocks = list(content)
+                            new_blocks[b_idx] = {**block, "text": cleaned}
+                if new_blocks is not None:
+                    if new_values is None:
+                        new_values = list(values)
+                    new_values[idx] = {**message, "content": new_blocks}
+        if new_values is not None:
+            changed[key] = new_values
     if isinstance(changed.get("instructions"), str):
         changed["instructions"] = _product_instructions(changed["instructions"])
     return {"request": changed}

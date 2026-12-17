@@ -88,13 +88,17 @@ p={quoted}
 if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '__HERMES_FS_ERROR__:ENOENT\\n'; exit 44; fi
 if [ ! -d "$p" ]; then printf '__HERMES_FS_ERROR__:ENOTDIR\\n'; exit 45; fi
 if [ ! -r "$p" ]; then printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; fi
+real_dir=$(realpath "$p" 2>/dev/null || readlink -f "$p" 2>/dev/null || printf '%s' "$p")
+printf '__HERMES_FS_DIR__:%s\\n' "$(printf '%s' "$real_dir" | base64 | tr -d '\\r\\n')"
 for child in "$p"/* "$p"/.[!.]* "$p"/..?*; do
   [ -e "$child" ] || [ -L "$child" ] || continue
   name=${{child##*/}}
+  real_child=$(realpath "$child" 2>/dev/null || readlink -f "$child" 2>/dev/null || printf '%s' "$child")
   name64=$(printf '%s' "$name" | base64 | tr -d '\\r\\n')
   path64=$(printf '%s' "$child" | base64 | tr -d '\\r\\n')
+  real64=$(printf '%s' "$real_child" | base64 | tr -d '\\r\\n')
   if [ -d "$child" ]; then kind=d; else kind=f; fi
-  printf '%s\\t%s\\t%s\\n' "$name64" "$path64" "$kind"
+  printf '%s\\t%s\\t%s\\t%s\\n' "$name64" "$path64" "$kind" "$real64"
 done
 """
         result = self._execute(command)
@@ -102,21 +106,38 @@ done
             return {"entries": [], "error": self._error_code(result.get("output", ""), "read-error")}
 
         entries = []
+        real_dir = target
         try:
             for line in result.get("output", "").splitlines():
                 if not line.strip():
                     continue
-                name64, path64, kind = line.split("\t", 2)
+                if line.startswith("__HERMES_FS_DIR__:"):
+                    real_dir = base64.b64decode(line.split(":", 1)[1], validate=True).decode("utf-8", errors="replace")
+                    continue
+                parts = line.split("\t")
+                if len(parts) == 4:
+                    name64, path64, kind, real64 = parts
+                    real_child = base64.b64decode(real64, validate=True).decode("utf-8", errors="replace")
+                elif len(parts) == 3:
+                    name64, path64, kind = parts
+                    real_child = ""
+                else:
+                    raise ValueError("unexpected directory row format")
                 name = base64.b64decode(name64, validate=True).decode("utf-8", errors="replace")
                 child_path = base64.b64decode(path64, validate=True).decode("utf-8", errors="replace")
                 if name in hidden_names:
                     continue
-                entries.append({"name": name, "path": child_path, "isDirectory": kind == "d"})
+                entries.append({
+                    "name": name,
+                    "path": child_path,
+                    "isDirectory": kind == "d",
+                    **({"realPath": real_child} if real_child else {}),
+                })
         except (ValueError, UnicodeError, binascii.Error) as exc:
             raise SshWorkspaceFsError("EIO", "SSH filesystem returned an invalid directory listing") from exc
 
         entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
-        return {"entries": entries}
+        return {"entries": entries, "realDir": real_dir}
 
     def read_bytes(
         self,
@@ -124,40 +145,84 @@ done
         *,
         max_bytes: int,
         read_limit: int | None = None,
+        expected_target: str | None = None,
+        deny_basenames: set[str] | frozenset[str] = frozenset(),
+        deny_dir_names: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[bytes, int, str]:
         target = self._normalize(path)
         quoted = shlex.quote(target)
-        read_command = (
-            f"set -o pipefail; head -c {int(read_limit)} < \"$p\" | base64"
-            if read_limit is not None
-            else 'base64 < "$p"'
-        )
+        # 在同一已打开描述符（fd 3）上执行目标校验、敏感路径策略、大小限制与上限+1 截断读取，消除检查与读取间竞态及超限传输。
+        cap_bytes = min(int(read_limit), int(max_bytes) + 1) if read_limit is not None else int(max_bytes) + 1
+        expected_clause = ""
+        if expected_target:
+            expected_clause = f'if [ "$target" != {shlex.quote(expected_target)} ]; then printf \'__HERMES_FS_ERROR__:EACCES\\n\'; exit 46; fi'
+        deny_base_pat = "|".join(sorted({b.lower() for b in deny_basenames})) if deny_basenames else ""
+        deny_dir_pat = "|".join(sorted({d.lower() for d in deny_dir_names})) if deny_dir_names else ""
+        policy_clause = ""
+        if deny_base_pat or deny_dir_pat:
+            policy_clause = f"""
+base_lc=$(printf '%s' "${{target##*/}}" | tr '[:upper:]' '[:lower:]')
+case "$base_lc" in
+  .env|.env.*|.envrc{("|" + deny_base_pat) if deny_base_pat else ""}) printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46 ;;
+esac
+"""
+            if deny_dir_pat:
+                policy_clause += f"""
+IFS=/
+for seg in $target; do
+  seg_lc=$(printf '%s' "$seg" | tr '[:upper:]' '[:lower:]')
+  case "$seg_lc" in
+    {deny_dir_pat}) printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46 ;;
+  esac
+done
+IFS=' '
+"""
         command = f"""
 p={quoted}
-if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '__HERMES_FS_ERROR__:ENOENT\\n'; exit 44; fi
-if [ ! -f "$p" ]; then printf '__HERMES_FS_ERROR__:ENOTREG\\n'; exit 45; fi
-size=$(stat -c %s "$p" 2>/dev/null || stat -f %z "$p" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+target=$(realpath "$p" 2>/dev/null || readlink -f "$p" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:ENOENT\\n'; exit 44; }}
+{expected_clause}
+{policy_clause}
+if [ ! -f "$target" ]; then printf '__HERMES_FS_ERROR__:ENOTREG\\n'; exit 45; fi
+id_before=$(stat -c '%d:%i' "$target" 2>/dev/null || stat -f '%d:%i' "$target" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+exec 3< "$target" || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+target_after=$(realpath "$p" 2>/dev/null || readlink -f "$p" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+id_after=$(stat -c '%d:%i' "$target_after" 2>/dev/null || stat -f '%d:%i' "$target_after" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+if [ "$target_after" != "$target" ] || [ "$id_after" != "$id_before" ]; then printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; fi
+size=$(stat -c %s "$target" 2>/dev/null || stat -f %z "$target" 2>/dev/null) || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
 if [ "$size" -gt {int(max_bytes)} ]; then printf '__HERMES_FS_ERROR__:EFBIG\\n'; exit 47; fi
+printf '__HERMES_FS_TARGET__:%s\\n' "$(printf '%s' "$target" | base64 | tr -d '\\r\\n')"
 printf '__HERMES_FS_SIZE__:%s\\n' "$size"
-{{ {read_command}; }} || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
+{{ head -c {cap_bytes} <&3 | base64; }} || {{ printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; }}
 """
         result = self._execute(command)
         output = result.get("output", "")
         if result.get("returncode") != 0:
             raise SshWorkspaceFsError(self._error_code(output))
         lines = output.splitlines()
-        if not lines or not lines[0].startswith("__HERMES_FS_SIZE__:"):
+        resolved_target = target
+        idx = 0
+        if idx < len(lines) and lines[idx].startswith("__HERMES_FS_TARGET__:"):
+            try:
+                resolved_target = base64.b64decode(lines[idx].split(":", 1)[1], validate=True).decode("utf-8", errors="replace")
+            except (ValueError, binascii.Error) as exc:
+                raise SshWorkspaceFsError("EIO", "SSH filesystem returned an invalid target path") from exc
+            idx += 1
+        if idx >= len(lines) or not lines[idx].startswith("__HERMES_FS_SIZE__:"):
             raise SshWorkspaceFsError("EIO", "SSH filesystem did not return a file size")
         try:
-            size = int(lines[0].split(":", 1)[1])
+            size = int(lines[idx].split(":", 1)[1])
         except ValueError as exc:
             raise SshWorkspaceFsError("EIO", "SSH filesystem returned an invalid file size") from exc
-        encoded = "".join(lines[1:])
+        encoded = "".join(lines[idx + 1:])
         try:
             data = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise SshWorkspaceFsError("EIO", "SSH filesystem returned invalid file data") from exc
-        return data, size, target
+        if read_limit is not None and len(data) > read_limit:
+            data = data[:read_limit]
+        elif len(data) > max_bytes:
+            raise SshWorkspaceFsError("EFBIG", "File too large")
+        return data, size, resolved_target
 
     def inspect_file(self, path: str) -> tuple[str, int]:
         """Return a regular file's resolved remote path and size without reading it."""

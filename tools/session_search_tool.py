@@ -946,6 +946,36 @@ def _anchor_in_live_context(db, anchor_state, anchor_sid: str, current_session_i
     return (anchor_state is not None and anchor_state["active"] == 0) or not _session_left_live_context(db, anchor_sid)
 
 
+def _scroll_visibility_where(
+    db,
+    session_id: str,
+    allowed_sids: set[str],
+    current_session_id: Optional[str] = None,
+) -> tuple[Optional[str], tuple[Any, ...]]:
+    """构造仅覆盖目标会话（及其合法压缩链）可滚动非摘要消息的 WHERE 子句。"""
+    target_sids = sorted(sid for sid in (allowed_sids or {session_id}) if sid)
+    if not target_sids:
+        return None, ()
+    non_summary = _non_summary_sql()
+    compacted_only_sids = [
+        sid for sid in target_sids if _is_active_current_session(db, sid, current_session_id)
+    ]
+    full_sids = [sid for sid in target_sids if sid not in compacted_only_sids]
+    clauses: List[str] = []
+    params: List[Any] = []
+    if compacted_only_sids:
+        ph = ",".join("?" for _ in compacted_only_sids)
+        clauses.append(f"(session_id IN ({ph}) AND active = 0 AND compacted = 1)")
+        params.extend(compacted_only_sids)
+    if full_sids:
+        ph = ",".join("?" for _ in full_sids)
+        clauses.append(f"(session_id IN ({ph}) AND (active = 1 OR compacted = 1))")
+        params.extend(full_sids)
+    if not clauses:
+        return None, ()
+    return f"({' OR '.join(clauses)}) AND {non_summary}", tuple(params)
+
+
 def _valid_scroll_id_stats(
     db,
     session_id: str,
@@ -955,39 +985,47 @@ def _valid_scroll_id_stats(
     """仅统计目标会话（及其合法压缩链）自身可滚动的消息 ID 范围，严禁触碰任何其他会话。"""
     if not hasattr(db, "_read_ctx"):
         return None, 0
-    target_sids = sorted(sid for sid in (allowed_sids or {session_id}) if sid)
-    if not target_sids:
+    where_sql, params = _scroll_visibility_where(db, session_id, allowed_sids, current_session_id)
+    if not where_sql:
         return None, 0
-    non_summary = _non_summary_sql()
-    compacted_only_sids = [
-        sid for sid in target_sids if _is_active_current_session(db, sid, current_session_id)
-    ]
-    full_sids = [sid for sid in target_sids if sid not in compacted_only_sids]
 
     def _query_bounds() -> tuple[Optional[List[int]], int]:
-        clauses: List[str] = []
-        params: List[Any] = []
-        if compacted_only_sids:
-            ph = ",".join("?" for _ in compacted_only_sids)
-            clauses.append(f"(session_id IN ({ph}) AND active = 0 AND compacted = 1)")
-            params.extend(compacted_only_sids)
-        if full_sids:
-            ph = ",".join("?" for _ in full_sids)
-            clauses.append(f"(session_id IN ({ph}) AND (active = 1 OR compacted = 1))")
-            params.extend(full_sids)
-        if not clauses:
-            return None, 0
-        sql = (
-            "SELECT MIN(id), MAX(id), COUNT(*) FROM messages "
-            f"WHERE ({' OR '.join(clauses)}) AND {non_summary}"
-        )
+        sql = f"SELECT MIN(id), MAX(id), COUNT(*) FROM messages WHERE {where_sql}"
         with db._read_ctx() as conn:
-            row = conn.execute(sql, tuple(params)).fetchone()
+            row = conn.execute(sql, params).fetchone()
         if not row or not row[2]:
             return None, 0
         return [int(row[0]), int(row[1])], int(row[2])
 
     return _quiet(_query_bounds, (None, 0), "valid scroll id range lookup failed for %s", session_id)
+
+
+def _nearest_visible_scroll_id(
+    db,
+    session_id: str,
+    around_message_id: int,
+    allowed_sids: set[str],
+    current_session_id: Optional[str] = None,
+) -> Optional[tuple[int, str]]:
+    """仅在目标会话自身可滚动范围内定位最近真实消息 ID，绝不查询或暴露其他会话。"""
+    if not hasattr(db, "_read_ctx"):
+        return None
+    where_sql, params = _scroll_visibility_where(db, session_id, allowed_sids, current_session_id)
+    if not where_sql:
+        return None
+
+    def _query_nearest() -> Optional[tuple[int, str]]:
+        sql = (
+            f"SELECT id, session_id FROM messages WHERE {where_sql} "
+            "ORDER BY ABS(id - ?) ASC, id DESC LIMIT 1"
+        )
+        with db._read_ctx() as conn:
+            row = conn.execute(sql, (*params, around_message_id)).fetchone()
+        if not row:
+            return None
+        return int(row[0]), str(row[1])
+
+    return _quiet(_query_nearest, None, "nearest scroll id lookup failed for %s", session_id)
 
 
 def _out_of_scope_anchor_error(
@@ -1003,13 +1041,13 @@ def _out_of_scope_anchor_error(
         min_id, max_id = valid_range
         return tool_error(
             f"消息 ID {around_message_id} 不属于会话 {session_id}（not in session_id {session_id}）。"
-            f"注意：around_message_id 是全局递增的数据库消息 ID，不是当前会话内从 1 开始的序号，请勿猜测。"
-            f"当前会话可滚动的真实消息 ID 范围为 [{min_id}, {max_id}]（共 {msg_count} 条），"
-            f"请改用 query 关键词检索，或传入该范围内的真实消息 ID。",
+            f"注意：around_message_id 是全局递增的数据库消息 ID，不是当前会话内从 1 开始的序号，且单会话内编号并不连续，请勿做加减猜测。"
+            f"当前会话可滚动的真实消息 ID 范围为 [{min_id}, {max_id}]（共 {msg_count} 条，端点 {min_id} 和 {max_id} 均为有效真实 ID），"
+            f"请改用 query 关键词检索，或直接传入端点/返回结果中的真实消息 ID。",
             success=False,
             valid_message_id_range=valid_range,
             message_count=msg_count,
-            hint="请改用 query 按关键词搜索，或传入 valid_message_id_range 内的真实消息 ID（也可仅传 session_id 获取真实 ID）。",
+            hint=f"请改用 query 按关键词搜索，或直接传入区间端点 {min_id} / {max_id}（区间内 ID 不连续，也可仅传 session_id 获取真实 ID）。",
         )
     if _is_active_current_session(db, session_id, current_session_id):
         return tool_error(
@@ -1043,18 +1081,38 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
     allowed_rebind_sids = set(_allowed_target_sessions(db, session_id)) if session_meta else {session_id}
     anchor_state = _get_message_storage_state(db, around_message_id) if around_message_id > 0 else None
     owning = (anchor_state or {}).get("session_id")
+    extra = {}
     # 锚点不存在或不属于目标会话及其合法压缩续接链（例如误猜 around_message_id=0/1 或传入其他会话/兄弟分支 ID）：
-    # 严禁泄露任何跨会话信息（含目标 ID 是否存在），若附带搜索词则降级为在目标会话链内按关键词检索。
+    # 1. 若附带搜索词则降级为在目标会话链内按关键词检索；
+    # 2. 若落在本会话自身可滚动 ID 区间 (min_id, max_id) 的稀疏间隔内，仅查询本会话自身消息并吸附到最近真实 ID（零跨会话泄露）；
+    # 3. 区间外或无历史可滚时严格拒绝并返回零泄露提示。
     if anchor_state is None or (owning and owning != session_id and owning not in allowed_rebind_sids):
         if fallback_discover is not None and session_meta:
             return fallback_discover()
         if not session_meta:
             return tool_error(f"session_id not found: {session_id}", success=False)
-        return _out_of_scope_anchor_error(
-            db, session_id, around_message_id, allowed_rebind_sids, current_session_id
+        valid_range, msg_count = _valid_scroll_id_stats(
+            db, session_id, allowed_rebind_sids, current_session_id
         )
+        if valid_range is not None and msg_count > 0 and valid_range[0] < around_message_id < valid_range[1]:
+            snapped = _nearest_visible_scroll_id(
+                db, session_id, around_message_id, allowed_rebind_sids, current_session_id
+            )
+            if snapped is not None:
+                original_id = around_message_id
+                around_message_id, owning = snapped
+                anchor_state = _get_message_storage_state(db, around_message_id)
+                extra["snapped_from_message_id"] = original_id
+                extra["note"] = (
+                    f"消息 ID {original_id} 落在全局 ID 间隔中（单会话内编号不连续），"
+                    f"已自动定位到当前会话内最近的真实消息 ID {around_message_id}；"
+                    "后续翻页请直接使用返回消息里的真实 id。"
+                )
+        if anchor_state is None or (owning and owning != session_id and owning not in allowed_rebind_sids):
+            return _out_of_scope_anchor_error(
+                db, session_id, around_message_id, allowed_rebind_sids, current_session_id
+            )
 
-    extra = {}
     target_sid = owning or session_id
     if anchor_state["active"] == 0 and anchor_state["compacted"] == 0:
         rebound = _rebind_superseded_compaction_duplicate(db, target_sid, around_message_id)
@@ -1320,7 +1378,8 @@ SESSION_SEARCH_SCHEMA = {
                 "type": "integer",
                 "description": (
                     "Scroll shape. Global SQLite message ID (NOT a 1-based ordinal in "
-                    "the session — never guess 1, 2, etc.). Must be a match_message_id "
+                    "the session, and IDs within a single session are non-contiguous — "
+                    "never guess 1, 2, or do arithmetic offsets). Must be a match_message_id "
                     "from discovery or an id returned by a prior read/scroll call."
                 ),
             },

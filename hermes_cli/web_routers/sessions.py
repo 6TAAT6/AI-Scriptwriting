@@ -711,6 +711,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     from agent.history_commentary import project_history_commentary
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.turn_failure_copy import untyped_failed_turn_display_kind
+    from tui_gateway.session_history import _project_merged_user_segments, _sanitize_public_display_metadata
 
     # inline_images=False (#116511): render content through the gateway's ``_coerce_message_text``
     # projection so a data-URI image part becomes ``[image]`` — the same branch session.resume's
@@ -734,11 +735,34 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             message.get("role"), message.get("content"))
         if failed_turn:
             message = {**message, "display_kind": failed_turn}
-        if _is_untyped_scaffold_notice(message):
+        merged_segments, is_hidden_merged = (
+            _project_merged_user_segments(message.get("content"), message)
+            if isinstance(message, dict) and message.get("role") == "user" and not message.get("display_kind")
+            else (None, False)
+        )
+        if is_hidden_merged or (merged_segments is None and _is_untyped_scaffold_notice(message)):
             projected = message.copy()
             projected["display_kind"] = "hidden"
+            if projected.get("display_metadata"):
+                public_meta = _sanitize_public_display_metadata(projected["display_metadata"])
+                if public_meta:
+                    projected["display_metadata"] = public_meta
+                else:
+                    projected.pop("display_metadata", None)
             projected_messages.append(projected)
             continue
+        if merged_segments is not None:
+            # 保留原始 content 供导出核对，展示层读取已按真实合并边界剥离网关标记的 display_content 与 display_segments。
+            projected = {**message, "display_content": "\n\n".join(merged_segments)}
+            if len(merged_segments) > 1:
+                projected["display_segments"] = list(merged_segments)
+            if projected.get("display_metadata"):
+                public_meta = _sanitize_public_display_metadata(projected["display_metadata"])
+                if public_meta:
+                    projected["display_metadata"] = public_meta
+                else:
+                    projected.pop("display_metadata", None)
+            message = projected
         # Mid-turn steer: the user's own words, not the model-facing marker (same as session.resume).
         if message.get("role") == "user" and message.get("display_kind") == STEER_DISPLAY_KIND and (
                 steer_text := _extract_steer_text_from_message(message)):

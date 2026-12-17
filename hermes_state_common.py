@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -144,11 +145,33 @@ _PREVIEW_RAW_SELECT = (
     f" ELSE SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_HEAD_CHARS}) END")
 
 
+_PREVIEW_GATEWAY_NOTICE_RE = re.compile(
+    r"^(?:\[System: (?:"
+    r"The active model for this chat has changed to [^\n\]]+\."
+    r"(?: From this point forward, use this runtime metadata when answering questions about what model/provider is active\.)?"
+    r"|The user has (?:changed|cleared) the (?:assistant's personality|personality overlay)\.[^\n\]]*"
+    r"|Your previous (?:response|tool call|message) [^\n\]]+"
+    r"|The previous response was cut off [^\n\]]+"
+    r"|Continue now\. Execute the required tool calls [^\n\]]+"
+    r"|This conversation is now being answered on a different interface: [^\n\]]+"
+    r"|These tools stay listed for this conversation [^\n\]]+"
+    r"|the previous turn ended UNFINISHED — [^\n\]]+"
+    r"|You edited code in this turn, [^\n\]]+"
+    r"|You are a Hermes kanban worker\. [^\n\]]+"
+    r")\][ \t\r\n]*)+"
+)
+
+
 def _shape_preview(raw: Any) -> str:
     """Turn a ``_preview_raw`` column into the short preview callers show."""
     text = str(raw or "").strip()
     if not text:
         return ""
+    if text.startswith("[System:"):
+        stripped = _PREVIEW_GATEWAY_NOTICE_RE.sub("", text).strip()
+        if not stripped or stripped.startswith("[System:"):
+            return ""
+        text = stripped
     text = text.replace("\n", " ").replace("\r", " ")
     described = describe_skill_invocation(text)
     text = described if described is not None else text.split(SKILL_EXCERPT_JOINT)[0]
@@ -697,6 +720,8 @@ _TRIGGER_COMP_ROOT_SQL = (
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 DEFERRED_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS idx_sessions_list_active
+    ON sessions(is_listable, last_active_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_display_page

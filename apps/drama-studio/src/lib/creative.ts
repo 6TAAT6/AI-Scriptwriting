@@ -1,7 +1,7 @@
 import type { TranscriptMessage } from '../../../shared/src/gateway-contract.generated'
-import { attachmentText } from './attachments'
 import { isSupportedFile } from '../../shared/attachments.mjs'
-import { conversationSelection, type CapabilitySelection } from './capabilities'
+import { savedCapabilitySelectionFromSegments, type CapabilitySelection } from './capabilities'
+import { parseMessageUserSegments } from './studio-control'
 
 export const DIALOGUE_LANGUAGES = ['仅中文', '中英双语'] as const
 export const DEFAULT_DIALOGUE_LANGUAGE = DIALOGUE_LANGUAGES[0]
@@ -141,9 +141,12 @@ export function projectMatchesSelection(project: ProjectSummary, selection: Capa
 }
 
 export function historyProject(messages: TranscriptMessage[]): ProjectSummary | null {
-  const selection = conversationSelection(messages.map(row => ({ role: row.role, text: attachmentText(row.text ?? row.content) })))
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const row = messages[index]
+  const visible = messages.filter(row => row.display_kind !== 'hidden')
+  const selection = visible.reduce<CapabilitySelection | undefined>((current, row) => row.role === 'user'
+    ? savedCapabilitySelectionFromSegments(parseMessageUserSegments(row), current)
+    : current, undefined) ?? { skills: [] }
+  for (let index = visible.length - 1; index >= 0; index--) {
+    const row = visible[index]
     if (row.role !== 'tool') continue
     const project = projectFromResult(row.content ?? row.text)
     if (project && projectMatchesSelection(project, selection)) return project
@@ -154,8 +157,8 @@ export function historyProject(messages: TranscriptMessage[]): ProjectSummary | 
 export function historySources(messages: TranscriptMessage[]): Artifact[] {
   const files = new Map<string, Artifact>()
   for (const message of messages) {
-    if (message.role !== 'user') continue
-    const text = attachmentText(message.text ?? message.content)
+    if (message.role !== 'user' || message.display_kind === 'hidden') continue
+    const text = parseMessageUserSegments(message).map(segment => segment.body).join('\n\n')
     for (const match of text.matchAll(/@file:(?:`([^`]+)`|"([^"]+)"|([^\s]+))/g)) {
       const path = match[1] || match[2] || match[3]
       if (!isSupportedFile(path)) continue

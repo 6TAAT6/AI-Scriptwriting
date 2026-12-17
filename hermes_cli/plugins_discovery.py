@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 import importlib.metadata
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -202,10 +203,21 @@ def collect_directory_manifests() -> List[PluginManifest]:
     # dir: the recursion keys its adapters ``platforms/<dir>`` like every other category (``web/firecrawl``),
     # which is the key `hermes plugins enable/disable` and the dashboard write (#27548); the manifest name
     # (``photon-platform``) stays an accepted alias through ``gate_manifest``.
+    # 受控员工无网络隔离容器仅需业务必需的内置生图后端（image_gen/openai）与账号私有插件（jubao-drama），
+    # 跳过 50+ 个在隔离环境无法使用且拖慢冷启动的内置聊天平台/网页搜索/浏览器插件。
     repo_plugins = _origin.get_bundled_plugins_dir()
-    logger.debug("Scanning bundled plugins: %s", repo_plugins)
-    _scan("bundled (top-level)", repo_plugins, "bundled",
-          {"memory", "context_engine", "model-providers", "cron_providers"})
+    if os.environ.get("STUDIO_RESTRICTED_WORKER") == "1":
+        for rel_parent, name in (("image_gen", "openai"),):
+            child = repo_plugins / rel_parent / name
+            manifest_file = child / "plugin.yaml"
+            if manifest_file.is_file():
+                manifest = parse_manifest_file(manifest_file, child, "bundled", rel_parent)
+                if manifest is not None:
+                    manifests.append(manifest)
+    else:
+        logger.debug("Scanning bundled plugins: %s", repo_plugins)
+        _scan("bundled (top-level)", repo_plugins, "bundled",
+              {"memory", "context_engine", "model-providers", "cron_providers"})
     user_dir = get_hermes_home() / "plugins"
     logger.debug("Scanning user plugins: %s", user_dir)
     _scan("user", user_dir, "user")

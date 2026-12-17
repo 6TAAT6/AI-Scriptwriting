@@ -36,9 +36,12 @@ async function configContentHash(home) {
     configHashByStat.set(home, cached)
     return cached.hash
   }
-  const content = await readFile(configPath).catch(() => null)
-  if (!content) return 'missing'
-  const hash = createHash('sha256').update(content).digest('hex')
+  const content = await readFile(configPath, 'utf8').catch(() => null)
+  if (content === null) return 'missing'
+  // reasoning-catalog.py 只读取 providers/image_gen 的模型与档位，不读取账号私有代理地址或密钥；
+  // 剥离每员工唯一的 base_url/api_key 行再哈希，使共享同一套模型目录的多员工可跨账号命中推理能力缓存。
+  const normalized = content.replace(/^[ \t]*(?:base_url|api_key|api|key_env)[ \t]*:[^\n]*$/gm, '')
+  const hash = createHash('sha256').update(normalized).digest('hex')
   configHashByStat.delete(home)
   if (configHashByStat.size >= CONFIG_HASH_CACHE_LIMIT) {
     configHashByStat.delete(configHashByStat.keys().next().value)

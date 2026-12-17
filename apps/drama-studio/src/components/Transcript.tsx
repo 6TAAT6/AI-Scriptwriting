@@ -33,30 +33,6 @@ interface TranscriptEntryProps {
   showCopy?: boolean
 }
 
-async function copyText(text: string) {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return
-    }
-  } catch {
-    // Clipboard API can be unavailable or denied in HTTP and embedded contexts.
-  }
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  textarea.style.pointerEvents = 'none'
-  document.body.appendChild(textarea)
-  textarea.focus()
-  textarea.select()
-  textarea.setSelectionRange(0, textarea.value.length)
-  const copied = document.execCommand?.('copy') === true
-  textarea.remove()
-  if (!copied) throw new Error('无法复制')
-}
-
 const STEP_ICONS: Record<string, ComponentType<{ size?: number; 'aria-hidden'?: boolean }>> = {
   skill_view: BookOpen, skills_list: BookOpen, drama_rules_read: BookOpen, read_file: FileText, drama_material_import: FileText,
   drama_agent_document: FilePen, drama_submit: FilePen, write_file: FilePen, patch: FilePen, drama_export: FileDown,
@@ -232,7 +208,7 @@ export function Transcript({ onReadFile }: { onInspect?: (entry: Entry) => void;
   const connection = useStore(workspace.connection)
   const draftBusy = useStore(workspace.composerBusy)
   const hasDraft = useStore(workspace.composerHasDraft)
-  const navigation = useStore(workspace.navigation)
+  const navigationLoading = useStore(workspace.navigationLoading)
   const reasoning = useStore(workspace.reasoning)
   const olderHistoryOffset = useStore(workspace.olderHistoryOffset)
   const loadingOlderHistory = useStore(workspace.loadingOlderHistory)
@@ -285,7 +261,11 @@ export function Transcript({ onReadFile }: { onInspect?: (entry: Entry) => void;
     return new Map([...allDownloads].map(([entryId, files]) =>
       [entryId, files.map(file => file.path).filter(path => byPath.has(path))]))
   }, [allDownloads, project])
-  const revised = useMemo(() => revisedLater(blocks.map(({ entry }) => entry)), [blocks])
+  const completedBlockEntries = useMemo(
+    () => blocks.map(({ entry }) => entry).filter(entry => !entry.pending),
+    [blocks]
+  )
+  const revised = useMemo(() => revisedLater(completedBlockEntries), [completedBlockEntries])
   const latestTurnId = useMemo(() => blocks.findLast(({ entry }) => entry.role === 'assistant')?.entry.turnId, [blocks])
   const turn = conversation.turn
   const scroll = useRef<HTMLDivElement>(null)
@@ -416,7 +396,7 @@ export function Transcript({ onReadFile }: { onInspect?: (entry: Entry) => void;
               showDownload={blockDownloads.some(file => file.path === artifact.downloadPath)} onReadFile={onReadFile} />
           </ErrorBoundary>)}
           {suggestions && sourceIds.includes(suggestions.entryId) && <NextStepSuggestions suggestions={suggestions.suggestions}
-            disabled={connection !== 'open' || draftBusy || navigation.loading || reasoning.saving}
+            disabled={connection !== 'open' || draftBusy || navigationLoading || reasoning.saving}
             hasDraft={hasDraft}
             onSend={suggestion => { void workspace.sendSuggestedReply(suggestions.entryId, suggestion.prompt) }}
             onEdit={suggestion => {

@@ -303,6 +303,9 @@ def _preflight_compression(
             getattr(agent, "codex_app_server_auto_compaction", "native"),
         )
     else:
+        _note_msg_count = getattr(_compressor, "note_message_count", None)
+        if callable(_note_msg_count):
+            _note_msg_count(len(out.messages))
         _should_compress_now = _compressor.should_compress(_preflight_tokens)
         if not _should_compress_now:
             _compress_block_reason = _blocked_compress_reason(_compressor, _preflight_tokens)

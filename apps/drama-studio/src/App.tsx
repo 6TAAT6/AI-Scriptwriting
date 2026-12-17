@@ -14,7 +14,7 @@ import { RequestCards } from './components/RequestCards'
 import { Brand } from './components/Brand'
 import { Sidebar } from './components/Sidebar'
 import { SelectMenu, type SelectOption } from './components/SelectMenu'
-import { $selectedSidebarProjectId, $sidebar, sidebarSessionProjectId, sidebarSessionTitle } from './lib/sidebar'
+import { $selectedSidebarProjectId, $sidebar, canonicalSidebarSessionId, sidebarSessionProjectId, sidebarSessionTitle } from './lib/sidebar'
 import { Transcript } from './components/Transcript'
 import { $employeeViewer, leaveEmployeeConversation } from './employee-access/api'
 import { $updateAvailable } from './lib/workspace-update'
@@ -93,13 +93,14 @@ export function App() {
     window.addEventListener('keydown', listener)
     return () => window.removeEventListener('keydown', listener)
   }, [])
-  const active = navigation.sessions.find(row => row.id === session.storedId)
+  const active = navigation.sessions.find(row => row.id === session.storedId || row.resolved_id === session.storedId)
   const sidebarData = useStore($sidebar)
   const selectedProjectId = useStore($selectedSidebarProjectId)
-  const displayedProjectId = session.storedId ? sidebarSessionProjectId(session.storedId, sidebarData) : selectedProjectId
+  const canonicalSessionId = canonicalSidebarSessionId(session.storedId, navigation.sessions)
+  const displayedProjectId = canonicalSessionId ? sidebarSessionProjectId(canonicalSessionId, sidebarData, navigation.sessions) : selectedProjectId
   const selectedProject = sidebarData.projects.find(project => project.id === displayedProjectId)
   // 面包屑固定为“项目 › 对话名”；稿件名只在稿件卡片和创作资料里显示（侧栏改过的名字由 sidebarSessionTitle 优先取）。
-  const title = active ? sidebarSessionTitle(active.id, active.title, sidebarData) : '新的创作'
+  const title = active ? sidebarSessionTitle(active.id, active.title, sidebarData, navigation.sessions) : '新的创作'
   const inspectFile = useCallback((file: { path: string; name: string }) => {
     setSelected({ id: file.path, name: file.name, path: file.path, kind: 'document' }); setInspector(true)
   }, [])
@@ -121,7 +122,7 @@ export function App() {
       {(navigation.error || conversationError) && <div className="error-banner" role="alert"><span>{publicText(navigation.error || conversationError)}</span>{navigation.error && <button onClick={() => void connectWorkspace()}>重试连接</button>}<button className="icon-button" aria-label="关闭提示" onClick={() => { workspace.navigation.set({ ...navigation, error: '' }); workspace.conversation.set({ ...workspace.conversation.get(), error: '' }) }}><X size={14} /></button></div>}
       {employeeViewer.group ? <ErrorBoundary label="员工对话查看器" resetKey={`${employeeViewer.group.id}:${employeeViewer.session?.id ?? ''}`}><Suspense fallback={<div className="loading-conversation" role="status"><span className="thinking-dot" />正在打开员工对话…</div>}><EmployeeConversationViewer /></Suspense></ErrorBoundary> : navigation.loading ? <div className="loading-conversation" role="status"><span className="thinking-dot" />正在打开创作记录…</div> : hasEntries ? <><Transcript onReadFile={inspectFile} /><div className="conversation-dock"><RequestCards /><Composer /></div></> : <Welcome />}
     </main>
-    <div className="inspector-panel" inert={!inspector} aria-hidden={!inspector} style={{ '--inspector-width': `${inspectorPane.width}px` } as CSSProperties}>
+    <div className="inspector-panel" inert={!inspector} aria-hidden={!inspector} style={width > 760 ? { '--inspector-width': `${inspectorPane.width}px` } as CSSProperties : undefined}>
       {inspector && <div className={`inspector-resize-handle ${inspectorPane.dragging ? 'is-dragging' : ''}`} {...inspectorPane.handleProps} />}
       <ErrorBoundary label="创作资料面板" resetKey={`${session.storedId}:${selected?.id ?? ''}`} actionLabel="返回资料列表" onAction={() => setSelected(null)}>
         <Inspector selected={selected} onSelect={setSelected} onClose={() => setInspector(false)} />

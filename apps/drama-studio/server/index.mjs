@@ -91,7 +91,9 @@ export async function createStudioEdge({ backend, dataDir, repoRoot, hermesHome 
   }
   const socket = createSocketBridge({ backend: service, store, authenticateRequest, sameOrigin, maintenance, workerPool })
   workerPool?.setLifecycleHooks?.({
-    isProfileBusy: profile => socket.hasActiveProfile(profile) || service.hasRunningTurnForProfile(profile),
+    isProfileBusy: profile => socket.hasActiveProfile(profile) || service.hasConfirmedBusyTurnForProfile(profile),
+    snapshotUnknownStates: profile => service.snapshotUnknownStatesForProfile(profile),
+    resolveUnknownStates: (profile, snap) => service.reconcileIdleUnknownStatesForProfile(profile, snap),
     onWorkerExit: profile => service.releaseProfileRuntimes(profile)
   })
   // 可选的外部运维采集器；加载失败不会阻断业务服务。
@@ -289,6 +291,61 @@ export async function createStudioEdge({ backend, dataDir, repoRoot, hermesHome 
     if (url.pathname === '/studio/bootstrap' && req.method === 'GET') {
       prewarmEmployeeWorker(user)
       await json(res, 200, buildBootstrap(user, auth.csrfToken), req); return
+    }
+    if (url.pathname === '/studio/sessions' && req.method === 'GET') {
+      // 员工容器尚未就绪（休眠或冷启动中）时，直接经主控后端只读快照返回本人会话列表，避免首屏侧栏死等容器启动；
+      // 容器已在线或超管账号直接交由低延迟 WS session.list 处理，不重复查库。
+      for (const key of url.searchParams.keys()) {
+        if (!['limit', 'offset'].includes(key)) fail(400, '对话列表查询参数不支持。')
+      }
+      const rawLimit = url.searchParams.get('limit')
+      const rawOffset = url.searchParams.get('offset')
+      if (rawLimit !== null && !/^[1-9][0-9]{0,3}$/.test(rawLimit)) fail(400, '分页大小格式不正确。')
+      if (rawOffset !== null && !/^(?:0|[1-9][0-9]{0,6})$/.test(rawOffset)) fail(400, '分页偏移格式不正确。')
+      const pageLimit = Math.min(Math.max(Number(rawLimit) || 100, 1), 100)
+      const pageOffset = Math.max(Number(rawOffset) || 0, 0)
+      const pool = workerPool ?? service.workerPool
+      if (!isEmployee(user) || !pool || !(pool.workers instanceof Map) || typeof service.fetchCore !== 'function') {
+        await json(res, 200, { sessions: [], fallback: true }, req); return
+      }
+      const reapingTask = pool.reaping?.get?.(user.profile)
+      if (reapingTask) await reapingTask.catch(() => {})
+      if (pool.workers.has(user.profile)) {
+        await json(res, 200, { sessions: [], fallback: true }, req); return
+      }
+      let payload = { sessions: [], fallback: true }
+      try {
+        const response = await service.fetchCore('/api/studio/worker-sessions', {
+          worker_profile: user.profile,
+          limit: pageLimit,
+          offset: pageOffset,
+          include_hidden: '1',
+          include_archived: '0'
+        })
+        if (response.ok) {
+          const data = await response.json()
+          const rows = Array.isArray(data?.sessions) ? data.sessions : []
+          payload = {
+            sessions: rows.map(row => ({
+              id: row.id,
+              ...(row.resolved_id ? { resolved_id: row.resolved_id } : {}),
+              title: row.title || '',
+              preview: row.preview || '',
+              started_at: row.started_at || 0,
+              message_count: row.message_count || 0,
+              source: row.source || ''
+            })),
+            source: 'offline',
+            fallback: false
+          }
+        }
+      } catch {
+        // 只读预读失败时静默交回 WS session.list，绝不阻断首屏。
+      }
+      await json(res, 200, payload, req, {
+        beforeCommit: async () => { await store.verifyActor(auth) }
+      })
+      return
     }
     if (url.pathname === '/studio/account' && req.method === 'PATCH') {
       keys(body, ['display_name'])

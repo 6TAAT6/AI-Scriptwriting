@@ -11,6 +11,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
@@ -993,6 +994,7 @@ _EMPTY_TOOL_RESPONSE_NUDGE = (
 # being stored, so the repair fallback is never memoized. The byte budget exists because
 # argument strings can run 100KB+, so a count bound alone does not bound memory.
 _CANON_ARGS_CACHE: Dict[str, str] = {}
+_CANON_ARGS_CACHE_LOCK = threading.Lock()
 _CANON_ARGS_CACHE_MAX = 4096
 _CANON_ARGS_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _canon_args_cache_bytes = 0
@@ -1002,20 +1004,27 @@ def _canonicalize_tool_call_arguments(arg_str: str) -> str:
     """Canonical wire form of a tool-call arguments JSON string; raises on malformed input
     (the caller falls back to ``_repair_tool_call_arguments``)."""
     global _canon_args_cache_bytes
-    cached = _CANON_ARGS_CACHE.get(arg_str)
+    with _CANON_ARGS_CACHE_LOCK:
+        cached = _CANON_ARGS_CACHE.get(arg_str)
     if cached is not None:
         return cached
     canonical = json.dumps(json.loads(arg_str), separators=(",", ":"), sort_keys=True)
-    _CANON_ARGS_CACHE[arg_str] = canonical
-    _canon_args_cache_bytes += len(arg_str) + len(canonical)
-    while len(_CANON_ARGS_CACHE) > _CANON_ARGS_CACHE_MAX or (
-        _canon_args_cache_bytes > _CANON_ARGS_CACHE_MAX_BYTES and len(_CANON_ARGS_CACHE) > 1
-    ):
-        try:
-            evicted_key = next(iter(_CANON_ARGS_CACHE))
-            _canon_args_cache_bytes -= len(evicted_key) + len(_CANON_ARGS_CACHE.pop(evicted_key))
-        except (StopIteration, KeyError, RuntimeError):
-            break
+    with _CANON_ARGS_CACHE_LOCK:
+        prev = _CANON_ARGS_CACHE.get(arg_str)
+        if prev is None:
+            _CANON_ARGS_CACHE[arg_str] = canonical
+            _canon_args_cache_bytes += len(arg_str) + len(canonical)
+            while len(_CANON_ARGS_CACHE) > _CANON_ARGS_CACHE_MAX or (
+                _canon_args_cache_bytes > _CANON_ARGS_CACHE_MAX_BYTES and len(_CANON_ARGS_CACHE) > 1
+            ):
+                try:
+                    evicted_key = next(iter(_CANON_ARGS_CACHE))
+                    evicted_val = _CANON_ARGS_CACHE.pop(evicted_key)
+                    _canon_args_cache_bytes = max(0, _canon_args_cache_bytes - (len(evicted_key) + len(evicted_val)))
+                except (StopIteration, KeyError, RuntimeError):
+                    break
+        else:
+            canonical = prev
     return canonical
 
 
@@ -1037,20 +1046,25 @@ def _canonicalize_api_tool_calls(api_messages) -> None:
         tcs = am.get("tool_calls")
         if not tcs:
             continue
+        changed = False
         new_tcs = []
         for tc in tcs:
             if isinstance(tc, dict) and "function" in tc:
                 fn = tc["function"]
+                raw_args = fn["arguments"]
                 try:
-                    args = _canonicalize_tool_call_arguments(fn["arguments"])
+                    args = _canonicalize_tool_call_arguments(raw_args)
                 except Exception:
-                    args = _repair_tool_call_arguments(fn["arguments"], fn.get("name", "?"))
-                # Copy-on-write as defense in depth: callers may pass shallow copies, and
-                # writing into a shared tc["function"] rewrote the stored turn with "{}"
-                # on the unrepairable path (#80498).
-                tc = {**tc, "function": {**fn, "arguments": args}}
+                    args = _repair_tool_call_arguments(raw_args, fn.get("name", "?"))
+                if args != raw_args:
+                    changed = True
+                    # Copy-on-write as defense in depth: callers may pass shallow copies, and
+                    # writing into a shared tc["function"] rewrote the stored turn with "{}"
+                    # on the unrepairable path (#80498).
+                    tc = {**tc, "function": {**fn, "arguments": args}}
             new_tcs.append(tc)
-        am["tool_calls"] = new_tcs
+        if changed:
+            am["tool_calls"] = new_tcs
 
 
 def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:

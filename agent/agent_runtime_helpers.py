@@ -590,6 +590,47 @@ def _prune_unanswered_tool_calls(messages: List[Dict]) -> Tuple[List[Dict], int]
     return pruned, repairs
 
 
+MERGED_USER_SEGMENTS_KEY = "merged_user_segments"
+
+
+def _classify_merged_user_segment(row: Dict[str, Any], content: str) -> str:
+    """在连续用户行合并前，基于该行真实类型判定其属于网关系统提示还是真实用户输入。"""
+    if row.get("display_kind") in ("model_switch", "personality_switch", "hidden"):
+        return "gateway_notice"
+    if not row.get("display_kind") and content.lstrip().startswith("[System:"):
+        return "gateway_notice"
+    return "user"
+
+
+def _extract_merged_user_segments(row: Dict[str, Any], content: str) -> List[Dict[str, Any]]:
+    """读取行内已记录且与当前正文长度严格一致的真实合并分段；不存在时退回单段描述。"""
+    if not content:
+        return []
+    meta = row.get("display_metadata")
+    raw = meta.get(MERGED_USER_SEGMENTS_KEY) if isinstance(meta, dict) else None
+    if isinstance(raw, dict) and raw.get("content_len") == len(content) and isinstance(raw.get("segments"), list):
+        valid: List[Dict[str, Any]] = []
+        cursor = 0
+        ok = True
+        for item in raw["segments"]:
+            if not isinstance(item, dict):
+                ok = False
+                break
+            start, end, kind = item.get("start"), item.get("end"), item.get("kind")
+            if (
+                type(start) is not int or type(end) is not int
+                or start < cursor or end < start or end > len(content)
+                or kind not in ("user", "gateway_notice")
+            ):
+                ok = False
+                break
+            valid.append({"start": start, "end": end, "kind": kind})
+            cursor = end
+        if ok and valid:
+            return valid
+    return [{"start": 0, "end": len(content), "kind": _classify_merged_user_segment(row, content)}]
+
+
 def _merge_consecutive_users(messages: List[Dict]) -> Tuple[List[Dict], int]:
     """Pass 3: merge consecutive plain-text user messages (no user input lost)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER, split_user_originated_turn
@@ -611,11 +652,27 @@ def _merge_consecutive_users(messages: List[Dict]) -> Tuple[List[Dict], int]:
             and isinstance(prev.get("content", ""), str) and isinstance(msg.get("content", ""), str)
         ):
             prev_content, new_content = prev.get("content", ""), msg.get("content", "")
+            prev_segs = _extract_merged_user_segments(prev, prev_content)
+            new_segs = _extract_merged_user_segments(msg, new_content)
+            offset = (len(prev_content) + 2) if (prev_content and new_content) else 0
+            combined_segs = prev_segs + [
+                {"start": seg["start"] + offset, "end": seg["end"] + offset, "kind": seg["kind"]}
+                for seg in new_segs
+            ]
             merged_content = (
                 (prev_content + "\n\n" + new_content) if prev_content and new_content else (prev_content or new_content)
             )
             had_api_sidecar = "api_content" in prev
             prev["content"] = merged_content
+            # 保留真实的合并分段边界供历史展示层精确剥离网关标记与独立解包，避免在平铺字符串里猜测边界。
+            if len(combined_segs) >= 2 or any(seg["kind"] == "gateway_notice" for seg in combined_segs):
+                prev_meta = prev.get("display_metadata")
+                next_meta = dict(prev_meta) if isinstance(prev_meta, dict) else {}
+                next_meta[MERGED_USER_SEGMENTS_KEY] = {
+                    "content_len": len(merged_content),
+                    "segments": combined_segs,
+                }
+                prev["display_metadata"] = next_meta
             # The clean-text persist override must replace only the absorbed turn, never the
             # unanswered text before it; kept across replay passes (an empty turn absorbs too).
             if prev_content:

@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 import type { SessionLiveInfo, TranscriptMessage } from '../../../shared/src/gateway-contract.generated'
+import { messageDisplayValue, parseMessageUserSegments } from '../lib/studio-control'
 
 export interface ImageModelSelection { model: string; provider: string }
 export interface CreativePreferences { region: string; language: string; imageModel?: ImageModelSelection; northAmericaSelected?: boolean }
@@ -29,14 +30,7 @@ function parsePreferences(value: unknown): StoredPreferences | undefined {
   return preferences
 }
 
-/** 只接受独立用户消息的标准控制头；引用、助手文本和压缩摘要不产生设置。 */
-function messagePreferences(message: TranscriptMessage): CreativePreferences | undefined {
-  if (message.role !== 'user' || message.display_kind || message._compressed_summary) return
-  const raw = message.text ?? message.content
-  if (typeof raw !== 'string' || !raw.startsWith('【本轮语言偏好】\n')) return
-  const marker = '\n\n【用户本轮消息】\n', boundary = raw.indexOf(marker)
-  if (boundary < 0) return
-  const header = raw.slice(0, boundary)
+function headerPreferences(header: string): CreativePreferences | undefined {
   const structured = header.match(/\n【本轮创作设置】\n([^\n]+)(?:\n|$)/)
   if (structured) {
     try { return parsePreferences(JSON.parse(structured[1])) } catch { return }
@@ -47,6 +41,21 @@ function messagePreferences(message: TranscriptMessage): CreativePreferences | u
   return region && language ? { region: region === '欧美' ? '北美' : region, language, imageModel: undefined } : undefined
 }
 
+/** 只接受独立用户消息的完整标准控制头；多段合并时仅按可信分段取最后一段有效偏好，引用、助手文本和压缩摘要不产生设置。 */
+function messagePreferences(message: TranscriptMessage): CreativePreferences | undefined {
+  if (message.role !== 'user' || message.display_kind || message._compressed_summary) return
+  const hasSegments = Array.isArray(message.display_segments) && message.display_segments.length > 0 && message.display_segments.every(item => typeof item === 'string')
+  if (!hasSegments && typeof messageDisplayValue(message) !== 'string') return
+  const segments = parseMessageUserSegments(message)
+  let latest: CreativePreferences | undefined
+  for (const segment of segments) {
+    if (!segment.isStudio || segment.header === undefined) continue
+    const parsed = headerPreferences(segment.header)
+    if (parsed) latest = parsed
+  }
+  return latest
+}
+
 function historyPreferences(messages: TranscriptMessage[]): CreativePreferences | undefined {
   let latest: { preferences: CreativePreferences; timestamp?: number } | undefined
   const seen = new Set<string>()
@@ -55,7 +64,7 @@ function historyPreferences(messages: TranscriptMessage[]): CreativePreferences 
     if (!preferences) continue
     const timestamp = typeof message.timestamp === 'number' && Number.isFinite(message.timestamp) ? message.timestamp : undefined
     // 压缩副本会获得新的 row_id，但保留原消息时间；不能将较大的行号当成新修改。
-    const identity = message.message_uid || (timestamp !== undefined ? JSON.stringify([timestamp, message.text ?? message.content]) : undefined)
+    const identity = message.message_uid || (timestamp !== undefined ? JSON.stringify([timestamp, message.display_segments ?? messageDisplayValue(message)]) : undefined)
     if (identity && seen.has(identity)) continue
     if (identity) seen.add(identity)
     if (!latest || timestamp === undefined && latest.timestamp === undefined || timestamp !== undefined && (latest.timestamp === undefined || timestamp >= latest.timestamp)) latest = { preferences, timestamp }

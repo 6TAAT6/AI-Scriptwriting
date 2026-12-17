@@ -172,10 +172,16 @@ export function parseStrictXml(source: string): XmlElement {
       const parentNs = stack.length
         ? stack[stack.length - 1].nsMap
         : { xml: 'http://www.w3.org/XML/1998/namespace' }
-      const nsMap: Record<string, string> = { ...parentNs }
+      let nsMap: Record<string, string> = parentNs
+      let copiedNs = false
       for (const attr of rawAttrs) {
-        if (attr.name === 'xmlns') nsMap[''] = attr.value
-        else if (attr.name.startsWith('xmlns:')) nsMap[attr.name.slice(6)] = attr.value
+        if (attr.name === 'xmlns') {
+          if (!copiedNs) { nsMap = { ...parentNs }; copiedNs = true }
+          nsMap[''] = attr.value
+        } else if (attr.name.startsWith('xmlns:')) {
+          if (!copiedNs) { nsMap = { ...parentNs }; copiedNs = true }
+          nsMap[attr.name.slice(6)] = attr.value
+        }
       }
       const { prefix, localName } = splitQualifiedName(rawName)
       const ns = prefix ? (nsMap[prefix] ?? '') : (nsMap[''] ?? '')

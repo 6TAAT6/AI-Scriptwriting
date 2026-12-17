@@ -267,7 +267,10 @@ def run_compression(input_dir: Path, output_dir: Path, config_path: str):
     # Import the compressor
     import sys
     sys.path.insert(0, str(Path(__file__).parent.parent))
-    from trajectory_compressor import TrajectoryCompressor, CompressionConfig
+    try:
+        from trajectory_compressor import TrajectoryCompressor, CompressionConfig
+    except ImportError as exc:
+        raise SystemExit("当前精简发行版不包含 trajectory_compressor 离线轨迹压缩工具。") from exc
     
     print("\n🗜️  Running trajectory compression...")
     print(f"   Input: {input_dir}")

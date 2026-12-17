@@ -39,8 +39,10 @@ router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
+_config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 get_hermes_home = late("get_hermes_home", "hermes_cli.config")
 load_config = late("load_config", "hermes_cli.config")
+load_config_readonly = late("load_config_readonly", "hermes_cli.config")
 load_env = late("load_env", "hermes_cli.config")
 _require_token = late("_require_token")
 # Image types GET /api/media serves — extension-allowlisted so an authenticated
@@ -263,8 +265,8 @@ def _fs_backend(profile: Optional[str] = None):
     """Return the profile's SSH workspace adapter, or None for host-local FS."""
     from hermes_cli.ssh_workspace_fs import get_ssh_workspace_fs
 
-    with _profile_scope(profile):
-        terminal = dict(load_config().get("terminal") or {})
+    with _config_profile_scope(profile):
+        terminal = dict((load_config_readonly() or {}).get("terminal") or {})
         profile_env = load_env()
     for key, env_name in {
         "ssh_host": "TERMINAL_SSH_HOST",
@@ -393,22 +395,66 @@ async def proxy_remote_media(url: str, request: Request):
 
     import httpx
 
+    # 关闭自动跟随重定向并逐跳复核白名单主机，真实客户端流式限额读取响应体，防止 302 SSRF 绕过与超大响应撑爆内存。
+    current_url = (url or "").strip()
+    max_redirects = 3
+    content_type = ""
+    chunks: list[bytes] = []
+    total_bytes = 0
+
+    def _validate_redirect(response_obj) -> str:
+        location = response_obj.headers.get("location") or ""
+        next_url = urllib.parse.urljoin(current_url, location)
+        next_parsed = urllib.parse.urlparse(next_url)
+        if next_parsed.scheme not in ("http", "https") or not next_parsed.hostname:
+            raise HTTPException(status_code=403, detail="Redirect target not allowed")
+        if not _media_proxy_host_allowed(next_parsed.hostname):
+            raise HTTPException(status_code=403, detail="Redirect host not allowed")
+        return next_url
+
     try:
-        async with httpx.AsyncClient(timeout=_MEDIA_PROXY_TIMEOUT_S, follow_redirects=True) as client:
-            response = await client.get(url)
+        async with httpx.AsyncClient(timeout=_MEDIA_PROXY_TIMEOUT_S, follow_redirects=False) as client:
+            stream_fn = getattr(client, "stream", None)
+            for _hop in range(max_redirects + 1):
+                if callable(stream_fn):
+                    async with stream_fn("GET", current_url) as response:
+                        if response.status_code in (301, 302, 303, 307, 308):
+                            current_url = _validate_redirect(response)
+                            continue
+                        if response.status_code != 200:
+                            raise HTTPException(status_code=502, detail=f"Image fetch returned HTTP {response.status_code}")
+                        content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        if content_type not in _MEDIA_CONTENT_TYPES.values():
+                            raise HTTPException(status_code=415, detail="Unsupported media type")
+                        async for chunk in response.aiter_bytes():
+                            total_bytes += len(chunk)
+                            if total_bytes > _MEDIA_MAX_BYTES:
+                                raise HTTPException(status_code=413, detail="File too large")
+                            chunks.append(chunk)
+                        break
+                else:
+                    response = await client.get(current_url)
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        current_url = _validate_redirect(response)
+                        continue
+                    if response.status_code != 200:
+                        raise HTTPException(status_code=502, detail=f"Image fetch returned HTTP {response.status_code}")
+                    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if content_type not in _MEDIA_CONTENT_TYPES.values():
+                        raise HTTPException(status_code=415, detail="Unsupported media type")
+                    data = response.content
+                    if len(data) > _MEDIA_MAX_BYTES:
+                        raise HTTPException(status_code=413, detail="File too large")
+                    chunks.append(data)
+                    break
+            else:
+                raise HTTPException(status_code=502, detail="Image fetch exceeded redirect limit")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Image fetch failed: {exc}")
 
-    if response.status_code != 200:
-        raise HTTPException(status_code=502, detail=f"Image fetch returned HTTP {response.status_code}")
-    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
-    if content_type not in _MEDIA_CONTENT_TYPES.values():
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    data = response.content
-    if len(data) > _MEDIA_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-
-    encoded = base64.b64encode(data).decode("ascii")
+    encoded = base64.b64encode(b"".join(chunks)).decode("ascii")
     return {"data_url": f"data:{content_type};base64,{encoded}"}
 
 
@@ -478,7 +524,7 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
     """
     def _run():
         data, mime_type, ext = _decode_chat_image_upload(payload)
-        with _profile_scope(profile) as scoped_home:
+        with _config_profile_scope(profile) as scoped_home:
             img_dir = Path(scoped_home or get_hermes_home()) / "images"
             with _io_errors("Image directory is not writable", "Could not create image directory"):
                 img_dir.mkdir(parents=True, exist_ok=True)
@@ -794,9 +840,25 @@ async def fs_list(path: str, profile: Optional[str] = None):
     backend = await asyncio.to_thread(_fs_backend, profile)
     if backend is not None:
         try:
-            return await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
+            listing = await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
         except Exception as exc:
             _raise_fs_backend_error(exc)
+        if isinstance(listing, dict):
+            real_dir = str(listing.pop("realDir", "") or "")
+            if real_dir and _is_sensitive_path(Path(real_dir)):
+                return {"entries": [], "error": "EACCES"}
+            if isinstance(listing.get("entries"), list):
+                filtered = []
+                for item in listing["entries"]:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_p = str(item.get("path") or item.get("name") or "")
+                    real_p = str(item.pop("realPath", "") or "")
+                    if _is_sensitive_path(Path(raw_p)) or (real_p and _is_sensitive_path(Path(real_p))):
+                        continue
+                    filtered.append(item)
+                listing["entries"] = filtered
+        return listing
 
     def _list_local():
         target = _fs_path(path)
@@ -827,15 +889,33 @@ async def fs_read_text(path: str, profile: Optional[str] = None):
     backend = await asyncio.to_thread(_fs_backend, profile)
     if backend is not None:
         try:
-            data, size, target = await asyncio.to_thread(
-                backend.read_bytes,
-                path,
-                max_bytes=_FS_TEXT_SOURCE_MAX_BYTES,
-                read_limit=_FS_TEXT_PREVIEW_MAX_BYTES,
-            )
+            # 读取前先解析远端真实目标并执行敏感路径与体积校验，拒绝通过符号链接别名读取受保护文件。
+            inspected_target, inspected_size = await asyncio.to_thread(backend.inspect_file, path)
+        except Exception as exc:
+            _raise_fs_backend_error(exc)
+        inspected_path = Path(inspected_target)
+        if _is_sensitive_path(inspected_path):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+        if inspected_size > _FS_TEXT_SOURCE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        try:
+            read_kwargs: dict[str, Any] = {
+                "max_bytes": _FS_TEXT_SOURCE_MAX_BYTES,
+                "read_limit": _FS_TEXT_PREVIEW_MAX_BYTES,
+            }
+            rb_code = getattr(getattr(backend, "read_bytes", None), "__code__", None)
+            if rb_code is not None and "expected_target" in rb_code.co_varnames:
+                read_kwargs.update(
+                    expected_target=inspected_target,
+                    deny_basenames=_SENSITIVE_MANAGED_FILE_BASENAMES,
+                    deny_dir_names=_SENSITIVE_MANAGED_DIR_NAMES,
+                )
+            data, size, target = await asyncio.to_thread(backend.read_bytes, path, **read_kwargs)
         except Exception as exc:
             _raise_fs_backend_error(exc)
         target_path = Path(target)
+        if target != inspected_target or _is_sensitive_path(target_path):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
         return {
             "binary": _fs_looks_binary(data[:4096]),
             "byteSize": size,
@@ -910,15 +990,20 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         if not target.parent.is_dir():
             raise HTTPException(status_code=400, detail="Parent directory does not exist")
 
-        tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
+        tmp: Optional[Path] = None
         try:
-            tmp.write_text(text, encoding="utf-8")
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.hermes-tmp-", dir=target.parent)
+            tmp = Path(tmp_name)
+            with os.fdopen(tmp_fd, "wb") as handle:
+                handle.write(encoded)
             os.replace(tmp, target)
         except PermissionError:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=403, detail="File is not writable")
         except OSError as exc:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
         return {"ok": True, "path": str(target), "byteSize": len(encoded)}
 
@@ -949,13 +1034,33 @@ async def fs_read_data_url(
     backend = await asyncio.to_thread(_fs_backend, profile)
     if backend is not None:
         try:
-            data, _size, target = await asyncio.to_thread(
-                backend.read_bytes, path, max_bytes=_FS_DATA_URL_MAX_BYTES
-            )
+            inspected_target, inspected_size = await asyncio.to_thread(backend.inspect_file, path)
         except Exception as exc:
             _raise_fs_backend_error(exc)
+        inspected_path = Path(inspected_target)
+        if _is_sensitive_path(inspected_path):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+        if inspected_size > _FS_DATA_URL_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        try:
+            read_kwargs: dict[str, Any] = {"max_bytes": _FS_DATA_URL_MAX_BYTES}
+            rb_code = getattr(getattr(backend, "read_bytes", None), "__code__", None)
+            if rb_code is not None and "expected_target" in rb_code.co_varnames:
+                read_kwargs.update(
+                    expected_target=inspected_target,
+                    deny_basenames=_SENSITIVE_MANAGED_FILE_BASENAMES,
+                    deny_dir_names=_SENSITIVE_MANAGED_DIR_NAMES,
+                )
+            data, _size, target = await asyncio.to_thread(backend.read_bytes, path, **read_kwargs)
+        except Exception as exc:
+            _raise_fs_backend_error(exc)
+        target_path = Path(target)
+        if target != inspected_target or _is_sensitive_path(target_path):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+        if len(data) > _FS_DATA_URL_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
         encoded = base64.b64encode(data).decode("ascii")
-        return {"dataUrl": f"data:{_fs_mime_type(Path(target))};base64,{encoded}"}
+        return {"dataUrl": f"data:{_fs_mime_type(target_path)};base64,{encoded}"}
     resolved = await _fs_download_path(path, profile, session_id)
 
     def _read_local_data_url():

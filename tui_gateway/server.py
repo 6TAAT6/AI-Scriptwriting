@@ -1873,14 +1873,23 @@ def _persist_live_session_system_prompt(session: dict | None) -> None:
 # Only the newest marker is meaningful (it names the *currently* active model); older ones are stale and
 # would otherwise be re-sent to the provider on every turn (#65891).
 _MODEL_SWITCH_MARKER_PREFIX = "[System: The active model for this chat has changed to "
+_PURE_MODEL_SWITCH_LINE_RE = re.compile(
+    r"^\[System: The active model for this chat has changed to [^\n\]]+\."
+    r"(?: From this point forward, use this runtime metadata when answering questions about what model/provider is active\.)?\]$"
+)
 
 
 def _is_model_switch_marker(entry: Any) -> bool:
-    """Whether a history entry is a (self-replacing) model-switch marker."""
+    """Whether a history entry is a pure (self-replacing) model-switch marker without merged user content."""
     if not isinstance(entry, dict):
         return False
+    if entry.get("role") not in (None, "user"):
+        return False
     content = entry.get("content")
-    return isinstance(content, str) and content.startswith(_MODEL_SWITCH_MARKER_PREFIX)
+    if not isinstance(content, str) or not content.startswith(_MODEL_SWITCH_MARKER_PREFIX):
+        return False
+    blocks = [part.strip() for part in re.split(r"\r?\n(?:[ \t]*\r?\n)*", content.strip()) if part.strip()]
+    return bool(blocks) and all(_PURE_MODEL_SWITCH_LINE_RE.match(block) for block in blocks)
 
 
 def _is_pivot_marker(entry: Any) -> bool:
@@ -3218,7 +3227,9 @@ def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
         "current": sid == current_sid, "id": sid,
         "last_active": float(session.get("last_active") or session.get("created_at") or now),
         "message_count": len(history),
-        "model": str(getattr(agent, "model", "") or _resolve_model()), "preview": preview,
+        "model": str(getattr(agent, "model", "") or _resolve_model()),
+        "provider": str(getattr(agent, "provider", "") or ""),
+        "preview": preview,
         "session_key": key, "started_at": float(session.get("created_at") or now), "status": status,
         "title": _session_live_title(session, key),
     }

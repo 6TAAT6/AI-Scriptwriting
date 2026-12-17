@@ -13,7 +13,7 @@ import sys
 
 _SOURCE_DIRS = (
     "agent", "cron", "gateway", "hermes_cli", "hermes_platform", "tools", "tui_gateway",
-    "pm", "providers", "plugins", "skills", "optional-skills", "acp_adapter", "extensions/jubao-drama",
+    "pm", "providers", "plugins", "skills", "acp_adapter", "extensions/jubao-drama",
     "apps/drama-studio/server",
 )
 _SYSCTLS = (

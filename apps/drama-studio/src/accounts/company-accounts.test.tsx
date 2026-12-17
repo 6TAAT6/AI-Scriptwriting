@@ -87,3 +87,33 @@ test('内网导航至公网 #company_login=switch 时立即清理哈希并在公
   expect(calls.some(c => c.url === '/studio/auth/me')).toBe(false)
   await act(async () => { startRejected(new Error('测试中止跳转')) })
 })
+
+test('从巨豹工作台 #launch= 再次进入同一账号时保留本地选中记录，切换不同账号或失败时立即全清', async () => {
+  const sameUser: StudioUser = { ...manager, id: 'emp-same', profile: 'studio-same123456789012', role: 'employee' }
+  const otherUser: StudioUser = { ...manager, id: 'emp-other', profile: 'studio-other12345678901', role: 'employee' }
+  const selectedKey = `drama-studio:${sameUser.profile}:selected`
+  localStorage.setItem(selectedKey, 'saved-session-1')
+
+  // 1) 同一账号从工作台重新跳转：保留其本人 selected 元数据。
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/studio/auth/options') return json({ company: true, organizations: true })
+    if (url === '/studio/auth/company/launch') return json({ user: sameUser, csrfToken: 'csrf-same' })
+    throw new Error('意外请求：' + url)
+  })
+  window.history.replaceState(null, '', '/#launch=' + 'S'.repeat(43))
+  render(<AuthGate><div>受保护工作区</div></AuthGate>)
+  await screen.findByText('受保护工作区')
+  expect(localStorage.getItem(selectedKey)).toBe('saved-session-1')
+  cleanup()
+
+  // 2) 切换为不同账号进入：前账号元数据必须立刻清扫。
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/studio/auth/options') return json({ company: true, organizations: true })
+    if (url === '/studio/auth/company/launch') return json({ user: otherUser, csrfToken: 'csrf-other' })
+    throw new Error('意外请求：' + url)
+  })
+  window.history.replaceState(null, '', '/#launch=' + 'O'.repeat(43))
+  render(<AuthGate><div>受保护工作区</div></AuthGate>)
+  await screen.findByText('受保护工作区')
+  expect(localStorage.getItem(selectedKey)).toBeNull()
+})

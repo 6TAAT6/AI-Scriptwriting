@@ -18,11 +18,89 @@ let requestRevision = 0
 let loadedAt = 0
 const SIDEBAR_FRESH_MS = 5_000
 let inflightLoad: { revision: number; request: number; promise: Promise<void> } | null = null
+// 维护压缩末端会话 -> 根会话的别名映射，确保面包屑、发送、创作资料与归档删除对压缩后会话保持同一项目归属。
+const sessionRootAliases = new Map<string, string>()
+
+export function clearSessionRootAliases() {
+  sessionRootAliases.clear()
+}
+
+export function registerSessionRootAlias(tipId: string, rootId: string) {
+  if (!tipId || !rootId || tipId === rootId) return
+  let canonical = rootId
+  const seen = new Set<string>([tipId, rootId])
+  while (sessionRootAliases.has(canonical)) {
+    const parent = sessionRootAliases.get(canonical)!
+    if (!parent || seen.has(parent)) break
+    seen.add(parent)
+    canonical = parent
+  }
+  if (canonical === tipId) return
+  sessionRootAliases.set(tipId, canonical)
+  // 若已有更下游的末端指向旧 tipId，一并收敛到最新根会话。
+  for (const [key, value] of sessionRootAliases) {
+    if (value === tipId && key !== canonical) sessionRootAliases.set(key, canonical)
+  }
+}
+
+export function syncSessionRootAliases(rows: readonly { id: string; resolved_id?: string | null }[]) {
+  for (const row of rows) {
+    if (row?.id && row.resolved_id && row.resolved_id !== row.id) {
+      registerSessionRootAlias(row.resolved_id, row.id)
+    }
+  }
+}
+
+export function canonicalSidebarSessionId(id: string, rows?: readonly { id: string; resolved_id?: string | null }[]): string {
+  if (!id) return ''
+  if (rows?.length) {
+    const matched = rows.find(row => row.id === id || row.resolved_id === id)
+    if (matched?.id) {
+      if (matched.resolved_id && matched.resolved_id !== matched.id) {
+        registerSessionRootAlias(matched.resolved_id, matched.id)
+      }
+      return matched.id
+    }
+  }
+  let current = id
+  const seen = new Set<string>([current])
+  while (sessionRootAliases.has(current)) {
+    const next = sessionRootAliases.get(current)!
+    if (!next || seen.has(next)) break
+    seen.add(next)
+    current = next
+  }
+  return current
+}
+
+export function sessionAliasFamily(id: string, rows?: readonly { id: string; resolved_id?: string | null }[]): Set<string> {
+  const family = new Set<string>()
+  if (!id) return family
+  const root = canonicalSidebarSessionId(id, rows)
+  family.add(id)
+  if (root) family.add(root)
+  for (const [tip, parent] of sessionRootAliases) {
+    if (tip === id || tip === root || parent === id || parent === root) {
+      family.add(tip)
+      family.add(parent)
+    }
+  }
+  if (rows?.length) {
+    for (const row of rows) {
+      if (family.has(row.id) || (row.resolved_id && family.has(row.resolved_id))) {
+        family.add(row.id)
+        if (row.resolved_id) family.add(row.resolved_id)
+      }
+    }
+  }
+  return family
+}
+
 $currentUser.subscribe(user => {
   // 旧版自动写入默认项目；新选择记录只保存明确选择过的项目或“最近”。
   const next = user ? `drama-studio:${user.id}:${user.profile}:project-context` : ''
   if (accountKey === next) return
-  accountKey = next; revision++; loadedAt = 0; inflightLoad = null; $sidebar.set(empty()); $selectedSidebarProjectId.set(null)
+  accountKey = next; revision++; loadedAt = 0; inflightLoad = null; sessionRootAliases.clear(); $sidebar.set(empty()); $selectedSidebarProjectId.set(null)
 })
 
 export function selectSidebarProject(id: string | null) {
@@ -31,10 +109,27 @@ export function selectSidebarProject(id: string | null) {
   $selectedSidebarProjectId.set(selected)
   if (accountKey && state.loaded) localStorage.setItem(accountKey, selected ?? '')
 }
-export function sidebarSessionProjectId(id: string, data = $sidebar.get()) {
-  // 缺省标记属于旧版默认项目；显式 null 表示新建的“最近”对话。
-  const projectId = data.sessions.find(row => row.id === id)?.projectId
-  return projectId === undefined ? 'default' : projectId
+export function sidebarSessionProjectId(
+  id: string,
+  data = $sidebar.get(),
+  rows?: readonly { id: string; resolved_id?: string | null }[]
+) {
+  // 统一先解析规范根编号，保证发送、面包屑与创作资料读写永远对齐同一项目归属（根显式 null 同样优先于冲突末端）。
+  const canonical = canonicalSidebarSessionId(id, rows)
+  if (canonical) {
+    const byRoot = data.sessions.find(row => row.id === canonical)
+    if (byRoot && byRoot.projectId !== undefined) return byRoot.projectId
+  }
+  if (id && id !== canonical) {
+    const direct = data.sessions.find(row => row.id === id)
+    if (direct && direct.projectId !== undefined) return direct.projectId
+  }
+  const family = sessionAliasFamily(id, rows)
+  if (family.size > 1) {
+    const byFamily = data.sessions.find(row => family.has(row.id) && row.projectId !== undefined)
+    if (byFamily) return byFamily.projectId ?? null
+  }
+  return 'default'
 }
 
 function applyData(data: SidebarData) {
@@ -44,8 +139,16 @@ function applyData(data: SidebarData) {
   selectSidebarProject(selected)
 }
 
-export function sidebarSessionTitle(id: string, title?: string, data = $sidebar.get()) {
-  return data.sessions.find(row => row.id === id)?.title || (!title || title === 'Bot Chat' ? '剧本创作工作区' : title)
+export function sidebarSessionTitle(
+  id: string,
+  title?: string,
+  data = $sidebar.get(),
+  rows?: readonly { id: string; resolved_id?: string | null }[]
+) {
+  const canonical = canonicalSidebarSessionId(id, rows)
+  const custom = (canonical ? data.sessions.find(row => row.id === canonical)?.title : undefined)
+    || (id && id !== canonical ? data.sessions.find(row => row.id === id)?.title : undefined)
+  return custom || (!title || title === 'Bot Chat' ? '剧本创作工作区' : title)
 }
 export async function loadSidebar({ force = false }: { force?: boolean } = {}) {
   const state = $sidebar.get()

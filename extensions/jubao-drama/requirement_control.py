@@ -3,11 +3,13 @@
 要求来自 ``ledger``（用户亲口提出、经引文校验的条目），不再从用户原话用正则推断；
 本模块只负责本轮的读取证据、确定性检查、独立语义审稿与返修预算。
 """
+from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 import hashlib
 import logging
 import json
+import os
 import re
 from threading import RLock
 
@@ -24,6 +26,9 @@ from . import requirement_revision
 _LOCK=RLock()
 _TURNS={}
 _MAX_DRAFTS=2
+# 附件 SHA-256 按 (规范路径, 设备号, inode, 大小, mtime_ns) 有界缓存，避免每轮重复读取数 MB 附件重算哈希。
+_FILE_HASH_CACHE_MAX=256
+_FILE_HASH_CACHE: OrderedDict[tuple, str | None] = OrderedDict()
 
 
 def _reply_only_requirement(requirement):
@@ -151,12 +156,23 @@ def _owned_baseline(baseline,reads):
 
 
 def _saved_baseline(session_id):
-    """Recover the latest saved manuscript in this conversation for a later edit turn."""
+    """按当前会话确切稿件归属（document_owner）跨压缩谱系找回最新已保存分集稿件；归属未确定时不放宽到其他 Agent。"""
+    from .capability_selection import document_owner
+    try:
+        owner = document_owner(session_id)
+    except PermissionError:
+        return None
+    if not owner:
+        return None
+    sessions = _scope_sessions(session_id) or [session_id]
+    placeholders = ','.join('?' for _ in sessions)
     with closing(plugin_db('jubao-drama')) as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_documents'").fetchone():
             return None
-        rows = conn.execute("SELECT id,content FROM agent_documents WHERE session_id=? ORDER BY rowid DESC LIMIT 20",
-                            (session_id,)).fetchall()
+        rows = conn.execute(
+            f"SELECT id,content FROM agent_documents WHERE session_id IN ({placeholders}) AND agent_id=? ORDER BY rowid DESC LIMIT 20",
+            (*sessions, owner),
+        ).fetchall()
     from .requirement_checks import _episodes
     for identifier, content in rows:
         if not isinstance(content, str) or not _episodes(content):
@@ -302,11 +318,59 @@ def _valid_page(source):
 
 
 def _current_file_hash(path):
+    """通过安全打开的文件描述符核验对象边界与元数据（含 ctime/nlink），命中摘要缓存时跳过重复全量读取。"""
+    import stat as _stat
     from .documents import _path, MAX_FILE_BYTES
-    from .security import read_document_bytes
+    from .security import _DENIED, _parent_descriptor, restricted
+
     candidate = _path(path, {'.txt', '.md', '.docx', '.xlsx', '.xls', '.xlsm', '.csv', '.pdf'})
-    data = read_document_bytes(candidate, MAX_FILE_BYTES)
-    return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
+    home_key = hermes_home_key()
+
+    def _hash_from_fd(fd: int, *, require_single_link: bool) -> str | None:
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not _stat.S_ISREG(before.st_mode):
+                raise PermissionError(_DENIED) if require_single_link else ValueError("材料必须是存在的普通文件，不能是目录或符号链接")
+            if require_single_link and before.st_nlink != 1:
+                raise PermissionError(_DENIED)
+            if before.st_size > MAX_FILE_BYTES:
+                return None
+            cache_key = (
+                home_key, str(candidate), before.st_dev, before.st_ino,
+                before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_nlink,
+            )
+            with _LOCK:
+                if cache_key in _FILE_HASH_CACHE:
+                    _FILE_HASH_CACHE.move_to_end(cache_key)
+                    return _FILE_HASH_CACHE[cache_key]
+            data = handle.read(MAX_FILE_BYTES + 1)
+            after = os.fstat(handle.fileno())
+            digest = hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
+            # 仅在读取前后文件元数据完全一致时写入缓存，避免并发修改污染证据。
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) == (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_nlink
+            ):
+                with _LOCK:
+                    _FILE_HASH_CACHE[cache_key] = digest
+                    _FILE_HASH_CACHE.move_to_end(cache_key)
+                    while len(_FILE_HASH_CACHE) > _FILE_HASH_CACHE_MAX:
+                        _FILE_HASH_CACHE.popitem(last=False)
+            return digest
+
+    if not restricted():
+        if candidate.is_symlink():
+            raise ValueError("材料必须是存在的普通文件，不能是目录或符号链接")
+        if not candidate.exists():
+            raise FileNotFoundError("资料文件不存在，请核对实际上传或保存的文件。")
+        if not candidate.is_file():
+            raise ValueError("材料必须是存在的普通文件，不能是目录或符号链接")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(candidate, flags)
+        return _hash_from_fd(descriptor, require_single_link=False)
+
+    with _parent_descriptor(candidate) as (directory, name):
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        return _hash_from_fd(descriptor, require_single_link=True)
 
 
 def _document_versions(lineage):
@@ -322,9 +386,12 @@ def _read_evidence(sid):
     with closing(plugin_db('jubao-drama')) as conn:
         _tables(conn)
         rows=conn.execute('SELECT evidence FROM requirement_reads WHERE session_id IN ('+','.join('?' for _ in lineage)+') ORDER BY rowid DESC',lineage).fetchall()
-    results=[];files={};documents=_document_versions(lineage)
-    for raw, in rows:
-        evidence=json.loads(raw)
+    if not rows:
+        return []
+    parsed_rows = [json.loads(raw) for raw, in rows]
+    needs_docs = any(isinstance(ev, dict) and ev.get('document_id') for ev in parsed_rows)
+    results=[];files={};documents=_document_versions(lineage) if needs_docs else {}
+    for evidence in parsed_rows:
         if evidence.get('home_key')!=hermes_home_key() or evidence.get('session_id') not in lineage:continue
         if evidence.get('path'):
             path=evidence['path']
@@ -754,10 +821,12 @@ def _self_delivering(session_id):
 
 def saved_quality(document,session_id,llm=None):
     if document.get('kind')=='internal':return None
-    requirement_revision.track_document(_current(session_id),document)
+    self_delivering=_self_delivering(session_id)
+    if not self_delivering:
+        requirement_revision.track_document(_current(session_id),document)
     # 自己用稿件工具交付的自带协议 Agent（小说 Agent）按自身规则自审：宿主按剧本分集口径的要求核验与返修不适用，
     # 否则账号里“每集1000字”这类长期要求会把小说章节误判为未达标。Vee 的收尾补存稿照旧核验。
-    report=None if _self_delivering(session_id) else validate(document['content'],document['kind'],session_id,llm,document['id'])
+    report=None if self_delivering else validate(document['content'],document['kind'],session_id,llm,document['id'])
     from .requirement_turn_delivery import track
     track(_current(session_id),document,session_id)
     return report

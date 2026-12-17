@@ -300,13 +300,19 @@ def _copy_fd_fast(src_handle, dst_handle, expected_size: int, chunk_size: int) -
 
 
 def _get_offline_cache_root() -> Path:
+    """在共享锁内单次初始化离线 WAL 快照缓存根目录；chmod 失败时立刻清理未发布的临时目录。"""
     global _OFFLINE_CACHE_ROOT
-    if _OFFLINE_CACHE_ROOT is not None and _OFFLINE_CACHE_ROOT.is_dir():
-        return _OFFLINE_CACHE_ROOT
-    root = Path(tempfile.mkdtemp(prefix="hermes-offline-wal-cache-"))
-    root.chmod(0o700)
-    _OFFLINE_CACHE_ROOT = root
-    return root
+    with _OFFLINE_CACHE_LOCK:
+        if _OFFLINE_CACHE_ROOT is not None and _OFFLINE_CACHE_ROOT.is_dir():
+            return _OFFLINE_CACHE_ROOT
+        root = Path(tempfile.mkdtemp(prefix="hermes-offline-wal-cache-"))
+        try:
+            root.chmod(0o700)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        _OFFLINE_CACHE_ROOT = root
+        return root
 
 
 def _resident_snapshot_bytes_locked() -> int:
@@ -429,26 +435,29 @@ def _acquire_offline_wal_snapshot(
                 _OFFLINE_SNAPSHOT_STATS["hits"] += 1
                 return existing
             pre_evict_dirs = _evict_idle_snapshots_locked(reserved_bytes, reserve_slot=True)
-            if (
+            over_budget = (
                 len(_OFFLINE_WAL_CACHE) >= _OFFLINE_SNAP_MAX_ENTRIES
                 or _resident_snapshot_bytes_locked() + reserved_bytes > _OFFLINE_SNAP_MAX_TOTAL_BYTES
-            ):
+            )
+            if over_budget:
                 if _OFFLINE_KEY_LOCKS.get(cache_key) is key_lock:
                     _OFFLINE_KEY_LOCKS.pop(cache_key, None)
-                for old_dir in pre_evict_dirs:
-                    shutil.rmtree(old_dir, ignore_errors=True)
-                raise HTTPException(status_code=503, detail="员工历史数据库快照缓存繁忙，请稍后重试。")
-            _OFFLINE_INFLIGHT_BYTES += reserved_bytes
-            cache_root = _get_offline_cache_root()
+            else:
+                _OFFLINE_INFLIGHT_BYTES += reserved_bytes
 
         for old_dir in pre_evict_dirs:
             shutil.rmtree(old_dir, ignore_errors=True)
+        if over_budget:
+            raise HTTPException(status_code=503, detail="员工历史数据库快照缓存繁忙，请稍后重试。")
 
-        stage_dir = Path(tempfile.mkdtemp(prefix="snap-", dir=cache_root))
-        os.chmod(stage_dir, 0o700)
+        # 预留容量后立即进入统一清理区，确保缓存根目录/临时目录/权限任一步骤失败都能归还字节与键锁。
+        stage_dir: Path | None = None
         reservation_released = False
         build_slot_acquired = False
         try:
+            cache_root = _get_offline_cache_root()
+            stage_dir = Path(tempfile.mkdtemp(prefix="snap-", dir=cache_root))
+            os.chmod(stage_dir, 0o700)
             # 限制冷快照复制并发度为 4，避免多管理员并发打开离线大库时同时打满宿主机磁盘 I/O。
             if not _OFFLINE_BUILD_SEMAPHORE.acquire(timeout=15.0):
                 raise HTTPException(status_code=503, detail="员工历史数据库快照构建繁忙，请稍后重试。")
@@ -483,26 +492,37 @@ def _acquire_offline_wal_snapshot(
             final_size = stage_db.stat().st_size
 
             post_evict_dirs: list[Path] = []
+            post_over_budget = False
             with _OFFLINE_CACHE_LOCK:
                 _OFFLINE_INFLIGHT_BYTES = max(0, _OFFLINE_INFLIGHT_BYTES - reserved_bytes)
                 reservation_released = True
                 post_evict_dirs = _evict_idle_snapshots_locked(final_size, reserve_slot=True)
                 if _resident_snapshot_bytes_locked() + final_size > _OFFLINE_SNAP_MAX_TOTAL_BYTES:
+                    post_over_budget = True
                     if _OFFLINE_KEY_LOCKS.get(cache_key) is key_lock:
                         _OFFLINE_KEY_LOCKS.pop(cache_key, None)
-                    for old_dir in post_evict_dirs:
-                        shutil.rmtree(old_dir, ignore_errors=True)
-                    raise HTTPException(status_code=503, detail="员工历史数据库快照缓存繁忙，请稍后重试。")
-                entry = _OfflineSnapshotEntry(cache_key, stage_dir, stage_db, final_size)
-                _OFFLINE_RETAINED_ENTRIES.add(entry)
-                _OFFLINE_WAL_CACHE[cache_key] = entry
-                _OFFLINE_KEY_LOCKS.pop(cache_key, None)
-                _OFFLINE_SNAPSHOT_STATS["builds"] += 1
+                else:
+                    # 若同键已有残留快照，先标记淘汰并在锁外回收，杜绝覆写泄漏临时目录与驻留计数。
+                    replaced = _OFFLINE_WAL_CACHE.pop(cache_key, None)
+                    if replaced is not None:
+                        replaced.evicted = True
+                        if replaced.refcount == 0 and not replaced.deleted:
+                            replaced.deleted = True
+                            _OFFLINE_RETAINED_ENTRIES.discard(replaced)
+                            post_evict_dirs.append(replaced.stage_dir)
+                    entry = _OfflineSnapshotEntry(cache_key, stage_dir, stage_db, final_size)
+                    _OFFLINE_RETAINED_ENTRIES.add(entry)
+                    _OFFLINE_WAL_CACHE[cache_key] = entry
+                    _OFFLINE_KEY_LOCKS.pop(cache_key, None)
+                    _OFFLINE_SNAPSHOT_STATS["builds"] += 1
             for old_dir in post_evict_dirs:
                 shutil.rmtree(old_dir, ignore_errors=True)
+            if post_over_budget:
+                raise HTTPException(status_code=503, detail="员工历史数据库快照缓存繁忙，请稍后重试。")
             return entry
         except BaseException:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
             with _OFFLINE_CACHE_LOCK:
                 if not reservation_released:
                     _OFFLINE_INFLIGHT_BYTES = max(0, _OFFLINE_INFLIGHT_BYTES - reserved_bytes)
@@ -866,30 +886,74 @@ def _read_offline_worker_db(worker_profile: str, reader, *, empty_default):
 
 
 @router.get("/api/studio/worker-sessions")
-def worker_sessions(worker_profile: str, limit: int = 100, offset: int = 0):
+def worker_sessions(
+    worker_profile: str,
+    limit: int = 100,
+    offset: int = 0,
+    include_hidden: bool = False,
+    include_archived: bool = True,
+):
     """在主控后端严格只读读取离线员工历史会话列表：绝不创建、修复、隔离或改写任何员工数据库文件。"""
+    from hermes_state_sessions import INTERNAL_LISTING_SOURCES
+
     limit = max(1, min(int(limit or 100), 500))
     offset = max(0, int(offset or 0))
+    deny_sources = frozenset(INTERNAL_LISTING_SOURCES)
 
     def _read_list(db, _worker_home: Path, _dir_fd: int, include_subagents: bool, _state_token: str):
-        rows = db.list_sessions_rich(
-            limit=limit,
-            offset=offset,
-            order_by_last_active=True,
-            compact_rows=True,
-            include_pinned=False,
-            include_archived=True,
-            exclude_sources=None,
-            include_subagents=include_subagents,
-        )
+        # 首屏本人快速预读（include_hidden=True）与 session.list 保持同一过滤口径，避免容器就绪后侧栏闪跳；
+        # 管理员只读查看沿用原有分页口径不变。
+        if include_hidden:
+            needed = max(offset + limit, 1)
+            fetch_limit = needed + min(max(limit, 8), 32)
+            raw_rows = db.list_sessions_rich(
+                limit=fetch_limit,
+                offset=0,
+                order_by_last_active=True,
+                compact_rows=True,
+                include_pinned=False,
+                include_archived=include_archived,
+                include_hidden=True,
+                exclude_sources=None,
+                include_subagents=include_subagents,
+            )
+            filtered = [r for r in raw_rows if (r.get("source") or "").strip().lower() not in deny_sources]
+            if len(filtered) < offset + limit and len(raw_rows) >= fetch_limit:
+                expanded = min(max(needed * 2, fetch_limit * 2), 1000)
+                raw_rows = db.list_sessions_rich(
+                    limit=expanded,
+                    offset=0,
+                    order_by_last_active=True,
+                    compact_rows=True,
+                    include_pinned=False,
+                    include_archived=include_archived,
+                    include_hidden=True,
+                    exclude_sources=None,
+                    include_subagents=include_subagents,
+                )
+                filtered = [r for r in raw_rows if (r.get("source") or "").strip().lower() not in deny_sources]
+            rows = filtered[offset:offset + limit]
+        else:
+            rows = db.list_sessions_rich(
+                limit=limit,
+                offset=offset,
+                order_by_last_active=True,
+                compact_rows=True,
+                include_pinned=False,
+                include_archived=include_archived,
+                exclude_sources=None,
+                include_subagents=include_subagents,
+            )
         return {
             "sessions": [
                 {
                     "id": row["id"],
+                    **({"resolved_id": row["resolved_id"]} if row.get("resolved_id") else {}),
                     "title": row.get("title"),
                     "preview": row.get("preview"),
                     "started_at": row.get("started_at"),
                     "message_count": row.get("message_count"),
+                    **({"source": row.get("source") or ""} if include_hidden else {}),
                     "archived": bool(row.get("archived")),
                 }
                 for row in rows

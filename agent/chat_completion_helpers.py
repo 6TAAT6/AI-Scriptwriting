@@ -3034,12 +3034,17 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _count_chunk(self, diag, chunk) -> None:
         """Stamp liveness for a real chunk; diagnostics are best-effort."""
-        self.last_chunk_time["t"] = time.time()
-        self.agent._touch_activity("receiving stream response")
+        now = time.time()
+        self.last_chunk_time["t"] = now
+        # 流式热路径高频分片限频刷新活跃时间（首片必刷、后续至少间隔 0.25s），避免每片争锁。
+        last_touch = getattr(self, "_last_chunk_activity_touch_ts", 0.0)
+        if now - last_touch >= 0.25 or last_touch == 0.0:
+            self._last_chunk_activity_touch_ts = now
+            self.agent._touch_activity("receiving stream response")
         with contextlib.suppress(Exception):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
-                diag["first_chunk_at"] = self.last_chunk_time["t"]
+                diag["first_chunk_at"] = now
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
@@ -3243,7 +3248,8 @@ class _StreamingCall(StreamingWaitMonitor):
             self._count_chunk(_diag, chunk)
             if self.agent._interrupt_requested:
                 _close_half_read_stream("interrupt_stream_close_failed")
-                break
+                self._close_managed_stream()
+                return None
             if not self._stream_attempt_is_active(stream_attempt_id):
                 self._discard_stale_stream_chunk(stream_attempt_id, chunk)
                 continue

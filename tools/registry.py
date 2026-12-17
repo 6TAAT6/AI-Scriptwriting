@@ -195,6 +195,10 @@ class ToolEntry:
     # Zero-arg callable whose dict is shallow-merged onto the schema at every get_definitions()
     # — for fields tracking runtime config (delegate_task's description reflects limits).
     dynamic_schema_overrides: Optional[Callable] = None
+    # 旧版兼容参数名：调用出现这些字段时交由 handler 自行处理，不做通用 schema 拦截。
+    compat_args: frozenset = frozenset()
+    # handler 自行给出更精准提示的必填参数名：通用前置校验放行交由 handler 处理。
+    self_checked_args: frozenset = frozenset()
 
 
 class _PluginOverridePolicy:
@@ -663,12 +667,19 @@ class ToolRegistry:
         except Exception:
             return ""
 
+    def is_builtin(self, entry: ToolEntry) -> bool:
+        """判断是否为内置工具：handler 位于 ``tools`` 包下且不属于 ``mcp-*`` 工具集。"""
+        return (
+            not entry.toolset.startswith("mcp-")
+            and self._callable_module(entry.handler).partition(".")[0] == "tools"
+        )
+
     def register(
         self, name: str, toolset: str, schema: dict, handler: Callable,
         check_fn: Callable = None, requires_env: list = None, is_async: bool = False,
         description: str = "", emoji: str = "", max_result_size_chars: int | float | None = None,
         dynamic_schema_overrides: Callable = None, override: bool = False,
-        scope: Optional[str] = None):
+        scope: Optional[str] = None, compat_args=(), self_checked_args=()):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -733,7 +744,9 @@ class ToolRegistry:
                 requires_env=requires_env or [], is_async=is_async,
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
-                dynamic_schema_overrides=dynamic_schema_overrides)
+                dynamic_schema_overrides=dynamic_schema_overrides,
+                compat_args=frozenset(compat_args),
+                self_checked_args=frozenset(self_checked_args))
             # Availability is derived per-tool (_toolset_has_exposable_tools), so this map no
             # longer gates a toolset; it still feeds get_toolset_requirements ->
             # TOOLSET_REQUIREMENTS["check_fn"], which banner.py reads (presence only,
@@ -897,28 +910,33 @@ class ToolRegistry:
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
-        try:
-            # Plugin contract (plugins/AGENTS.md): optional context kwargs (task_id, session_id, user_task,
-            # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
-            # plugin handler is not broken by every field the dispatcher injects (#68318).
-            kwargs = _kwargs_accepted_by(entry.handler, kwargs)
-            if entry.is_async:
-                from model_tools import _run_async
-                result = _run_async(entry.handler(args, **kwargs))
-            else:
-                result = entry.handler(args, **kwargs)
-            return self._normalize_handler_result(name, result)
-        except Exception as e:
-            # exc_info already renders the exception, so keep the message copy bounded.
-            logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))
-            # Sanitize so framing tokens/CDATA/fences in exception text aren't structural noise.
-            raw = f"Tool execution failed: {type(e).__name__}: {e}"
+        from tools.arg_validation import call_with_arg_checks
+
+        def _invoke(checked_args: dict) -> str | dict:
             try:
-                from model_tools import _sanitize_tool_error
-                sanitized = _sanitize_tool_error(raw)
-            except Exception:
-                sanitized = raw  # defensive: never let the sanitizer block error propagation
-            return tool_error(sanitized)
+                # Plugin contract (plugins/AGENTS.md): optional context kwargs (task_id, session_id, user_task,
+                # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
+                # plugin handler is not broken by every field the dispatcher injects (#68318).
+                call_kwargs = _kwargs_accepted_by(entry.handler, kwargs)
+                if entry.is_async:
+                    from model_tools import _run_async
+                    result = _run_async(entry.handler(checked_args, **call_kwargs))
+                else:
+                    result = entry.handler(checked_args, **call_kwargs)
+                return self._normalize_handler_result(name, result)
+            except Exception as e:
+                # exc_info already renders the exception, so keep the message copy bounded.
+                logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))
+                # Sanitize so framing tokens/CDATA/fences in exception text aren't structural noise.
+                raw = f"Tool execution failed: {type(e).__name__}: {e}"
+                try:
+                    from model_tools import _sanitize_tool_error
+                    sanitized = _sanitize_tool_error(raw)
+                except Exception:
+                    sanitized = raw  # defensive: never let the sanitizer block error propagation
+                return tool_error(sanitized)
+
+        return call_with_arg_checks(entry, args, _invoke)
 
     # ---- Query helpers -----------------------------------------------
 

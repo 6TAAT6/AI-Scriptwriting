@@ -6,6 +6,7 @@ image stripping, and provider quirks (Anthropic dot preservation, Qwen portal me
 import logging
 import asyncio
 import base64
+import contextvars
 import copy
 import hashlib
 import json
@@ -21,7 +22,7 @@ from utils import base_url_host_matches, base_url_hostname
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
-_IMAGE_PART_TYPES = {"image_url", "input_image"}
+_IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _TEXT_PART_TYPES = {"text", "input_text"}
 _DATA_URL_SUFFIXES = {
     "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/jpeg": ".jpg", "image/jpg": ".jpg"
@@ -89,8 +90,12 @@ class VisionMessagePrepMixin:
             raise
         return tmp.name, Path(tmp.name)
 
-    def _describe_image_for_anthropic_fallback(self, image_url: str, role: str, context_text: str = "") -> str:
-        # 只取同条消息的稳定背景，避免后续问题改写历史图片描述或重复触发识图。
+    def _describe_image_for_anthropic_fallback(
+        self, image_url: str, role: str, context_text: str = "", *, slot_key: Optional[tuple[int, int]] = None
+    ) -> str:
+        # 严格分离：
+        # 1) _anthropic_image_slot_projections 按历史消息位置冻结已发投影（含失败占位），保证前缀字节永不变化；
+        # 2) _anthropic_image_fallback_cache 仅缓存成功的识图描述，绝不把旧失败污染给新一轮同图重发。
         context_text = context_text.strip()
         if len(context_text) > 6144:
             context_text = context_text[:1024] + "\n[中间背景已省略]\n" + context_text[-5120:]
@@ -98,8 +103,17 @@ class VisionMessagePrepMixin:
         digest.update(b"\0")
         digest.update(json.dumps([role, context_text], ensure_ascii=False).encode("utf-8"))
         cache_key = digest.hexdigest()
+        slot_cache = getattr(self, "_anthropic_image_slot_projections", None)
+        if slot_cache is None:
+            slot_cache = {}
+            self._anthropic_image_slot_projections = slot_cache
+        full_slot_key = (slot_key, cache_key) if slot_key is not None else None
+        if full_slot_key is not None and full_slot_key in slot_cache:
+            return slot_cache[full_slot_key]
         cached = self._anthropic_image_fallback_cache.get(cache_key)
         if cached:
+            if full_slot_key is not None:
+                slot_cache[full_slot_key] = cached
             return cached
 
         role_label = {"assistant": "assistant", "tool": "tool result"}.get(role, "user")
@@ -124,15 +138,36 @@ class VisionMessagePrepMixin:
         if is_data_url:
             vision_source, cleanup_path = self._materialize_data_url_for_vision(vision_source)
 
+        description = ""
         try:
             from tools.vision_tools import vision_analyze_tool
 
-            result_json = asyncio.run(vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt))
-            result = json.loads(result_json) if isinstance(result_json, str) else {}
-            description = ((result.get("analysis") or "").strip()
-                           if result.get("success") is not False and not result.get("error") else "")
-        except Exception:
-            description = ""
+            def _run_once() -> str:
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    return asyncio.run(vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt))
+                # 已处于运行中事件循环内时，复制当前 ContextVar（含账号 HERMES_HOME 与密钥作用域）后在独立线程执行，避免串号或丢失隔离上下文。
+                from concurrent.futures import ThreadPoolExecutor
+
+                caller_ctx = contextvars.copy_context()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(
+                        caller_ctx.run,
+                        lambda: asyncio.run(vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)),
+                    ).result()
+
+            # 首次识图失败时仅在首发前立即重试一次；随后无论成功与否均冻结缓存，既吸收单次瞬时抖动又守住已发历史前缀字节稳定。
+            for _attempt in range(2):
+                try:
+                    result_json = _run_once()
+                    result = json.loads(result_json) if isinstance(result_json, str) else {}
+                    description = ((result.get("analysis") or "").strip()
+                                   if result.get("success") is not False and not result.get("error") else "")
+                except Exception:
+                    description = ""
+                if description:
+                    break
         finally:
             if cleanup_path and cleanup_path.exists():
                 try:
@@ -153,18 +188,22 @@ class VisionMessagePrepMixin:
         if vision_source and not is_data_url and has_vision_tool:
             note += f"\n[If you need a closer look, use vision_analyze with image_url: {vision_source}]"
 
-        self._anthropic_image_fallback_cache[cache_key] = note
+        # 仅成功的视觉描述进入跨位置内容缓存；历史位置投影无论成败均冻结，新消息重发同图可重新识图。
+        if description:
+            self._anthropic_image_fallback_cache[cache_key] = note
+        if full_slot_key is not None:
+            slot_cache[full_slot_key] = note
         return note
 
     def _model_supports_vision(self) -> bool:
         """True if the active provider+model reports native vision (config override
         > models.dev; see ``image_routing._supports_vision_override``)."""
         try:
-            from hermes_cli.config import load_config
+            from hermes_cli.config import load_config_readonly
             from agent.image_routing import _lookup_supports_vision
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
-            return _lookup_supports_vision(provider, model, load_config()) is True
+            return _lookup_supports_vision(provider, model, load_config_readonly()) is True
         except Exception:
             return False
 
@@ -181,17 +220,29 @@ class VisionMessagePrepMixin:
             pass
         return True  # default: assume compatible
 
-    def _preprocess_anthropic_content(self, content: Any, role: str) -> Any:
+    def _preprocess_anthropic_content(self, content: Any, role: str, *, msg_index: Optional[int] = None) -> Any:
         if not self._content_has_image_parts(content):
             return content
 
         suffix = "\n".join(_salvage_text_parts(content, any_dict_text=True)).strip()
         image_notes: List[str] = []
-        for part in filter(_is_image_part, content):
-            image_data = part.get("image_url", {})
-            image_url = image_data.get("url", "") if isinstance(image_data, dict) else str(image_data or "")
+        for part_idx, part in enumerate(filter(_is_image_part, content)):
+            image_url = ""
+            if part.get("type") == "image":
+                src = part.get("source")
+                if isinstance(src, dict):
+                    src_type = str(src.get("type") or "").strip().lower()
+                    if src_type == "url" and isinstance(src.get("url"), str):
+                        image_url = src["url"].strip()
+                    elif src_type == "base64" and isinstance(src.get("data"), str) and src["data"]:
+                        media_type = str(src.get("media_type") or "image/png").strip() or "image/png"
+                        image_url = f"data:{media_type};base64,{src['data']}"
+            if not image_url:
+                image_data = part.get("image_url", {})
+                image_url = image_data.get("url", "") if isinstance(image_data, dict) else str(image_data or "")
+            slot_key = (msg_index, part_idx) if msg_index is not None else None
             image_notes.append(
-                self._describe_image_for_anthropic_fallback(image_url, role, context_text=suffix) if image_url
+                self._describe_image_for_anthropic_fallback(image_url, role, context_text=suffix, slot_key=slot_key) if image_url
                 else "[An image was attached but no image source was available.]"
             )
         # Text parts and unknown dict types both contribute their ``text``.
@@ -220,10 +271,10 @@ class VisionMessagePrepMixin:
             return api_messages
 
         transformed = copy.deepcopy(api_messages)
-        for msg in transformed:
+        for msg_idx, msg in enumerate(transformed):
             if isinstance(msg, dict):
                 msg["content"] = self._preprocess_anthropic_content(
-                    msg.get("content"), str(msg.get("role", "user") or "user")
+                    msg.get("content"), str(msg.get("role", "user") or "user"), msg_index=msg_idx
                 )
         return transformed
 
@@ -279,7 +330,9 @@ class VisionMessagePrepMixin:
         )
         return summary
 
-    _try_shrink_image_parts_in_messages = _forward_static("agent.conversation_compression", "try_shrink_image_parts_in_messages")
+    _try_shrink_image_parts_in_messages = _forward_static(
+        "agent.conversation_compression_image_shrink", "try_shrink_image_parts_in_messages"
+    )
 
     def _try_strip_image_parts_from_tool_messages(
         self, api_messages: list, *, remember_model: bool = True

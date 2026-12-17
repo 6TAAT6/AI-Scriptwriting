@@ -91,6 +91,10 @@ def run_preflight_compression(
         and v.compression_attempts < max_compression_attempts
     )
     if _eligible:
+        # 通知压缩器当前消息条数，新回合落盘后自动解除旧的结构性空转退避。
+        _note_msg_count = getattr(compressor, "note_message_count", None)
+        if callable(_note_msg_count):
+            _note_msg_count(len(v.messages))
         # Aux clamp must land before the first compaction fires on the main-window threshold (#114707).
         ensure_compression_feasibility_checked(agent, request_pressure_tokens)
     if (
@@ -295,6 +299,9 @@ def compress_after_tool_results(
         )
 
     if agent.compression_enabled and compression_attempts < max_compression_attempts:
+        _note_msg_count = getattr(_compressor, "note_message_count", None)
+        if callable(_note_msg_count):
+            _note_msg_count(len(messages))
         ensure_compression_feasibility_checked(agent, _real_tokens)
     if (
         agent.compression_enabled

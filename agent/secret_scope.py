@@ -12,13 +12,14 @@ falling back to ``os.environ``. Design: ``website/docs/developer-guide/multiplex
 from __future__ import annotations
 
 import codecs
+import contextlib
 import os
 import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Dict, Mapping, NamedTuple, Optional, Tuple
+from typing import Dict, Iterator, Mapping, NamedTuple, Optional, Tuple
 
 from utils import file_signature
 
@@ -310,10 +311,34 @@ def _parse_env_value(raw_value: str) -> str:
 _ENV_FILE_CACHE: "OrderedDict[str, Tuple[tuple, Dict[str, str]]]" = OrderedDict()
 _ENV_FILE_CACHE_LOCK = threading.Lock()
 _ENV_FILE_CACHE_MAX = 64  # one entry per profile home in practice
+# 单次批量探测上下文内的 .env 快照缓存，避免多供应商轮询时重复 open/fstat 同一文件；
+# 仅在显式进入 batch_env_file_reads() 时生效，单次独立读取保持原有 close-to-open 语义。
+_BATCH_ENV_FILE_READS: ContextVar[Optional[Dict[str, Dict[str, str]]]] = ContextVar(
+    "_BATCH_ENV_FILE_READS", default=None
+)
+
+
+@contextlib.contextmanager
+def batch_env_file_reads() -> Iterator[None]:
+    """在单次批量读取作用域内复用同一路径的 .env 解析结果，退出作用域即自动释放。"""
+    if _BATCH_ENV_FILE_READS.get() is not None:
+        yield
+        return
+    token = _BATCH_ENV_FILE_READS.set({})
+    try:
+        yield
+    finally:
+        _BATCH_ENV_FILE_READS.reset(token)
 
 
 def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
     """Drop one path from the ``load_env_file()`` memo, or all of them."""
+    batch = _BATCH_ENV_FILE_READS.get()
+    if batch is not None:
+        if env_path is None:
+            batch.clear()
+        else:
+            batch.pop(str(env_path), None)
     with _ENV_FILE_CACHE_LOCK:
         if env_path is None:
             _ENV_FILE_CACHE.clear()
@@ -361,6 +386,9 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
     external secrets over it).
     """
     key = str(env_path)
+    batch = _BATCH_ENV_FILE_READS.get()
+    if batch is not None and key in batch:
+        return dict(batch[key])
     try:
         with open(env_path, "rb") as handle:
             fingerprint = file_signature(os.fstat(handle.fileno()))
@@ -368,6 +396,8 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
                 cached = _ENV_FILE_CACHE.get(key)
                 if cached is not None and cached[0] == fingerprint:
                     _ENV_FILE_CACHE.move_to_end(key)
+                    if batch is not None:
+                        batch[key] = dict(cached[1])
                     return dict(cached[1])
             raw = handle.read()
             # Same descriptor: a rewrite that landed between the fstat and the read is parsed but not
@@ -376,6 +406,8 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
     except OSError:
         # Gone or unreadable: drop any entry so a stale map cannot outlive the file.
         invalidate_env_file_cache(env_path)
+        if batch is not None:
+            batch[key] = {}
         return {}
 
     secrets = _parse_env_text(_decode_env_bytes(raw))
@@ -385,6 +417,8 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
             _ENV_FILE_CACHE.move_to_end(key)
             while len(_ENV_FILE_CACHE) > _ENV_FILE_CACHE_MAX:
                 _ENV_FILE_CACHE.popitem(last=False)
+    if batch is not None:
+        batch[key] = dict(secrets)
     return secrets
 
 

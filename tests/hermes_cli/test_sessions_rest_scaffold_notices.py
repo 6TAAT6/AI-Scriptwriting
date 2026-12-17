@@ -119,3 +119,93 @@ def test_rest_projection_keeps_steer_row_without_marker_as_is():
     assert len(projected) == 1
     assert "display_content" not in projected[0]
     assert projected[0]["content"] == "plain legacy text"
+
+
+def test_rest_projection_unwraps_merged_model_switch_user_turn_without_hiding():
+    """基于真实 _merge_consecutive_users 分段边界验证全方向混合合并、尾部引用保留、纯标记隐藏与 CRLF 兼容。"""
+    from agent.agent_runtime_helpers import _merge_consecutive_users
+    from hermes_state_common import _shape_preview
+
+    switch_full = (
+        "[System: The active model for this chat has changed to gemini-4-hydrogen via provider studio-model-secret. "
+        "From this point forward, use this runtime metadata when answering questions about what model/provider is active.]"
+    )
+    switch_short = "[System: The active model for this chat has changed to gpt-6.1-sol.]"
+    recovery_scaffold = (
+        "[System: Your previous tool call (terminal) was too large and the stream timed out before it could be delivered.]"
+    )
+    studio_a = (
+        "【本轮语言偏好】\n仅中文\n"
+        "【本轮创作能力】\n{\"agent\":\"gm3-1\",\"skills\":[]}\n"
+        "【本轮能力操作】\n[{\"id\":\"gm3-1\",\"action\":\"enable\"}]\n\n"
+        "【用户本轮消息】\n未获回复的第一句"
+    )
+    studio_b = (
+        "【本轮语言偏好】\n仅中文\n"
+        "【本轮创作能力】\n{\"agent\":\"novel-1-0\",\"skills\":[]}\n"
+        "【本轮能力操作】\n[{\"id\":\"novel-1-0\",\"action\":\"enable\"}]\n\n"
+        "【用户本轮消息】\n把第41—60章章纲保存成文件。"
+    )
+    incomplete_b = "【本轮语言偏好】\n仅中文\n【本轮能力操作】\n[{\"id\":\"novel-1-0\",\"action\":\"enable\"}]"
+    tail_quote = (
+        "【本轮语言偏好】\n仅中文\n【本轮能力操作】\n[]\n\n"
+        "【用户本轮消息】\n请帮我看末尾这行：\n\n[System: The active model for this chat has changed to quoted-tail.]"
+    )
+
+    def _merged_row(row_id: int, *rows):
+        merged, _ = _merge_consecutive_users([dict(r) for r in rows])
+        assert len(merged) == 1
+        row = dict(merged[0])
+        row["id"] = row_id
+        row["timestamp"] = float(row_id)
+        return row
+
+    sw_row = {"role": "user", "display_kind": "model_switch", "content": switch_full}
+    scaffold_row = {"role": "user", "content": recovery_scaffold}
+
+    rows = [
+        _merged_row(41, sw_row, {"role": "user", "content": studio_b}),
+        _merged_row(42, {"role": "user", "content": studio_a}, sw_row, {"role": "user", "content": "普通补充 B"}),
+        _merged_row(43, {"role": "user", "content": studio_a}, sw_row, {"role": "user", "content": incomplete_b}),
+        _merged_row(44, {"role": "user", "content": "普通开场 A"}, sw_row, {"role": "user", "content": studio_b}),
+        _merged_row(45, sw_row, {"role": "user", "content": tail_quote}),
+        _merged_row(46, sw_row, scaffold_row, {"role": "user", "content": studio_b.replace("\n", "\r\n")}),
+        _merged_row(47, {"role": "user", "content": studio_a}, sw_row),
+        _merged_row(48, sw_row, scaffold_row),
+        {"role": "user", "id": 49, "content": switch_full, "display_kind": "model_switch", "timestamp": 49.0},
+        # 历史库尚无分段元数据的行首模型切换旧行
+        {"role": "user", "id": 50, "content": f"{switch_short}\r\n\r\n{tail_quote}", "timestamp": 50.0},
+        # 未合并普通单条消息引用
+        {"role": "user", "id": 51, "content": tail_quote, "timestamp": 51.0},
+    ]
+
+    projected = _project_for_display(rows)
+    by_id = {row["id"]: row for row in projected}
+
+    assert len(projected) == len(rows)
+    assert by_id[41].get("display_kind") is None
+    assert by_id[41]["display_content"] == studio_b
+    assert "display_segments" not in by_id[41]
+    assert "display_metadata" not in by_id[41]
+    assert "display_content" not in rows[0]
+
+    # 混合方向均按真实分段输出 display_segments，绝不透出模型或供应商标识。
+    assert by_id[42]["display_segments"] == [studio_a, "普通补充 B"]
+    assert by_id[43]["display_segments"] == [studio_a, incomplete_b]
+    assert by_id[44]["display_segments"] == ["普通开场 A", studio_b]
+    assert by_id[45]["display_content"] == tail_quote
+    assert "quoted-tail" in by_id[45]["display_content"]
+    assert by_id[46]["display_content"] == studio_b.replace("\n", "\r\n")
+    assert by_id[47]["display_content"] == studio_a
+    assert by_id[48]["display_kind"] == "hidden"
+    assert by_id[49]["display_kind"] == "model_switch"
+    assert by_id[50]["display_content"] == tail_quote
+    assert "display_content" not in by_id[51]
+
+    for rid in (41, 42, 43, 44, 45, 46, 47, 50):
+        assert "studio-model-secret" not in by_id[rid]["display_content"]
+        assert "gemini-4-hydrogen" not in by_id[rid]["display_content"]
+        assert "merged_user_segments" not in str(by_id[rid].get("display_metadata") or "")
+
+    assert _shape_preview(switch_full[:95]) == ""
+    assert _shape_preview(f"{switch_short}\n\n真实首条消息") == "真实首条消息"

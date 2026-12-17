@@ -207,10 +207,16 @@ def strip_anthropic_cache_control(api_messages: List[Dict[str, Any]]) -> List[Di
 
 def strip_anthropic_tool_cache_control(tools: List[Dict[str, Any]] | None) -> List[Dict[str, Any]]:
     """Return copied tools without request-local Anthropic cache markers."""
-    cleaned = copy.deepcopy(tools or [])
-    for tool in cleaned:
+    # 工具定义仅在顶层挂载 cache_control；按浅拷贝剥离顶层键，免去每轮深拷贝 50+ 工具 schema 的开销。
+    cleaned: List[Dict[str, Any]] = []
+    for tool in (tools or ()):
         if isinstance(tool, dict):
-            tool.pop("cache_control", None)
+            if "cache_control" in tool:
+                cleaned.append({k: v for k, v in tool.items() if k != "cache_control"})
+            else:
+                cleaned.append(dict(tool))
+        else:
+            cleaned.append(tool)
     return cleaned
 
 
@@ -267,7 +273,7 @@ def build_prompt_cache_plan(
     messages = list(api_messages or [])
     for i, msg in enumerate(messages):
         if isinstance(msg, dict) and (
-            "cache_control" in msg or isinstance(msg.get("content"), list)
+            "cache_control" in msg or _has_part_marker(msg.get("content"))
         ):
             messages[i] = strip_anthropic_cache_control([dict(msg)])[0]
     planned_tools = strip_anthropic_tool_cache_control(tools)

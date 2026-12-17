@@ -966,6 +966,7 @@ def _config(home, inference):
         "delegation": {"max_spawn_depth": 1, "max_concurrent_children": 2,
                        "orchestrator_enabled": False, "subagent_auto_approve": False,
                        "inherit_mcp_toolsets": False, "worktree_isolation": False,
+                       "prefix_stagger_seconds": 8.0,
                        "fallback_providers": []},
         "terminal": {"backend": "local", "cwd": str(home / "workspace")},
         "database": dict(_WORKER_DATABASE),
@@ -1094,10 +1095,15 @@ def provision(name: str, inference=None, workers_root=None) -> dict:
                 raise ValueError("创作能力文件缺失或不可信")
             target = staging / "plugins" / "jubao-drama" / relative
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            source_stat = source.lstat()
             shutil.copyfile(source, target)
             target.chmod(0o600)
-        shutil.copyfile(_PLUGIN_SOURCE / "SOUL.md", staging / "SOUL.md")
+            os.utime(target, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        soul_source = _PLUGIN_SOURCE / "SOUL.md"
+        soul_stat = soul_source.lstat()
+        shutil.copyfile(soul_source, staging / "SOUL.md")
         (staging / "SOUL.md").chmod(0o600)
+        os.utime(staging / "SOUL.md", ns=(soul_stat.st_atime_ns, soul_stat.st_mtime_ns))
         from hermes_cli.profiles import NO_BUNDLED_SKILLS_MARKER
         (staging / NO_BUNDLED_SKILLS_MARKER).write_text("创作账号不启用通用技能。\n", encoding="utf-8")
         os.rename(staging, home)
@@ -1159,9 +1165,30 @@ def _relative_directory_fd(base_fd, relative_dir: Path):
         os.close(descriptor)
 
 
+# 进程内受控源文件字节缓存：避免多员工同步重复读同一源文件，目标文件始终逐字节实读核验。
+_CAPABILITY_SOURCE_CACHE: dict[str, tuple[tuple[int, int, int, int, int], bytes]] = {}
+
+
+def _read_capability_source(source: Path) -> bytes:
+    st = source.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("创作能力文件缺失或不可信")
+    sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    key = str(source)
+    cached = _CAPABILITY_SOURCE_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    data = source.read_bytes()
+    after = source.lstat()
+    after_sig = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    if after_sig == sig:
+        _CAPABILITY_SOURCE_CACHE[key] = (sig, data)
+    return data
+
+
 def _capability_matches_in_dir(directory, filename: str, source: Path) -> bool:
-    """在已验证父目录描述符内校验目标文件权限、独立性与字节内容。"""
-    source_stat = source.lstat()
+    """在已验证父目录描述符内校验目标文件权限、独立性与完整字节内容（绝不凭 mtime 跳过字节比对）。"""
+    expected = _read_capability_source(source)
     try:
         identity = _file_identity(directory, filename)
         descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -1170,10 +1197,9 @@ def _capability_matches_in_dir(directory, filename: str, source: Path) -> bool:
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or (info.st_dev, info.st_ino) != identity):
                 raise ValueError("创作能力文件已经变化，无法同步")
-            if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != source_stat.st_size:
+            if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != len(expected):
                 matches = False
             else:
-                expected = source.read_bytes()
                 matches = handle.read(len(expected) + 1) == expected
         if _file_identity(directory, filename) != identity:
             raise ValueError("创作能力文件已经变化，无法同步")

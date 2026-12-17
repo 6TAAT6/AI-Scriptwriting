@@ -61,16 +61,23 @@ def configure_app(app, router, token):
     app.add_middleware(ServiceBoundary, token=token)
 
 
-def _start_background_prewarm():
-    """在服务进入监听时异步预热多语言词典与智能体主模块，缩短首次打开会话与首次发送消息耗时。"""
+def _start_background_prewarm(*, delay_seconds: float = 0.0, include_openai: bool = False):
+    """在服务进入监听时异步预热多语言词典、模型客户端与智能体主模块，缩短首次打开会话与首次发送消息耗时。"""
     import threading
+    import time
 
     def _warm():
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
         try:
+            import importlib
+            if include_openai:
+                # 标题与主任务会并发首次访问 SDK；在首屏轻请求后顺序预导入资源模块，避免循环导入锁冲突与首屏 GIL 竞争。
+                for module in ("openai.resources.chat.completions", "openai.resources.responses.responses"):
+                    importlib.import_module(module)
             from agent.i18n import _load_catalog
             _load_catalog("en")
             _load_catalog("zh")
-            import importlib
             importlib.import_module("run_agent")
         except Exception:
             pass
@@ -88,13 +95,13 @@ def main():
         cjk_so = Path(sys.prefix) / "lib" / "libfts5_cjk.so"
         if cjk_so.is_file():
             os.environ["HERMES_FTS5_CJK_SO"] = str(cjk_so)
-    # 标题与主任务会并发首次访问 SDK；先在启动线程完成资源模块导入，避免循环导入锁冲突。
-    import importlib
-    for module in ("openai.resources.chat.completions", "openai.resources.responses.responses"):
-        importlib.import_module(module)
     os.environ["HERMES_SERVE_HEADLESS"] = "1"
     if "--worker-fd" in sys.argv:
         return worker(token)
+    # 主服务启动线程先完成 SDK 资源模块导入，避免标题与主任务并发首次访问时的循环导入锁冲突。
+    import importlib
+    for module in ("openai.resources.chat.completions", "openai.resources.responses.responses"):
+        importlib.import_module(module)
     from hermes_cli.web_server import app
     from hermes_cli.main import main as run
     from model_settings import router as model_settings_router
@@ -156,7 +163,8 @@ def worker(token):
     app.include_router(creative_memory_router)
     app.router.routes[:] = app.router.routes[original_routes:] + app.router.routes[:original_routes]
     install_exit_flush_signal_handlers()
-    _start_background_prewarm()
+    # 员工容器监听端口后延迟 0.5 秒再后台预热重模块，让首屏健康检查、WS 握手与对话列表零 GIL 竞争秒返。
+    _start_background_prewarm(delay_seconds=0.5, include_openai=True)
     config = uvicorn.Config(app, host="127.0.0.1", port=options.port, fd=options.worker_fd,
                            log_level="warning", access_log=False, proxy_headers=False,
                            ws_ping_interval=None, ws_max_size=32_000_000, timeout_graceful_shutdown=3)

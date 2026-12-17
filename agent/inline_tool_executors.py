@@ -282,7 +282,15 @@ _RAW_INLINE_TOOL_EXECUTORS: Dict[str, InlineToolExecutor] = {
 
 def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
     def _exec(agent, args: dict, ctx: InlineToolContext) -> Any:
-        return executor(agent, coerce_tool_args(name, args), ctx)
+        from tools.arg_validation import call_with_arg_checks
+        from tools.registry import registry
+
+        coerced = coerce_tool_args(name, args)
+        return call_with_arg_checks(
+            registry.get_entry(name),
+            coerced,
+            lambda checked_args: executor(agent, checked_args, ctx),
+        )
     return _exec
 
 

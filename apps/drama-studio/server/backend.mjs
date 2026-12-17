@@ -82,6 +82,12 @@ export class StudioBackend {
   isRuntimeBusy(state) {
     return Boolean(state && (state.running || state.submitting || state.selectingImage || state.switchingModel))
   }
+  isRuntimeConfirmedBusy(state) {
+    if (!state) return false
+    const confirmedRun = (state.running || state.submitting) && !state.submissionUnknown
+    const confirmedSwitch = state.switchingModel && !state.switchingModelUnknown
+    return Boolean(confirmedRun || confirmedSwitch || state.selectingImage)
+  }
   hasRunningTurnForProfile(profile) {
     if (!profile) return false
     for (const [runtimeId, ownerProfile] of this.runtimeProfiles) {
@@ -89,6 +95,60 @@ export class StudioBackend {
       if (this.isRuntimeBusy(this.runtimeStates.get(runtimeId))) return true
     }
     return false
+  }
+  /** 空闲回收前置检查：已确认运行中/切模/选图时直接跳过探针；仅剩断连未知态时允许进入原生只读空闲探针核实。 */
+  hasConfirmedBusyTurnForProfile(profile) {
+    if (!profile) return false
+    for (const [runtimeId, ownerProfile] of this.runtimeProfiles) {
+      if (ownerProfile !== profile) continue
+      if (this.isRuntimeConfirmedBusy(this.runtimeStates.get(runtimeId))) return true
+    }
+    return false
+  }
+  snapshotUnknownStatesForProfile(profile) {
+    const snap = new Map()
+    if (!profile) return snap
+    for (const [runtimeId, ownerProfile] of this.runtimeProfiles) {
+      if (ownerProfile !== profile) continue
+      const state = this.runtimeStates.get(runtimeId)
+      if (state && (state.submissionUnknown || state.switchingModelUnknown)) {
+        snap.set(runtimeId, {
+          turnRevision: state.turnRevision,
+          activeSubmitCall: state.activeSubmitCall ?? null,
+          activeModelSwitchCall: state.activeModelSwitchCall ?? null
+        })
+      }
+    }
+    return snap
+  }
+  /** 仅在原生只读探针确认该 profile 全部会话 idle 且无活跃委派后，按同代次/同请求句柄安全解除未知挂起态。 */
+  reconcileIdleUnknownStatesForProfile(profile, snapshot) {
+    if (!profile || !(snapshot instanceof Map) || !snapshot.size) return 0
+    let cleared = 0
+    for (const [runtimeId, expected] of snapshot) {
+      if (this.runtimeProfiles.get(runtimeId) !== profile) continue
+      const state = this.runtimeStates.get(runtimeId)
+      if (!state) continue
+      if (state.submissionUnknown
+        && state.turnRevision === expected.turnRevision
+        && (state.activeSubmitCall ?? null) === expected.activeSubmitCall) {
+        state.running = false
+        state.submitting = false
+        state.submissionAccepted = false
+        state.submissionUnknown = false
+        state.activeSubmitCall = null
+        state.turnRevision = (state.turnRevision || 0) + 1
+        cleared++
+      }
+      if (state.switchingModelUnknown
+        && (state.activeModelSwitchCall ?? null) === expected.activeModelSwitchCall) {
+        state.switchingModel = false
+        state.switchingModelUnknown = false
+        state.activeModelSwitchCall = null
+        cleared++
+      }
+    }
+    return cleared
   }
   /** 员工容器退出/撤销/空闲回收后立即清理该 profile 全部运行时句柄与状态，防止 Map 长期累积泄漏。 */
   releaseProfileRuntimes(profile) {
@@ -351,7 +411,7 @@ export class StudioBackend {
     const row = this.freshSessions.get(id)
     return Boolean(row && row.userId === user.id && row.profile === user.profile && this.runtimeOwners.get(row.runtimeId) === user.id)
   }
-  noteRequest(call) {
+  noteRequest(call, user) {
     if (call.method === 'session.resume' && this.deletingStored.has(call.params.profile + ':' + call.params.session_id)) deletionBusy()
     if (this.deletingRuntime.has(call.params?.session_id)) deletionBusy()
     const state = this.runtimeStates.get(call.params?.session_id)
@@ -359,22 +419,61 @@ export class StudioBackend {
     if (call.method === 'config.set' && call.params.key === 'model') {
       if (!state || state.running || state.submitting || state.selectingImage) fail(409, '本轮尚未结束，请完成后切换模型。')
       state.switchingModel = true
+      state.switchingModelUnknown = false
+      state.activeModelSwitchCall = call
+    }
+    if (call.method === 'config.set' && call.params.key === 'reasoning') {
+      if (!state || state.running || state.submitting || state.selectingImage) fail(409, '本轮尚未结束，请完成后调整思考强度。')
+      if (user && !supportedEfforts(this.catalogs.get(user.id), state).includes(call.params.value)) {
+        fail(400, '当前模型未声明支持这个思考档位。')
+      }
     }
     if (call.method === 'prompt.submit') {
       if (state?.running || state?.submitting || state?.selectingImage) fail(409, '本轮尚未结束，请等待完成后再发送。')
-      if (state) { state.running = true; state.submitting = true; state.submissionAccepted = false; state.turnRevision = (state.turnRevision || 0) + 1 }
+      if (state) {
+        state.running = true
+        state.submitting = true
+        state.submissionAccepted = false
+        state.submissionUnknown = false
+        state.activeSubmitCall = call
+        state.turnRevision = (state.turnRevision || 0) + 1
+      }
+    }
+  }
+  notePendingDisconnected(call) {
+    // 已写入上游但尚未收到回执时连接断开：结果未知，不得伪造失败并提前释放运行/切模锁，须按请求对象精确标记待核对。
+    const state = this.runtimeStates.get(call?.params?.session_id)
+    if (!state) return
+    if (call.method === 'prompt.submit') {
+      if (state.activeSubmitCall === call && state.submitting && !state.submissionAccepted) {
+        state.submissionUnknown = true
+      }
+    }
+    if (call.method === 'config.set' && call.params?.key === 'model') {
+      if (state.activeModelSwitchCall === call && state.switchingModel) {
+        state.switchingModelUnknown = true
+      }
     }
   }
   async prepareRequest(call, readNative, readContinuation) {
-    if (call.method !== 'prompt.submit') return
     const state = this.runtimeStates.get(call.params?.session_id)
-    if (!state?.running || !state.submissionAccepted || !state.storedSessionId) return
+    if (!state) return
+    const needsModelVerify = Boolean(
+      state.switchingModel && state.switchingModelUnknown
+      && ['prompt.submit', 'config.set', 'file.attach'].includes(call.method)
+    )
+    const needsRunVerify = Boolean(
+      state.running && (state.submissionAccepted || state.submissionUnknown) && state.storedSessionId
+      && (call.method === 'prompt.submit' || call.method === 'config.set')
+    )
+    if (!needsModelVerify && !needsRunVerify) return
     const revision = state.turnRevision
+    const switchCall = state.activeModelSwitchCall
     const result = await readNative('session.active_list')
     if (!Array.isArray(result.sessions)) fail(503, '暂时无法核对创作状态，请稍后重试。')
     const rows = result.sessions.filter(row => row.id === call.params.session_id)
     if (rows.length !== 1 || rows[0].status !== 'idle') return
-    if (rows[0].session_key !== state.storedSessionId) {
+    if (state.storedSessionId && rows[0].session_key !== state.storedSessionId) {
       if (!validSessionId(rows[0].session_key) || !readContinuation) return
       const chain = await readContinuation(state.storedSessionId)
       if (chain?.requested_session_id !== state.storedSessionId || !Array.isArray(chain.path)
@@ -386,20 +485,52 @@ export class StudioBackend {
     }
     const delegated = await readNative('delegation.status')
     if (!Array.isArray(delegated.active)) fail(503, '暂时无法核对子任务状态，请稍后重试。')
-    if (delegated.active.length || this.runtimeStates.get(call.params.session_id) !== state || state.turnRevision !== revision) return
-    // 同一上游连接上的新鲜空闲回执排在既有完成事件之后；不凭计时器解锁。
-    state.running = false; state.submitting = false; state.submissionAccepted = false
-    state.turnRevision = (state.turnRevision || 0) + 1
+    if (delegated.active.length || this.runtimeStates.get(call.params.session_id) !== state) return
+    if (needsModelVerify && state.activeModelSwitchCall === switchCall && state.switchingModelUnknown) {
+      // 必须同时确认原生模型名与供应商字段才解除未知切模锁，避免同名模型跨供应商切换时保留旧供应商。
+      const nativeModel = typeof rows[0].model === 'string' ? rows[0].model.trim() : ''
+      const nativeProvider = typeof rows[0].provider === 'string' ? rows[0].provider.trim() : ''
+      if (nativeModel && nativeProvider) {
+        if (nativeModel !== state.model || nativeProvider !== state.provider) {
+          state.model = nativeModel
+          state.provider = nativeProvider
+          delete state.modelDisplaySlot
+        }
+        state.switchingModel = false
+        state.switchingModelUnknown = false
+        state.activeModelSwitchCall = null
+      }
+    }
+    if (needsRunVerify && state.turnRevision === revision) {
+      // 同一上游连接上的新鲜空闲回执排在既有完成事件之后；不凭计时器解锁。
+      state.running = false
+      state.submitting = false
+      state.submissionAccepted = false
+      state.submissionUnknown = false
+      state.activeSubmitCall = null
+      state.turnRevision = (state.turnRevision || 0) + 1
+    }
   }
   async noteReply(call, frame, user) {
     const state = this.runtimeStates.get(call.params?.session_id)
     if (!state) return
     if (call.method === 'prompt.submit') {
+      if (state.activeSubmitCall && state.activeSubmitCall !== call) return
+      state.submissionUnknown = false
       state.submissionAccepted = !frame.error
-      if (frame.error) { state.running = false; state.submitting = false; state.turnRevision = (state.turnRevision || 0) + 1 }
+      if (frame.error) {
+        state.running = false
+        state.submitting = false
+        state.activeSubmitCall = null
+        state.turnRevision = (state.turnRevision || 0) + 1
+      }
     }
     if (call.method === 'config.set' && call.params.key === 'model') {
+      // 完整隔离过期切模回执：请求对象不匹配时整段跳过，不得改写最新模型信息或显示槽位。
+      if (state.activeModelSwitchCall && state.activeModelSwitchCall !== call) return
       state.switchingModel = false
+      state.switchingModelUnknown = false
+      state.activeModelSwitchCall = null
       if (!frame.error && frame.result?.info) Object.assign(state, frame.result.info, { modelDisplaySlot: this.requestModelSlots.get(call) })
       if (!frame.error && user && state.storedSessionId) await this.modelNames?.rememberSession(user, state.storedSessionId, state.modelDisplaySlot, state)
     }
@@ -409,8 +540,21 @@ export class StudioBackend {
     const event = frame.method === 'event' ? frame.params : null
     const state = event && this.runtimeStates.get(event.session_id)
     if (!state) return
-    if (event.type === 'message.start') { state.running = true; state.submitting = false; state.turnRevision = (state.turnRevision || 0) + 1 }
-    if (event.type === 'message.complete' || event.type === 'error') { state.running = false; state.submitting = false; state.submissionAccepted = false; state.turnRevision = (state.turnRevision || 0) + 1 }
+    if (event.type === 'message.start') {
+      state.running = true
+      state.submitting = false
+      state.submissionUnknown = false
+      state.submissionAccepted = true
+      state.turnRevision = (state.turnRevision || 0) + 1
+    }
+    if (event.type === 'message.complete' || event.type === 'error') {
+      state.running = false
+      state.submitting = false
+      state.submissionAccepted = false
+      state.submissionUnknown = false
+      state.activeSubmitCall = null
+      state.turnRevision = (state.turnRevision || 0) + 1
+    }
     if (event.type === 'session.info') {
       const info = event.payload || {}
       if (info.model && state.model && info.model !== state.model) delete state.modelDisplaySlot
@@ -508,10 +652,11 @@ export async function authorizeRpc(frame, user, backend) {
     if (!['reasoning', 'model'].includes(out.key) || out.scope !== 'session') fail(403, '只允许选择当前对话的模型和思考强度。')
     const state = backend.runtimeStates.get(out.session_id)
     if (!state) fail(409, '请重新打开对话后调整设置。')
-    if (state.running || state.submitting) fail(409, '生成中不能修改模型或思考强度，请等待本轮完成。')
-    if (state.switchingModel || state.selectingImage) fail(409, '正在更新模型选择，请稍候。')
+    // 若仅因断连处于待核对未知态，放行至 prepareRequest 先向原生核对忙闲与模型，再由 noteRequest 做最终拦截。
+    if ((state.running || state.submitting) && !state.submissionUnknown) fail(409, '生成中不能修改模型或思考强度，请等待本轮完成。')
+    if ((state.switchingModel && !state.switchingModelUnknown) || state.selectingImage) fail(409, '正在更新模型选择，请稍候。')
     if (out.key === 'model') out.value = validateModelSelection(backend, user, out.value)
-    else if (!supportedEfforts(backend.catalogs.get(user.id), state).includes(out.value)) fail(400, '当前模型未声明支持这个思考档位。')
+    else if (!state.switchingModelUnknown && !supportedEfforts(backend.catalogs.get(user.id), state).includes(out.value)) fail(400, '当前模型未声明支持这个思考档位。')
   }
   if (frame.method === 'session.create' && out.reasoning_effort !== undefined && !supportedEfforts(backend.catalogs.get(user.id), out).includes(out.reasoning_effort)) fail(400, '当前模型未声明支持这个思考档位。')
   if (frame.method === 'session.list') {

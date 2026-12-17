@@ -92,6 +92,31 @@ class TestModelSwitchMarkerDedup:
         _append_model_switch_marker(session, model="model-b", provider="p")
         assert session["history_version"] == 2  # one increment per switch
 
+    def test_second_switch_keeps_merged_marker_plus_user_turn(self) -> None:
+        # 第一次切换后的标记与真实用户消息合并后，再次切换模型不得把带用户正文的历史行删掉。
+        merged_turn = {
+            "role": "user",
+            "content": (
+                "[System: The active model for this chat has changed to model-a via provider p. "
+                "From this point forward, use this runtime metadata when answering questions about what model/provider is active.]\n\n"
+                "保留这段真实用户消息"
+            ),
+        }
+        session: dict = {
+            "session_key": "s",
+            "history": [
+                merged_turn,
+                {"role": "assistant", "content": "已收到"},
+                _make_marker_entry("model-stale"),
+            ],
+        }
+        _append_model_switch_marker(session, model="model-b", provider="p")
+        assert merged_turn in session["history"]
+        assert not _is_marker(merged_turn)
+        markers = self._markers(session)
+        assert len(markers) == 1
+        assert "model-b" in markers[0]["content"]
+
 
 def _make_marker_entry(model: str) -> dict:
     from tui_gateway.server import _MODEL_SWITCH_MARKER_PREFIX

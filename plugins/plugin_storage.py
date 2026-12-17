@@ -262,7 +262,8 @@ def plugin_data_dir(name: str) -> Path:
     every call so it follows the active profile — don't cache across profile switches."""
     from hermes_constants import get_hermes_home
     root = get_hermes_home() / "plugin-data" / _validate_name(name)
-    root.mkdir(parents=True, exist_ok=True)
+    if not os.path.isdir(root):
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 

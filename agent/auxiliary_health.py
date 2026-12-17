@@ -28,6 +28,11 @@ def _custom_health_base_url(provider: str, explicit_base_url: Optional[str] = No
         return explicit or _current_custom_base_url()
     if label.startswith("custom:") and explicit:
         return explicit
+    # 内置规范供应商（openrouter 及 PROVIDER_REGISTRY 主键）不会映射为命名自定义端点，直接跳过重复别名解析与配置扫描。
+    with contextlib.suppress(ImportError):
+        from hermes_cli.auth import PROVIDER_REGISTRY
+        if label == "openrouter" or label in PROVIDER_REGISTRY:
+            return ""
     with contextlib.suppress(ImportError):
         from hermes_cli.runtime_provider import _get_named_custom_provider, _resolves_to_custom
         if _resolves_to_custom(label):

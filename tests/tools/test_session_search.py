@@ -1534,5 +1534,90 @@ class TestOutOfScopeMessageIdGuard:
         from tools.session_search_tool import SESSION_SEARCH_SCHEMA
 
         desc = SESSION_SEARCH_SCHEMA["parameters"]["properties"]["around_message_id"]["description"]
-        assert "Global" in desc and "NOT a 1-based" in desc
+        assert "Global" in desc and "NOT a 1-based" in desc and "non-contiguous" in desc
+
+    def test_sparse_gap_inside_session_range_snaps_without_cross_session_leakage(self, db):
+        """单会话在全局递增 ID 中被其他并发会话穿插产生间隔时，区间内间隔 ID 自动吸附到本会话最近真实消息且零泄露。"""
+        db.create_session("s_novel", source="web")
+        db.set_session_title("s_novel", "夫君的尾巴对标分析")
+        n_id_1 = db.append_message("s_novel", role="user", content="第1章写作要求")
+        n_id_2 = db.append_message("s_novel", role="assistant", content="第1章正文完成")
+
+        # 并发另一会话在中间插入多条含敏感内容的消息，形成全局 ID 间隔
+        db.create_session("s_interleaved_secret", source="web")
+        db.set_session_title("s_interleaved_secret", "绝密财务会议")
+        gap_foreign_1 = db.append_message("s_interleaved_secret", role="user", content="绝密口令 INTERLEAVED_SECRET_777")
+        gap_foreign_2 = db.append_message("s_interleaved_secret", role="assistant", content="绝密预算 8888 万")
+        gap_deleted = db.append_message("s_interleaved_secret", role="user", content="待删除占位消息")
+        db._conn.execute("DELETE FROM messages WHERE id = ?", (gap_deleted,))
+        db._conn.commit()
+
+        # 原会话继续追加消息，使 valid_range 跨过上述间隔
+        n_id_3 = db.append_message("s_novel", role="assistant", content="第16章正文完成")
+        db.end_session("s_novel", "done")
+
+        assert n_id_1 < n_id_2 < gap_foreign_1 < gap_foreign_2 < gap_deleted < n_id_3
+
+        # 1. 传入落在间隔内的跨会话真实 ID（gap_foreign_2）vs 已删除/不存在 ID（gap_deleted）：
+        #    两者均自动吸附到本会话最近真实消息，绝不泄露 s_interleaved_secret 的任何内容或存在性
+        snap_foreign = json.loads(
+            session_search(session_id="s_novel", around_message_id=gap_foreign_2, window=2, db=db)
+        )
+        snap_deleted = json.loads(
+            session_search(session_id="s_novel", around_message_id=gap_deleted, window=2, db=db)
+        )
+
+        for res, raw_id in ((snap_foreign, gap_foreign_2), (snap_deleted, gap_deleted)):
+            assert res["success"] is True and res["mode"] == "scroll"
+            assert res["session_id"] == "s_novel"
+            assert res["snapped_from_message_id"] == raw_id
+            assert res["around_message_id"] in (n_id_2, n_id_3)
+            assert all(m["id"] in (n_id_1, n_id_2, n_id_3) for m in res["messages"])
+            dumped = json.dumps(res, ensure_ascii=False)
+            assert "s_interleaved_secret" not in dumped
+            assert "绝密" not in dumped
+            assert "INTERLEAVED_SECRET_777" not in dumped
+
+        # 距离 n_id_3 更近的 gap_deleted 吸附到 n_id_3；且与同距离空洞返回结构一致
+        assert snap_deleted["around_message_id"] == n_id_3
+
+        # 2. 落在区间外的 ID（< n_id_1 或 > n_id_3）仍严格拒绝并明确告知区间内不连续
+        below = json.loads(session_search(session_id="s_novel", around_message_id=n_id_1 - 1, db=db))
+        assert below["success"] is False
+        assert "不连续" in below["error"]
+        assert below["valid_message_id_range"] == [n_id_1, n_id_3]
+
+    def test_sparse_gap_in_compacted_current_session_never_snaps_to_live_context(self, db):
+        """当前活跃会话存在已压缩历史时，压缩区间内的间隔 ID 仅吸附到已压缩消息，绝不越界吸附到活跃区或摘要行。"""
+        db.create_session("s_curr", source="web")
+        c1 = db.append_message("s_curr", role="user", content="早期设定A")
+        db.create_session("s_other", source="web")
+        gap_id = db.append_message("s_other", role="user", content="外部密语 SECRET_GAP_999")
+        c2 = db.append_message("s_curr", role="assistant", content="早期设定B")
+        db.archive_and_compact(
+            "s_curr",
+            [
+                {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] 历史摘要"},
+                {"role": "assistant", "content": "当前活跃上下文消息"},
+            ],
+        )
+        live_rows = db._conn.execute(
+            "SELECT id FROM messages WHERE session_id = 's_curr' AND active = 1 ORDER BY id"
+        ).fetchall()
+        live_ids = {int(r["id"]) for r in live_rows}
+        compacted_rows = db._conn.execute(
+            "SELECT id FROM messages WHERE session_id = 's_curr' AND compacted = 1 ORDER BY id"
+        ).fetchall()
+        compacted_ids = {int(r["id"]) for r in compacted_rows}
+        assert c1 < gap_id < c2
+
+        res = json.loads(
+            session_search(session_id="s_curr", around_message_id=gap_id, window=2, db=db, current_session_id="s_curr")
+        )
+        assert res["success"] is True and res["mode"] == "scroll"
+        assert res["snapped_from_message_id"] == gap_id
+        assert res["around_message_id"] in compacted_ids
+        assert all(m["id"] in compacted_ids and m["id"] not in live_ids for m in res["messages"])
+        assert "SECRET_GAP_999" not in json.dumps(res, ensure_ascii=False)
+
 

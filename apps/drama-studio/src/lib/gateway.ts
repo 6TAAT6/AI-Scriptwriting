@@ -1,6 +1,6 @@
 import { JsonRpcGatewayClient } from '../../../shared/src/json-rpc-gateway'
 import { isStableOpen, reconnectBackoffDelayMs } from '../../../shared/src/reconnect-backoff'
-import type { RpcMethods, TranscriptMessage } from '../../../shared/src/gateway-contract.generated'
+import type { RpcMethods, SessionListRow, TranscriptMessage } from '../../../shared/src/gateway-contract.generated'
 import { historyProject, historySources, mergeProjectArtifacts, projectFromResult, spilloverPath, type ProjectSummary, type SessionMaterials } from './creative'
 import { clearPreloadedBootstrap, consumePreloadedBootstrap, refreshCsrfToken, studioRequestWithMeta } from '../accounts/api'
 import { purgeAccountCaches } from './cache-lifecycle'
@@ -22,6 +22,8 @@ export interface MaterialsRequestOptions {
 
 export interface MaterialsResponse extends SessionMaterials {
   rawDocuments?: unknown
+  /** 来自 /session-documents 独立接口的完整项目快照（与仅含最近一次工具回执的 historyProject 区分）。 */
+  documentsProject?: ProjectSummary | null
   latestRowId?: number | null
   dataVersion?: string | number | null
   messagesEtag?: string | null
@@ -155,6 +157,24 @@ export class StudioGateway extends JsonRpcGatewayClient {
     return this.request(method, params as Record<string, unknown>)
   }
 
+  /** 员工容器冷启动期间经边缘只读快照预拉本人第 1 页对话列表；容器已就绪或失败时返回 null 交回 WS session.list。 */
+  async prefetchSessions(limit = 100, offset = 0): Promise<SessionListRow[] | null> {
+    const epoch = this.startEpoch
+    try {
+      const safeLimit = Math.min(Math.max(limit, 1), 100)
+      const safeOffset = Math.max(offset, 0)
+      const result = await studioRequestWithMeta<{ sessions?: SessionListRow[]; fallback?: boolean }>(
+        `/sessions?limit=${safeLimit}&offset=${safeOffset}`,
+        'GET'
+      )
+      if (epoch !== this.startEpoch) return null
+      if (!result.data || result.data.fallback || !Array.isArray(result.data.sessions)) return null
+      return result.data.sessions
+    } catch {
+      return null
+    }
+  }
+
   private async fetchSessionDocuments(
     storedId: string,
     epoch: number,
@@ -219,6 +239,7 @@ export class StudioGateway extends JsonRpcGatewayClient {
       const docs = await this.fetchSessionDocuments(storedId, epoch, options)
       return {
         project: docs.project,
+        documentsProject: docs.project,
         sources: [],
         rawDocuments: docs.rawDocuments,
         documentsRevision: docs.revision,
@@ -248,6 +269,7 @@ export class StudioGateway extends JsonRpcGatewayClient {
     return {
       ...history,
       project: mergeProjectArtifacts(preferred, preferred === workflow ? documents : workflow),
+      documentsProject: documents,
       rawDocuments: docs.rawDocuments,
       documentsRevision: docs.revision,
       documentsEtag: docs.etag,

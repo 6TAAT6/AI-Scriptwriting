@@ -1968,6 +1968,46 @@ def _select_context_engine(_agent_cfg):
     return _selected_engine
 
 
+def _can_agent_read_pruned_archives(agent: Any) -> bool:
+    """实时校验当前会话是否对模型开放 read_file 且允许读取本 profile 的 cache/pruned/ 归档。
+
+    受限员工账号、隐藏文件工具的创作会话或任一插件中间件拒绝读取时均返回 False，
+    防止向模型暴露不可读的内部绝对路径。
+    """
+    try:
+        valid_tools = getattr(agent, "valid_tool_names", None) or ()
+        if "read_file" not in valid_tools:
+            return False
+        from hermes_cli.middleware import apply_llm_request_middleware, run_tool_execution_middleware
+        from hermes_constants import get_hermes_home
+
+        sid = getattr(agent, "session_id", "") or ""
+        plat = getattr(agent, "platform", "") or ""
+        probe_req = {
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+        }
+        req_res = apply_llm_request_middleware(probe_req, session_id=sid, platform=plat)
+        effective_tools = (req_res.payload or {}).get("tools") if isinstance(req_res.payload, dict) else ()
+        if not any(
+            (t.get("name") or (t.get("function") or {}).get("name")) == "read_file"
+            for t in (effective_tools or ())
+            if isinstance(t, dict)
+        ):
+            return False
+        probe_path = str(get_hermes_home() / "cache" / "pruned" / "_probe.txt")
+        sentinel = object()
+        exec_res = run_tool_execution_middleware(
+            "read_file",
+            {"path": probe_path},
+            lambda _args: sentinel,
+            session_id=sid,
+            platform=plat,
+        )
+        return exec_res is sentinel
+    except Exception:
+        return False
+
+
 def _compressor_max_tokens(agent):
     """``agent.max_tokens``, or the native-Gemini adapter default when unset: generateContent
     still sends maxOutputTokens=65,535 and the threshold is pct×(window − max_tokens), so
@@ -2027,6 +2067,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
             custom_providers=_custom_providers,
+            can_archive_pruned_output=lambda: _can_agent_read_pruned_archives(agent),
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

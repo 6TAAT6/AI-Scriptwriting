@@ -32,13 +32,18 @@ class _Reply(NamedTuple):
 _LATEST: dict[tuple[str, str], _Reply] = {}
 # 同会话最近一条已流式展示给用户但尚未成功保存的稿件正文（仅在有效正文时写入，真实入库后立刻清空）。
 _UNSAVED_REPLY: dict[tuple[str, str], _Reply] = {}
-# 记录每次响应是否输出了非空文本（不会被同响应第一次消费 _LATEST 清掉，防同响应并发二次保存误触发空回复回退）。
-_RESPONSE_HAS_TEXT: dict[tuple[str, str], tuple[str, str, bool]] = {}
+# 记录每次响应是否输出了非空文本以及是否正常完成（绝不把截断/异常空响应误判成正常空响应）。
+_RESPONSE_HAS_TEXT: dict[tuple[str, str], tuple[str, str, bool, bool]] = {}
+# 同轮历史原稿复用的原子占用与已消费集合：防止并发双写、同轮二次重存或 content/from_reply 双路径重复生成稿件。
+_HISTORICAL_INFLIGHT: set[tuple[str, str, str, str, str]] = set()
+_HISTORICAL_CONSUMED: dict[tuple[str, str, str, str, str], bool] = {}
 # 正在执行工具调用的活动会话引用计数，避免其文本证据被其他会话逐出。
 _ACTIVE_EVIDENCE: dict[tuple[str, str], int] = {}
 # fail-closed 请求生命周期令牌：仅在一次非截断的 post_api_request 正常落位时授予，下一次 pre_api_request 消费；
 # 若中间发生工具截断重试/长度重试跳过 post_api_request（即便被大量并发会话冲刷），令牌缺失即立即作废旧待承接稿与核验稿。
 _CLEAN_AFTER_REQUEST: dict[tuple[str, str], str] = {}
+# 记录当前尚未结束的 pre_api_request 标识，保证同一 api_request_id 的瞬时网络重试幂等，不会二次消费令牌并误删待保存稿。
+_ACTIVE_PRE_API_REQ: dict[tuple[str, str], str] = {}
 _USED: dict[tuple[str, str], str] = {}  # 工具执行后钩子拿到的是原始参数，用这里取实际保存的正文
 _USED_TURN: dict[tuple[str, str], str] = {}  # _USED 所属轮次：OA6.1 提交只沿用本轮刚保存的正文
 _NAMES: dict[tuple[str, str], str] = {}  # 本会话上一次从回复保存的稿件名称，局部返修合并后沿用
@@ -80,7 +85,7 @@ _NAMED_EP_CODE = re.compile(r"(?i)\bEP\s*(\d{1,4})(?:\s*[—–\-~]\s*(?:EP\s*)?
 _CANDIDATE_HEADING_UNIT = re.compile(
     r"(?m)^[\t ]*(?:(?:[-+*]|\d+[.)、])\s+)?[\t >*+\-#【]*(?:《[^》\n]+》[ \t]*)?(?:"
     r"第[ \t]*([0-9]{1,4}|[〇零一二三四五六七八九十百千两]{1,8})[ \t]*([集章回])"
-    r"(?:(?:分集大纲|大纲|细纲|正文|剧本|梗概)(?=[ \t*#：:·—\-（(《【】]|$)|(?=[ \t*#：:·—\-（(《【】]|$))"
+    r"(?:(?:分集大纲|分章大纲|大纲|章纲|细纲|卷纲|总纲|提纲|集纲|正文|剧本|梗概)(?=[ \t*#：:·—\-（(《【】]|$)|(?=[ \t*#：:·—\-（(《【】]|$))"
     r"|(?:EP|Ep|ep)[ \t]*(\d{1,4})(?=[ \t*#：:·—\-（(《【】]|$))"
     r"([^\n]*)$"
 )
@@ -329,20 +334,79 @@ def _protected_cache_keys() -> set[tuple[str, str]]:
     return set(_ACTIVE_EVIDENCE) | set(_UNSAVED_REPLY) | set(_CHECKED)
 
 
-def pre_api_request(*, session_id="", api_request_id="", turn_id="", conversation_history=None, **_kwargs):
-    """消费上一跳正常完成令牌；若上一跳因截断/工具截断重试/过滤跳过 post_api_request（令牌缺失）或尾部处于截断恢复态，立即作废旧待承接正文与核验稿。"""
+def _lineage_keys(session_id: str) -> list[tuple[str, str]]:
+    """按当前会话到祖先的顺序生成缓存键，使上下文压缩轮换 session_id 后不丢失待承接正文与核验稿。"""
+    home = hermes_home_key()
+    direct = (home, session_id)
+    if not session_id:
+        return [direct]
+    try:
+        from .creative_scope import lineage
+        chain = lineage(session_id)
+    except Exception:
+        return [direct]
+    if len(chain) <= 1:
+        return [direct]
+    keys = [direct]
+    for ancestor in reversed(chain[:-1]):
+        if ancestor and ancestor != session_id:
+            keys.append((home, ancestor))
+    return keys
+
+
+def _get_in_lineage(store: dict, session_id: str, *, pop: bool = False):
+    """在 _LOCK 保护下先查当前 session_id，未命中时再沿压缩祖先链查找。"""
+    home = hermes_home_key()
+    direct = (home, session_id)
+    if direct in store:
+        return store.pop(direct) if pop else store[direct]
+    for k in _lineage_keys(session_id)[1:]:
+        if k in store:
+            return store.pop(k) if pop else store[k]
+    return None
+
+
+def pre_api_request(
+    *, session_id="", api_request_id="", turn_id="", conversation_history=None,
+    truncated_tool_call_retries=0, **_kwargs,
+):
+    """消费上一跳正常完成令牌；区分纯传输重试与工具参数截断重试，截断重试或令牌缺失时立即作废旧待承接正文与核验稿。"""
     if not session_id:
         return
     key = (hermes_home_key(), session_id)
+    req_str = str(api_request_id or "")
+    try:
+        trunc_retry = int(truncated_tool_call_retries or 0)
+    except (TypeError, ValueError):
+        trunc_retry = 0
     truncated_tail = _history_shows_truncation_recovery(conversation_history)
+    lkeys = _lineage_keys(session_id)
     with _LOCK:
+        prev = _ACTIVE_PRE_API_REQ.get(key)
+        # 仅在同一 api_request_id 且工具截断重试计数未增加时视为纯传输重试（幂等）；
+        # 若同请求因工具参数截断进入重试（trunc_retry 增加），绝不能早退，须立即作废旧稿与核验凭据。
+        truncation_reentry = bool(
+            req_str and isinstance(prev, tuple) and prev[0] == req_str and trunc_retry > prev[1]
+        )
+        if req_str and not truncation_reentry and prev == (req_str, trunc_retry) and not truncated_tail:
+            return
+        if req_str:
+            _bounded_put(
+                _ACTIVE_PRE_API_REQ, key, (req_str, trunc_retry),
+                limit=2048, protected=_protected_cache_keys(),
+            )
         # fail-closed：仅当上一跳确实走完非截断 post_api_request 并授予了完成令牌时，才允许保留待承接正文/核验稿。
-        clean_prev = _CLEAN_AFTER_REQUEST.pop(key, None) is not None
-        if (not clean_prev) or truncated_tail:
-            _UNSAVED_REPLY.pop(key, None)
-            _CHECKED.pop(key, None)
-            _LATEST.pop(key, None)
-            _RESPONSE_HAS_TEXT.pop(key, None)
+        clean_prev = False
+        for lk in lkeys:
+            if _CLEAN_AFTER_REQUEST.pop(lk, None) is not None:
+                clean_prev = True
+                break
+        if truncation_reentry or (not clean_prev) or truncated_tail:
+            for lk in lkeys:
+                _UNSAVED_REPLY.pop(lk, None)
+                _CHECKED.pop(lk, None)
+                _LATEST.pop(lk, None)
+                _RESPONSE_HAS_TEXT.pop(lk, None)
 
 
 def on_session_end(*, session_id="", **_kwargs):
@@ -351,6 +415,7 @@ def on_session_end(*, session_id="", **_kwargs):
         return
     key = (hermes_home_key(), session_id)
     with _LOCK:
+        _ACTIVE_PRE_API_REQ.pop(key, None)
         if key not in _CLEAN_AFTER_REQUEST:
             _UNSAVED_REPLY.pop(key, None)
             _CHECKED.pop(key, None)
@@ -358,23 +423,37 @@ def on_session_end(*, session_id="", **_kwargs):
             _RESPONSE_HAS_TEXT.pop(key, None)
 
 
-def _response_is_confirmed_empty(session_id: str, api_request_id: str = "", turn_id: str = "") -> bool:
-    """仅当至少提供一个非空标识（api_request_id 或 turn_id）且明确命中该响应“无文本输出”记录时才返回 True；其余一律 fail-closed 返回 False。"""
+def _response_evidence(session_id: str, api_request_id: str = "", turn_id: str = "") -> tuple[bool, bool] | None:
+    """查询当跳响应证据：(has_text, is_clean)；标识缺失或不匹配返回 None（fail-closed）。"""
     if not api_request_id and not turn_id:
-        return False
+        return None
     key = (hermes_home_key(), session_id)
     with _LOCK:
         entry = _RESPONSE_HAS_TEXT.get(key)
     if not entry:
-        return False
-    rec_req, rec_turn, has_text = entry
+        return None
+    rec_req, rec_turn, has_text, is_clean = entry
     if api_request_id:
         if not rec_req or rec_req != api_request_id:
-            return False
+            return None
+        if turn_id and rec_turn and rec_turn != turn_id:
+            return None
     else:
         if not rec_turn or rec_turn != turn_id:
-            return False
-    return not has_text
+            return None
+    return has_text, is_clean
+
+
+def _response_is_confirmed_empty(session_id: str, api_request_id: str = "", turn_id: str = "") -> bool:
+    """仅当至少提供一个非空标识（api_request_id 或 turn_id）且明确命中该响应“正常结束且无文本输出”记录时才返回 True；其余一律 fail-closed 返回 False。"""
+    ev = _response_evidence(session_id, api_request_id, turn_id)
+    return bool(ev is not None and (not ev[0]) and ev[1])
+
+
+def _response_is_confirmed_clean(session_id: str, api_request_id: str = "", turn_id: str = "") -> bool:
+    """核验当跳响应是否正常完成（非截断/异常结束）；若存在本跳异常证据则返回 False。"""
+    ev = _response_evidence(session_id, api_request_id, turn_id)
+    return ev is not None and ev[1]
 
 
 def post_api_request(*, session_id="", assistant_message=None, api_request_id="", turn_id="",
@@ -396,8 +475,9 @@ def post_api_request(*, session_id="", assistant_message=None, api_request_id=""
     cleaned = _manuscript_text(combined)
     is_manuscript = (not incomplete) and len(cleaned) >= 40 and not work_note(None, cleaned)
     with _LOCK:
+        _ACTIVE_PRE_API_REQ.pop(key, None)
         _LATEST[key] = reply
-        _bounded_put(_RESPONSE_HAS_TEXT, key, (req_str, turn_str, bool(combined.strip())),
+        _bounded_put(_RESPONSE_HAS_TEXT, key, (req_str, turn_str, bool(combined.strip()), not incomplete),
                      limit=2048, protected=_protected_cache_keys())
         if incomplete:
             _CLEAN_AFTER_REQUEST.pop(key, None)
@@ -414,27 +494,58 @@ def post_api_request(*, session_id="", assistant_message=None, api_request_id=""
                          limit=2048, protected=_protected_cache_keys())
 
 
-def _unsaved_reply_text(session_id: str, turn_id: str, *, novel: bool = False, kind: str | None = None,
-                        target_name: str | None = None, allow_historical: bool = False) -> str:
-    """取出同轮刚完整展示给用户且匹配目标稿件的待保存正文；跨轮仅在用户本轮明确要求保存已展示原稿时放行。"""
-    key = (hermes_home_key(), session_id)
+def _claim_historical(session_id: str, verified_turn_key: str, match: dict) -> tuple[str, str, str, str, str] | None:
+    """使用已验证的本轮标识原子占位历史原稿；无有效轮次键、已在保存中或已真实入库时均返回 None 拒绝重复写入。"""
+    if not verified_turn_key:
+        return None
+    claim_key = (
+        hermes_home_key(),
+        session_id,
+        str(verified_turn_key),
+        str(match.get("source_msg_id") or ""),
+        str(match.get("digest") or ""),
+    )
     with _LOCK:
-        unsaved = _UNSAVED_REPLY.get(key)
-    if not unsaved or not unsaved.text:
-        return ""
-    same_turn = bool(turn_id and unsaved.turn_id and unsaved.turn_id == turn_id)
-    candidate = _extract_manuscript(unsaved.text, novel=novel)
-    if len(candidate) < 40 or work_note(kind, candidate):
-        return ""
-    if not _target_matches(target_name, candidate):
-        return ""
-    if not same_turn:
-        if not allow_historical:
-            return ""
-        from .delivery_authorization import historical_save_allowed
-        if not historical_save_allowed(session_id, candidate):
-            return ""
-    return candidate
+        if claim_key in _HISTORICAL_INFLIGHT or claim_key in _HISTORICAL_CONSUMED:
+            return None
+        _HISTORICAL_INFLIGHT.add(claim_key)
+    return claim_key
+
+
+def _finish_historical(claim_key: tuple[str, str, str, str, str] | None, persisted: bool) -> None:
+    if claim_key is None:
+        return
+    with _LOCK:
+        _HISTORICAL_INFLIGHT.discard(claim_key)
+        if persisted:
+            _bounded_put(_HISTORICAL_CONSUMED, claim_key, True, limit=1024)
+
+
+def _unsaved_reply_text(session_id: str, turn_id: str, *, novel: bool = False, kind: str | None = None,
+                        target_name: str | None = None, allow_historical: bool = False,
+                        provided_content: str | None = None) -> tuple[str, dict | None, str, str]:
+    """取出同轮刚完整展示给用户且匹配目标稿件的待保存正文；跨轮统一经由 resolve_historical_save 校验，返回 (text, match, mode, turn_key)。"""
+    with _LOCK:
+        unsaved = _get_in_lineage(_UNSAVED_REPLY, session_id)
+    if unsaved and unsaved.text and turn_id and unsaved.turn_id and unsaved.turn_id == turn_id:
+        candidate = _extract_manuscript(unsaved.text, novel=novel)
+        if len(candidate) >= 40 and not work_note(kind, candidate) and _target_matches(target_name, candidate):
+            return candidate, None, "same_turn", ""
+    if allow_historical:
+        from .delivery_authorization import resolve_historical_save
+        resolved = resolve_historical_save(
+            session_id,
+            target_name=target_name,
+            target_kind=kind,
+            novel=novel,
+            provided_content=provided_content,
+            call_turn_id=turn_id,
+        )
+        match = resolved["match"]
+        if match:
+            return match["content"], match, resolved["mode"], resolved["turn_key"]
+        return "", None, resolved["mode"], resolved["turn_key"]
+    return "", None, "unknown", ""
 
 
 def _extract_manuscript(text: str, *, novel: bool = False) -> str:
@@ -513,34 +624,56 @@ def _is_novel_v12(kind, session_id):
 
 
 def _content_save(args, next_call, session_id, api_request_id="", turn_id=""):
-    """创作对话中直接用 content 保存用户稿件：正文已在本次或同轮未保存回复里流式写出则照常保存，否则要求先写在回复里。"""
+    """创作对话中直接用 content 保存用户稿件：正文已在本次或同轮未保存回复里流式写出则照常保存，否则仅在历史原稿校验通过后以权威历史正文落库。"""
     latest = _reply_text(session_id, api_request_id, turn_id, consume=False)
     probe = _compact(args["content"])
     same_turn_unsaved = ""
     if turn_id:
         with _LOCK:
-            unsaved = _UNSAVED_REPLY.get((hermes_home_key(), session_id))
+            unsaved = _get_in_lineage(_UNSAVED_REPLY, session_id)
         if unsaved and unsaved.turn_id == turn_id and unsaved.text:
             same_turn_unsaved = unsaved.text
     streamed = bool(probe and (probe in _compact(latest) or (same_turn_unsaved and probe in _compact(same_turn_unsaved))))
-    from .delivery_authorization import historical_save_allowed
-    historical = bool(probe and not streamed and historical_save_allowed(session_id, args["content"]))
-    if not streamed and not historical:
+    hop_ev = _response_evidence(session_id, api_request_id, turn_id)
+    hop_clean = (hop_ev is None) or hop_ev[1]
+    historical_match = None
+    claim_key = None
+    if probe and not streamed and hop_clean:
+        from .delivery_authorization import resolve_historical_save
+        resolved = resolve_historical_save(
+            session_id,
+            target_name=args.get("name"),
+            target_kind=args.get("kind"),
+            novel=_is_novel_v12(args.get("kind"), session_id),
+            provided_content=args["content"],
+            call_turn_id=turn_id,
+        )
+        historical_match = resolved["match"]
+        if historical_match is not None:
+            claim_key = _claim_historical(session_id, resolved["turn_key"], historical_match)
+            if claim_key is None:
+                historical_match = None
+    if not streamed and historical_match is None:
         return json.dumps({"ok": False, "error": _NOT_STREAMED, "blocked_reason": "manuscript_not_streamed",
                            "required_user_action": "在回复中写出完整稿件后，用 from_reply=true 保存。", "retryable": True,
                            "tool": _TOOL}, ensure_ascii=False)
-    # content 明确选定本次稿件；只共用返修预算处理，不扩张成整条回复中的其他独立方案。
-    result = next_call(_reply_arguments(args, session_id, args["content"], turn_id))
+    # 历史复用必须以已验证的历史权威正文入库，绝不把模型工具参数原文直接送进保存。
+    save_content = historical_match["content"] if historical_match is not None else args["content"]
+    persisted = False
     try:
-        data = json.loads(result) if isinstance(result, str) else None
-    except ValueError:
-        data = None
-    # 正文确实入库（而非保留旧稿回执）后才清草稿并附带提示。
-    if _was_persisted(data):
-        _forget_checked(session_id, data)
-        data["note"] = "已复用本对话中展示过的原稿保存，无需再次输出全文。" if historical else _DUPLICATE_NOTE
-        return json.dumps(data, ensure_ascii=False, indent=2)
-    return result
+        result = next_call(_reply_arguments(args, session_id, save_content, turn_id))
+        try:
+            data = json.loads(result) if isinstance(result, str) else None
+        except ValueError:
+            data = None
+        persisted = _was_persisted(data)
+        if persisted:
+            _forget_checked(session_id, data)
+            data["note"] = "已复用本对话中展示过的原稿保存，无需再次输出全文。" if historical_match is not None else _DUPLICATE_NOTE
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        return result
+    finally:
+        _finish_historical(claim_key, persisted)
 
 
 _SUBMIT_KINDS = {"core", "outline_batch", "script_batch"}
@@ -554,11 +687,22 @@ def _submit_from_reply(args, next_call, session_id, api_request_id="", turn_id="
     content = manuscript(session_id, api_request_id, turn_id) if args.get("kind") in _SUBMIT_KINDS else ""
     note_kind = _SUBMIT_NOTE_KINDS.get(args.get("kind"))
     if (len(content) < 20 or work_note(note_kind, content)) and args.get("kind") in _SUBMIT_KINDS:
-        # 模型常先用稿件工具保存、再把同一份正文提交到 OA6.1 项目：沿用本轮刚保存的那份正文，不跨轮。
-        key = (hermes_home_key(), session_id)
+        # 模型常先用稿件工具保存、再把同一份正文提交到 OA6.1 项目：沿已验证祖先链查找，正文与轮次须取自同一命中键；
+        # 跨压缩祖先编号复用时必须两边 turn_id 均有效且严格相等，绝不跨轮或借空轮次串用旧稿。
+        direct_key = (hermes_home_key(), session_id)
+        lkeys = _lineage_keys(session_id)
         with _LOCK:
-            same_turn = not turn_id or not _USED_TURN.get(key) or _USED_TURN[key] == turn_id
-            content = _USED.get(key, "") if same_turn else ""
+            content = ""
+            for lk in lkeys:
+                if lk in _USED:
+                    used_turn = _USED_TURN.get(lk)
+                    if lk == direct_key:
+                        same_turn = not turn_id or not used_turn or used_turn == turn_id
+                    else:
+                        same_turn = bool(turn_id and used_turn and used_turn == turn_id)
+                    if same_turn:
+                        content = _USED.get(lk, "")
+                    break
     if len(content) < 20 or work_note(note_kind, content):
         return next_call(rest)
     with _LOCK:
@@ -620,7 +764,7 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
         )
         if not content and hop_has_no_manuscript and turn_id:
             with _LOCK:
-                unsaved = _UNSAVED_REPLY.get((hermes_home_key(), session_id))
+                unsaved = _get_in_lineage(_UNSAVED_REPLY, session_id)
             if unsaved and unsaved.turn_id == turn_id and unsaved.text:
                 cand = episode_outline_from_reply(unsaved.text)
                 if cand and _target_matches(rest.get("name"), cand, episode_outline=True):
@@ -641,6 +785,7 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
     content = _extract_manuscript(raw_reply, novel=novel) if raw_reply else ""
     inline_fallback_used = False
     continuation_checked = False
+    historical_claim_key = None
     # 本跳写出的非工作说明文本（含短尾续写或跨集内容）先过续写守卫，避免短尾续写未拼接就被误判过短，也避免跨集内容被绕过。
     if content and not work_note(None, content):
         content, err = _merge_continuation(session_id, content)
@@ -649,9 +794,10 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
         continuation_checked = True
     if len(content) < 40 or work_note(rest.get("kind"), content):
         if args.get("action") == "save":
-            # 必须拥有明确的无文本证据（fail-closed）才视作空回复：证据缺失、被逐出或同响应已有文本时一律不视为空回复。
+            # 必须拥有明确的无文本且正常结束证据（fail-closed）才视作空回复；截断工作说明同样拒绝承接旧稿。
+            hop_clean = _response_is_confirmed_clean(session_id, api_request_id, turn_id)
             hop_empty_response = (not raw_reply.strip()) and confirmed_empty_response
-            hop_work_note_only = bool(raw_reply.strip()) and work_note(rest.get("kind"), _manuscript_text(raw_reply))
+            hop_work_note_only = bool(raw_reply.strip()) and hop_clean and work_note(rest.get("kind"), _manuscript_text(raw_reply))
             # 先只读取不提前移除 _CHECKED，并核对本跳无新正文且目标稿名集号一致；仅在真实入库后由 _forget_checked 消费。
             checked = (take_checked(session_id, turn_id, rest.get("name"), consume=False)
                        if (hop_empty_response or hop_work_note_only) else None)
@@ -659,17 +805,28 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
                 arguments = _reply_arguments({**rest, "kind": rest.get("kind") or checked["kind"], "name": checked["name"]},
                                              session_id, checked["content"], turn_id, merge=False)
                 return _saved(session_id, next_call(arguments))
-            reused = (_unsaved_reply_text(session_id, turn_id, novel=novel, kind=rest.get("kind"),
-                                          target_name=rest.get("name"), allow_historical=True)
-                      if (hop_empty_response or hop_work_note_only) else "")
+            provided_inline = rest["content"] if isinstance(rest.get("content"), str) and rest["content"].strip() else None
+            reused, historical_match, turn_mode, verified_turn_key = (
+                _unsaved_reply_text(
+                    session_id, turn_id, novel=novel, kind=rest.get("kind"),
+                    target_name=rest.get("name"), allow_historical=True,
+                    provided_content=provided_inline,
+                )
+                if (hop_empty_response or hop_work_note_only) else ("", None, "unknown", "")
+            )
+            if reused and historical_match is not None:
+                historical_claim_key = _claim_historical(session_id, verified_turn_key, historical_match)
+                if historical_claim_key is None:
+                    reused = ""
+                    historical_match = None
             if reused:
                 content, err = _merge_continuation(session_id, reused)
                 if err:
+                    _finish_historical(historical_claim_key, False)
                     return err
                 continuation_checked = True
-            elif hop_empty_response and isinstance(rest.get("content"), str) and rest["content"].strip():
-                # 仅在本跳响应确实零文本输出、且模型按 from_reply=true 将完整稿件写在 content 参数时承接，
-                # 同样必须经续写守卫校验后再进入保存。
+            elif hop_empty_response and provided_inline and turn_mode == "new_creative":
+                # 仅在明确允许写入的新创作回合保留空响应参数承接；历史保存失败、只读、否定或未确认回合一律拒绝。
                 extracted_inline = _extract_manuscript(rest["content"], novel=novel)
                 if len(extracted_inline) >= 40 and not work_note(rest.get("kind"), extracted_inline):
                     content, err = _merge_continuation(session_id, extracted_inline)
@@ -678,6 +835,7 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
                     continuation_checked = True
                     inline_fallback_used = True
             if len(content) < 40 or work_note(rest.get("kind"), content):
+                _finish_historical(historical_claim_key, False)
                 from .agent_delivery import NOVEL_CHAPTER_REQUIRED
                 return json.dumps({"ok": False, "error": NOVEL_CHAPTER_REQUIRED if novel else _NOT_IN_REPLY,
                                    "blocked_reason": "manuscript_not_streamed", "required_user_action": _NOT_IN_REPLY_ACTION,
@@ -689,6 +847,7 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
     if not continuation_checked:
         content, err = _merge_continuation(session_id, content)
         if err:
+            _finish_historical(historical_claim_key, False)
             return err
     arguments = _reply_arguments(rest, session_id, content, turn_id)
     if args.get("action") == "check":
@@ -697,32 +856,43 @@ def _tool_execution_document(args, next_call, *, session_id="", api_request_id="
                 "turn_id": turn_id, "content": arguments["content"],
                 "kind": arguments.get("kind") or "script", "name": arguments.get("name") or ""}
         return next_call(arguments)
-    saved_result = _saved(session_id, next_call(arguments))
-    if inline_fallback_used and isinstance(saved_result, str):
+    persisted = False
+    try:
+        saved_result = _saved(session_id, next_call(arguments))
         try:
-            payload = json.loads(saved_result)
+            payload = json.loads(saved_result) if isinstance(saved_result, str) else None
         except ValueError:
             payload = None
-        if _was_persisted(payload):
+        persisted = _was_persisted(payload)
+        if inline_fallback_used and persisted:
             payload.setdefault("note", "已承接工具参数中的正文完成保存；下次请先在回复中流式写出正文再传 from_reply=true，让用户实时看到生成过程。")
             return json.dumps(payload, ensure_ascii=False, indent=2)
-    return saved_result
+        return saved_result
+    finally:
+        _finish_historical(historical_claim_key, persisted)
 
 
 def take_checked(session_id, turn_id, name=None, *, consume: bool = True):
     """取出本轮核验过、尚未保存且与目标稿名集号一致的正文；不跨轮，没有稿件名就无法另存。"""
-    key = (hermes_home_key(), session_id)
+    lkeys = _lineage_keys(session_id)
     with _LOCK:
-        checked = _CHECKED.get(key)
+        checked = None
+        hit_key = None
+        for lk in lkeys:
+            if lk in _CHECKED:
+                checked = _CHECKED[lk]
+                hit_key = lk
+                break
         if not checked or not turn_id or checked["turn_id"] != turn_id:
             return None
-        resolved_name = (name if isinstance(name, str) and name.strip() else "") or checked["name"] or _NAMES.get(key)
+        fallback_name = _get_in_lineage(_NAMES, session_id)
+        resolved_name = (name if isinstance(name, str) and name.strip() else "") or checked["name"] or fallback_name
         if not resolved_name:
             return None
         if not _target_matches(resolved_name, checked["content"]):
             return None
-        if consume:
-            del _CHECKED[key]
+        if consume and hit_key is not None:
+            del _CHECKED[hit_key]
     return {**checked, "name": resolved_name}
 
 
@@ -739,10 +909,11 @@ def _saved(session_id, result):
 def _forget_checked(session_id, data):
     """仅确认本次稿件真实入库后，才清空之前核验过的草稿与待承接回复正文；旧稿保留回执不误清。"""
     if _was_persisted(data):
-        key = (hermes_home_key(), session_id)
+        lkeys = _lineage_keys(session_id)
         with _LOCK:
-            _CHECKED.pop(key, None)
-            _UNSAVED_REPLY.pop(key, None)
+            for lk in lkeys:
+                _CHECKED.pop(lk, None)
+                _UNSAVED_REPLY.pop(lk, None)
 
 
 def _reply_arguments(args, session_id, content, turn_id="", *, merge=True):
@@ -758,8 +929,9 @@ def _reply_arguments(args, session_id, content, turn_id="", *, merge=True):
         if merged or _revises_last_draft(session_id, rest.get("kind", "script"), content):
             # 同一轮失败稿的返修沿用原名；仅待核验的独立稿不因此被合并。
             with _LOCK:
-                if _NAMES.get(key):
-                    rest["name"] = _NAMES[key]
+                prev_name = _get_in_lineage(_NAMES, session_id)
+                if prev_name:
+                    rest["name"] = prev_name
     with _LOCK:
         _USED[key] = content
         _USED_TURN[key] = turn_id
@@ -802,5 +974,5 @@ def content_of(args, session_id) -> str | None:
         return args["content"]
     if isinstance(args, dict) and args.get("from_reply") is True:
         with _LOCK:
-            return _USED.get((hermes_home_key(), session_id))
+            return _get_in_lineage(_USED, session_id)
     return None

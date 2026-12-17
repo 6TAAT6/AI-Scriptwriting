@@ -11,6 +11,7 @@ import logging
 import time
 from concurrent.futures import FIRST_COMPLETED, wait as _cf_wait
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
@@ -116,6 +117,28 @@ def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bo
     if not honor_parent_interrupt and batch.unit_id and isinstance(entry, dict):
         record_unit_child(batch.unit_id, entry)
 
+def _release_unstarted_child(batch: _Batch, child: Any) -> None:
+    """释放尚未启动即在缓存预热门被中断的子代理，避免父子引用与会话句柄泄漏。"""
+    with _quiet("detach unstarted child failed"):
+        _detach_child(batch.parent_agent, child)
+    close_fn = getattr(child, "close", None)
+    if callable(close_fn):
+        with _quiet("close unstarted child failed"):
+            close_fn()
+
+
+def _run_gated(
+    batch: _Batch, gate: Any, honor_parent_interrupt: bool, i: int, task: Dict[str, Any], child: Any,
+) -> Dict[str, Any]:
+    """经提示词缓存预热门运行单个子代理；等待期间被中断时直接清理并返回 interrupted。"""
+    parent = batch.parent_agent if honor_parent_interrupt else None
+    entry = gate.run(child, lambda: batch.run_child(i, task, child), parent=parent)
+    if entry is not None:
+        return entry
+    _release_unstarted_child(batch, child)
+    return _fabricated_entry(i, "interrupted", "Stopped while waiting for the batch's shared prompt cache", child)
+
+
 def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interrupt: bool) -> None:
     """Run the batch's children in parallel, appending entries to ``results`` (sorted by task_index on return, one
     completion line printed per child). Polls futures with a short ``wait()`` timeout instead of ``as_completed()``
@@ -149,7 +172,12 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
     # waiting on the interrupt path instead (same shape as moa_loop).
     interrupted = False
     try:
-        futures = {executor.submit(contextvars.copy_context().run, batch.run_child, i, t, child): i for i, t, child in batch.children}
+        from agent.subagents.prefix_gate import PrefixCacheGate
+        from tools.delegate_tool_config import _get_prefix_stagger_seconds
+
+        gate = PrefixCacheGate.for_children(batch.children, _get_prefix_stagger_seconds())
+        run_fn = batch.run_child if gate is None else partial(_run_gated, batch, gate, honor_parent_interrupt)
+        futures = {executor.submit(contextvars.copy_context().run, run_fn, i, t, child): i for i, t, child in batch.children}
         pending = set(futures)
         while pending:
             if honor_parent_interrupt and getattr(parent_agent, "_interrupt_requested", False) is True:
