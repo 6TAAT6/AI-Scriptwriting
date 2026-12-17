@@ -2163,16 +2163,16 @@ def _dispatch_pre_tool_call_hooks(
     return (block_msg, details.modified_args)
 
 
-def get_pre_verify_continue_message(
+def get_pre_verify_directive(
     *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
-    attempt: int = 0, final_response: str = "", changed_paths: Optional[List[str]] = None,
-) -> Optional[str]:
-    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
-    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
-    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
+    attempt: int = 0, total_attempts: int = 0, max_total_attempts: int = 0,
+    final_response: str = "", changed_paths: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """检查 ``pre_verify`` 钩子返回，保留 ``message`` 与可选 ``delivery_progress`` 标记（受宿主整轮硬上限约束）。"""
     hook_results = invoke_hook(
         "pre_verify", session_id=session_id, platform=platform, model=model, coding=coding,
-        attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),
+        attempt=attempt, total_attempts=total_attempts, max_total_attempts=max_total_attempts,
+        final_response=final_response, changed_paths=list(changed_paths or []),
     )
     for result in hook_results:
         if not isinstance(result, dict):
@@ -2180,8 +2180,25 @@ def get_pre_verify_continue_message(
         action = str(result.get("action") or result.get("decision") or "").strip().lower()
         message = result.get("message") or result.get("reason")
         if action in ("continue", "block") and isinstance(message, str) and message.strip():
-            return message.strip()
+            return {
+                "message": message.strip(),
+                "delivery_progress": bool(result.get("delivery_progress")),
+            }
     return None
+
+
+def get_pre_verify_continue_message(
+    *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
+    attempt: int = 0, final_response: str = "", changed_paths: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
+    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
+    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
+    directive = get_pre_verify_directive(
+        session_id=session_id, platform=platform, model=model, coding=coding,
+        attempt=attempt, final_response=final_response, changed_paths=changed_paths,
+    )
+    return directive["message"] if directive else None
 
 
 def get_plugin_error_classification(

@@ -98,7 +98,7 @@
     "host_tools": [
       "drama_agent_document"
     ],
-    "protocol_rule": "按小说 AgentV1.2 的整本改编流程引导。先核对本会话原书和已确认的版本。每个完成回合用一个 studio-suggestions JSON 数组给出当前可执行的下一步。面向用户的回复说明及建议卡的 label、prompt 一律使用纯中文自然表述（统一用“逐章摘要”“改编大纲”“分集细纲”“章节正文”），严禁带出 kind=…、outline、novel、document、analysis、from_reply 等英文参数名或工具名。全书改编大纲确认后，从第1集开始逐集编写细纲，每集独立约500字并单独保存。作者明确确认哪几集的细纲，才能据此写对应正文。继续下一集细纲不代表定稿。旧的全书梗概不能代替分集细纲。"
+    "protocol_rule": "按小说 AgentV1.2 的整本改编流程引导。先核对本会话原书和已确认的版本。需要交付的逐章摘要（kind=\"analysis\"）、全书改编大纲（kind=\"outline\"）、单集细纲（先按 episode_outline_length=true 核验正文 450–600 汉字，再逐集保存且传 kind=\"outline\" 与 episode_outline_length=true；作者贴回手改全文要求照存时可省略长度校验）和章节正文（kind=\"novel\"），一律先在回复正文区从标题开始完整流式写出，写完后再调用 drama_agent_document(action=\"save\", kind=…, name=…, from_reply=true) 保存并生成右侧稿件卡与 Word（不要在回复写出正文前就调用保存；若用户明确要求不要保存或只读，则只回复不保存）。每个完成回合用一个 studio-suggestions JSON 数组给出当前可执行的下一步。面向用户的回复说明及建议卡的 label、prompt 一律使用纯中文自然表述（统一用“逐章摘要”“改编大纲”“分集细纲”“章节正文”），严禁带出 kind=…、outline、novel、document、analysis、from_reply 等英文参数名或工具名。全书改编大纲确认后，从第1集开始逐集编写细纲，每集独立约500字并单独保存。作者明确确认哪几集的细纲，才能据此写对应正文。继续下一集细纲不代表定稿。旧的全书梗概不能代替分集细纲。"
   },
   {
     "id": "oa6-1",

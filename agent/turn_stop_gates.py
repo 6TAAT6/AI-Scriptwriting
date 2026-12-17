@@ -49,7 +49,12 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
     return None
 
 
-def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
+# 受真实交付进展驱动的 pre_verify 续跳整轮硬上限：避免多集同轮交付（如第1-3集逐集保存）被 2 次无进展上限截断，
+# 同时仍用全轮硬上限兜底绝不无限续跳；普通无进展/返修续跳依旧严格受 max_verify_nudges() 限制。
+_MAX_PROGRESS_VERIFY_NUDGES = 12
+
+
+def _pre_verify_nudge(agent, final_response, attempt: int, total_attempts: int = 0) -> Optional[Dict[str, Any]]:
     """A registered ``pre_verify`` hook may keep the agent going one more turn: after code
     edits, and outside coding sessions at any text stop, so content plugins can check a
     deliverable the model wrote in its answer but never saved (``changed_paths`` is then
@@ -58,23 +63,45 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
     try:
         from agent.verify_hooks import max_verify_nudges
         from hermes_cli.lifecycle import has_hook
-        from hermes_cli.plugins import get_pre_verify_continue_message
+        import hermes_cli.plugins as _plugins_mod
 
-        if has_hook("pre_verify") and attempt < max_verify_nudges():
-            # Posture is fixed for the session — resolve once + cache.
-            coding = getattr(agent, "_resolved_is_coding", None)
-            if coding is None:
-                from agent.coding_context import is_coding_context
-                coding = bool(is_coding_context(platform=getattr(agent, "platform", "") or ""))
-                agent._resolved_is_coding = coding
-            if not _edited and coding:
+        base_limit = max_verify_nudges()
+        hard_cap = max(base_limit, _MAX_PROGRESS_VERIFY_NUDGES) if base_limit > 0 else 0
+        if not has_hook("pre_verify") or total_attempts >= hard_cap:
+            return None
+        # Posture is fixed for the session — resolve once + cache.
+        coding = getattr(agent, "_resolved_is_coding", None)
+        if coding is None:
+            from agent.coding_context import is_coding_context
+            coding = bool(is_coding_context(platform=getattr(agent, "platform", "") or ""))
+            agent._resolved_is_coding = coding
+        if not _edited and coding:
+            return None
+        # 兼容外部测试直接 monkeypatch get_pre_verify_continue_message 的路径。
+        continue_fn = getattr(_plugins_mod, "get_pre_verify_continue_message", None)
+        directive_fn = getattr(_plugins_mod, "get_pre_verify_directive", None)
+        if getattr(continue_fn, "__module__", "") != _plugins_mod.__name__:
+            if attempt >= base_limit:
                 return None
-            return get_pre_verify_continue_message(
+            msg = continue_fn(
                 session_id=getattr(agent, "session_id", None) or "",
                 platform=getattr(agent, "platform", "") or "",
                 model=getattr(agent, "model", "") or "", coding=coding, attempt=attempt,
                 final_response=final_response, changed_paths=_edited,
             )
+            return {"message": msg, "delivery_progress": False} if msg else None
+        directive = directive_fn(
+            session_id=getattr(agent, "session_id", None) or "",
+            platform=getattr(agent, "platform", "") or "",
+            model=getattr(agent, "model", "") or "", coding=coding,
+            attempt=attempt, total_attempts=total_attempts, max_total_attempts=hard_cap,
+            final_response=final_response, changed_paths=_edited,
+        )
+        if not directive:
+            return None
+        if not directive.get("delivery_progress") and attempt >= base_limit:
+            return None
+        return directive
     except Exception:
         logger.debug("pre_verify hook check failed", exc_info=True)
     return None
@@ -146,15 +173,23 @@ def apply_stop_gates(
         return verdict
 
     _attempt = getattr(agent, "_pre_verify_nudges", 0)
-    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt)
-    if _verify_nudge2:
-        agent._pre_verify_nudges = _attempt + 1
+    _total = getattr(agent, "_pre_verify_total_nudges", 0)
+    _verify_directive = _pre_verify_nudge(agent, final_response, _attempt, _total)
+    if _verify_directive:
+        agent._pre_verify_total_nudges = _total + 1
+        if not _verify_directive.get("delivery_progress"):
+            agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"
         _append_interim_answer(
             agent, final_msg, messages, conversation_history, "pre_verify interim flush failed"
         )
-        verdict = _continue(_verify_nudge2, "_pre_verify_synthetic")
-        logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)
+        verdict = _continue(_verify_directive["message"], "_pre_verify_synthetic")
+        logger.debug(
+            "pre_verify nudge issued (attempt %d, total %d, progress=%s)",
+            getattr(agent, "_pre_verify_nudges", 0),
+            agent._pre_verify_total_nudges,
+            bool(_verify_directive.get("delivery_progress")),
+        )
         return verdict
 
     _kanban_nudge = _kanban_stop_nudge(agent, messages)

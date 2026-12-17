@@ -995,7 +995,7 @@ def _as_requested(manuscript,requested):
     return manuscript
 
 
-def pre_verify(*,session_id='',final_response='',coding=False,**_kwargs):
+def pre_verify(*,session_id='',final_response='',coding=False,attempt=0,total_attempts=0,max_total_attempts=0,**_kwargs):
     """模型准备结束本轮时只处理稿件交付、客观核验与定向返修。"""
     from .creative_delegation import waiting_for_analysis
     from .agent_delivery import mark_managed_input
@@ -1006,7 +1006,10 @@ def pre_verify(*,session_id='',final_response='',coding=False,**_kwargs):
         apply_clarification(state,session_id)
     if waiting_for_analysis(state, session_id):
         return None
-    return _revision_verdict(session_id=session_id,final_response=final_response,coding=coding)
+    return _revision_verdict(
+        session_id=session_id, final_response=final_response, coding=coding,
+        attempt=attempt, total_attempts=total_attempts, max_total_attempts=max_total_attempts,
+    )
 
 
 # 开关：本轮结束时是否自动追加“系统核验”和“自动返修”续轮。用户 2026-11-17 要求关闭（“感觉没什么用”）；
@@ -1014,7 +1017,503 @@ def pre_verify(*,session_id='',final_response='',coding=False,**_kwargs):
 AUTO_REVIEW_CONTINUATION = False
 
 
-def _revision_verdict(*,session_id='',final_response='',coding=False):
+def _delivery_target_key(delivery_type: str, *, number: int | None = None, name: str = '') -> tuple:
+    """提醒端与落库回执端共用同一目标键规范：单集/单章按整型编号，全书大纲/分析摘要/文档按整类唯一键。"""
+    if delivery_type == 'episode_outline':
+        return ('episode_outline', int(number)) if number is not None else ('episode_outline', name or 'default')
+    if delivery_type == 'novel':
+        return ('novel', int(number)) if number is not None else ('novel', name or 'default')
+    if delivery_type in {'outline', 'analysis', 'document'}:
+        return (delivery_type, 'full')
+    return (delivery_type or 'document', 'full')
+
+
+def _document_target_key(document) -> tuple | None:
+    if not isinstance(document, dict):
+        return None
+    kind = str(document.get('kind') or '').strip()
+    name = str(document.get('name') or '').strip()
+    content = str(document.get('content') or '')
+    if not kind:
+        return None
+    from . import reply_text
+    units = reply_text._named_unit_numbers(name)
+    if kind == 'outline':
+        ep_nums = [n for u, n in units if u == '集']
+        if len(ep_nums) == 1:
+            return _delivery_target_key('episode_outline', number=ep_nums[0], name=name)
+        return _delivery_target_key('outline')
+    if kind == 'novel':
+        ch_nums = [n for u, n in units if u == '章']
+        if not ch_nums and content:
+            head_units = reply_text._candidate_heading_units(content, first_line_only=True) or set()
+            ch_nums = [n for u, n in head_units if u == '章']
+        if len(ch_nums) == 1:
+            return _delivery_target_key('novel', number=ch_nums[0], name=name)
+        return _delivery_target_key('novel', name=name)
+    return _delivery_target_key(kind, name=name)
+
+
+def on_document_saved(session_id, *, turn_id='', reply_seq=None, content_sha256='', document=None):
+    """稿件真实入库后按轮次与展示版本序精准更新自交付进度，防止跨轮或同轮晚到回执清除新版等待状态。"""
+    if not session_id:
+        return
+    state = _current(session_id)
+    if state is None:
+        return
+    call_turn = str(turn_id or '').strip()
+    with _LOCK:
+        state_turn = str(state.get('turn_id') or '').strip()
+        if call_turn and state_turn and call_turn != state_turn:
+            return
+        state['self_delivery_saved_count'] = int(state.get('self_delivery_saved_count') or 0) + 1
+        if content_sha256:
+            state.setdefault('self_delivery_saved_digests', set()).add(content_sha256)
+        saved_targets = state.setdefault('self_delivery_saved_targets', set())
+        tkey = _document_target_key(document)
+        if tkey is not None:
+            saved_targets.add(tkey)
+        # 若本轮确定性交付目标为单稿类型（analysis/outline/document），任意成功入库即封口该单稿目标，避免同轮重复存多版。
+        intent_type = str(state.get('self_delivery_intent_type') or '')
+        if intent_type in {'analysis', 'outline', 'document'} and (tkey is None or tkey[0] != 'episode_outline'):
+            saved_targets.add(_delivery_target_key(intent_type))
+
+        pending_seq = state.get('self_delivery_pending_seq')
+        pending_digest = str(state.get('self_delivery_pending_digest') or '')
+        matches_pending = (
+            pending_seq is None
+            or (reply_seq is not None and int(reply_seq) >= int(pending_seq))
+            or (bool(content_sha256) and bool(pending_digest) and content_sha256 == pending_digest)
+        )
+        if matches_pending:
+            state['self_delivery_awaiting_save'] = False
+            state['self_delivery_pending_mode'] = ''
+            state['self_delivery_pending_seq'] = None
+            state['self_delivery_pending_digest'] = ''
+            state['self_delivery_last_event'] = 'saved'
+
+
+def on_document_save_failed(session_id, *, turn_id='', reply_seq=None, reason=''):
+    """保存工具实际被调用但失败时，仅在轮次与版本序匹配当前等待版本时清除“忽略提醒”阻塞态。"""
+    if not session_id:
+        return
+    state = _current(session_id)
+    if state is None:
+        return
+    call_turn = str(turn_id or '').strip()
+    with _LOCK:
+        state_turn = str(state.get('turn_id') or '').strip()
+        if call_turn and state_turn and call_turn != state_turn:
+            return
+        pending_seq = state.get('self_delivery_pending_seq')
+        if pending_seq is not None and (reply_seq is None or int(reply_seq) < int(pending_seq)):
+            return
+        state['self_delivery_awaiting_save'] = False
+        state['self_delivery_pending_mode'] = ''
+        state['self_delivery_pending_seq'] = None
+        state['self_delivery_pending_digest'] = ''
+        state['self_delivery_last_event'] = 'tool_failed'
+        state['self_delivery_last_fail_reason'] = str(reason or '')
+
+
+def _looks_like_direction_menu(text: str) -> bool:
+    """识别“方向一 / **方向一** / 方案1”及“请选择：1. 确认… 2. 修改…”类待选菜单，绝不把选项列表误催存为成稿。"""
+    dir_hits = re.findall(
+        r'(?m)^[\t >*+\-#]*(?:\d+[.)、]\s*)?[*#【\[]*(?:方向|思路|方案)[一二三四五1-5][*#】\]]*(?:[\t :：·—\-（(]|$)',
+        text,
+    )
+    if len(dir_hits) >= 2:
+        return True
+    if re.search(r'(?m)^[\t >*#]*(?:请(?:选择|确认|回复选择)|你更倾向|选定方向后)[^\n]{0,20}[：:?？]?\s*$', text):
+        choice_lines = re.findall(r'(?m)^[\t >*+\-]*(?:\d+[.)、]|[A-D][.)、]|[-*+])\s*(?:确认|我要修改|选择|直接|跳过|按方向)', text)
+        if len(choice_lines) >= 2:
+            return True
+    return False
+
+
+def _looks_like_delivery_closing(cleaned: str, saved_count: int) -> bool:
+    """识别本轮已完成保存后的收尾说明或交付回执（含带 ##/### 二级标题的汇总说明），避免已存稿后再重复催存。"""
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not lines:
+        return True
+    first_plain = re.sub(r'^[#>*+\-\s`]+', '', lines[0]).strip()
+    head_plain = '\n'.join(re.sub(r'^[#>*+\-\s`]+', '', ln).strip() for ln in lines[:4])[:260]
+    has_receipt_cue = bool(re.search(r'Word|\.docx|稿件卡|资料栏|下载|回读核验通过|已保存为|已导出为', head_plain, re.I))
+    has_done_cue = bool(re.search(r'已(?:完成|分别|成功|将|把|经)[^\n]{0,36}(?:保存|导出|生成|核对并保存|交付|入库)', head_plain))
+    if has_done_cue and has_receipt_cue:
+        return True
+    if saved_count > 0:
+        if re.match(r'^(?:本轮|本批|这批|交付|保存|已完成|已保存|总结|收尾|下一步|说明)', first_plain) and (has_done_cue or has_receipt_cue):
+            return True
+        if has_receipt_cue and len(lines) <= 10 and not re.match(r'^(?:第[0-9〇零一二三四五六七八九十百千两]+[集章回]\s+\S)', first_plain):
+            return True
+    return False
+
+
+def _resolve_novel12_delivery_intent(auth: dict) -> dict | None:
+    """严格基于可信本轮用户原话判定小说 V1.2 是否明确要求交付稿件，以及确定性的交付类型与明确范围。"""
+    directive = auth.get('directive') or {}
+    task = auth.get('task') or {}
+    raw_text = auth.get('raw_text') or ''
+    direct = _authored_request(raw_text)
+    if not direct:
+        return None
+
+    # 纯问答、确认性问句（如“改编大纲保存后能下载吗？”）、比较问句、机制解释问句绝不凭字面出现“保存”触发催存。
+    stripped = direct.strip()
+    is_question = bool(
+        re.search(r'[？?]\s*$', stripped)
+        or re.match(r'^(?:请(?:问)?)?(?:为什么|为何|为啥|怎么|如何|是什么|什么意思|是否|能否|可否|哪个|哪一个|哪版|比较|对比)', stripped)
+    )
+    has_explicit_creative_verb = bool(
+        directive.get('has_edit_or_write')
+        or re.search(
+            r'(?:交付|写出|编写|撰写|创作|生成|输出|整理|拆解|拆出|续写|改写|修改|修订|继续写|接着写)',
+            direct,
+        )
+    )
+    has_creative_verb = bool(has_explicit_creative_verb or auth.get('has_deliverable_creation'))
+    # 复用 parse_save_directive 已排除确认性疑问句与纯评价问句后的 has_delivery_cue（放行礼貌请求与催补责问）。
+    # 对纯疑问句（如“改编大纲保存后能下载吗？”），绝不因名词触发 merged_task.creative 而绕过问句守卫。
+    has_delivery_action = bool(directive.get('has_delivery_cue'))
+    if is_question and not has_explicit_creative_verb and not has_delivery_action:
+        return None
+    if directive.get('explain_only') and not directive.get('has_edit_or_write'):
+        return None
+    if not (has_creative_verb or has_delivery_action):
+        return None
+
+    # 明确要求提出/讨论“改编方向/改编思路”时属于讨论选方向阶段（即便句中提到“结合全书逐章摘要提出改编方向”也不得误判为交付摘要）。
+    if re.search(r'(?:提出|给出|给我|给|聊聊|讨论|参考[^\n。！？]{0,20}提出|结合[^\n。！？]{0,20}提出)[^\n。！？]{0,16}改编(?:方向|思路)', direct):
+        if not re.search(r'(?:写出|编写|撰写|生成|输出|交付|保存|导出)[^\n。！？]{0,20}(?:改编大纲|全书大纲|分集细纲|单集细纲|细纲|大纲|逐章摘要|小说正文|章节正文)', direct):
+            return None
+
+    # 先剥离条件兜底分支（如“；若该集细纲仍待审，请先展示该集细纲供我确认。”）与前置读取取材动作，再判定主交付目标。
+    target_text = re.sub(
+        r'[；;，,。]?\s*(?:若|如果|倘若|如)(?:该集|下一集|本章|对应)?[^。！？\n]{0,36}(?:待审|未定稿|未确认|还没定稿|尚未定稿)[^。！？\n]*',
+        '',
+        direct,
+    )
+    target_text = re.sub(
+        r'(?:请)?(?:先)?(?:读回|读取|取回|查看)[^。！？；;，,\n]{0,28}(?:已定细纲|细纲|大纲|上章|上一章|原书)[，,；;\s]*',
+        '',
+        target_text,
+    )
+    target_text = re.sub(
+        r'(?:结合|依据|根据|对照|基于|参考|围绕|按照|按)(?:当前|已确认的|已定的|刚展示的|全书|原书|本书|上一版|第[零〇一二三四五六七八九十百千两\d]+[集章回]的?)?'
+        r'(?:全书逐章摘要|逐章摘要|分章摘要|全书改编大纲|改编大纲|全书大纲|分集细纲|单集细纲|细纲|大纲|原书|原文|原稿)',
+        '',
+        target_text,
+    )
+    # 确认语严格限于当前分句（遇到逗号也停止），绝不吞掉逗号后的真实交付目标（如“我确认改编大纲定稿，请只写第2集细纲并保存。”）。
+    target_text = re.sub(
+        r'(?:我)?确认[^\n。！？;；，,]{0,24}(?:定稿|大纲|细纲|通过)[。！？;；，,\s]*',
+        '',
+        target_text,
+    ).strip() or direct
+
+    from . import reply_text
+    target_units = reply_text._named_unit_numbers(target_text)
+    req_episodes = {n for u, n in target_units if u == '集'}
+    req_chapters = {n for u, n in target_units if u == '章'}
+    min_episode = None
+    # 区分“从第X集起/编写下一批”（开放起点，允许连续交付后续集）与“只写第X集/第2、3集/第1至3集”（封闭目标集）。
+    if len(req_episodes) == 1 and re.search(
+        r'(?:从\s*第\s*[0-9〇零一二三四五六七八九十百千两]+\s*集\s*(?:起|开始|继续|编写|往下|往后|之后)|'
+        r'第\s*[0-9〇零一二三四五六七八九十百千两]+\s*集起)',
+        target_text,
+    ):
+        min_episode = next(iter(req_episodes))
+        req_episodes = set()
+    # 手改稿照存例外：必须明确是作者亲手改写并要求照存，绝不因“生成第1集细纲，写完后按原文保存”误放行 AI 生成短稿。
+    asks_ai_generate = bool(re.search(r'(?:请|帮我|给我)?(?:生成|编写|写出|撰写|创作)(?:一份|一集)?[^。！？\n]{0,20}(?:单集细纲|分集细纲|细纲)', direct))
+    author_hand_edited = bool(
+        re.search(r'(?:手改|亲手改|我自己改|我改好了|我修改了|按我改的|我贴回的|以下是我改|照我改的)', direct)
+        and re.search(r'(?:保存|另存|存稿|导出|照存)', direct)
+        and not asks_ai_generate
+    )
+
+    delivery_type = None
+    # 1. 小说正文优先于单集细纲（含技能卡片“衔接上一章继续写 / 继续写下一章”）。
+    if re.search(r'(?:小说正文|章节正文|完整小说正文|继续写下一章|写下一章|衔接上一章继续写|接着上一章继续写|第[零〇一二三四五六七八九十百千两\d]+章(?:完整)?(?:小说)?正文)', target_text) or (
+        req_chapters
+        and not re.search(r'(?:逐章摘要|分章摘要|拆书|摘要|大纲|细纲|章纲|卷纲|总纲)', target_text)
+        and re.search(r'(?:写出|编写|撰写|创作|生成|输出|续写|改写|修改|写)', target_text)
+    ):
+        delivery_type = 'novel'
+    # 2. 逐章摘要 / 拆书 / 冷读 / 审查报告（动作目标必须确实是产出该分析稿）。
+    elif re.search(r'(?:逐章摘要|分章摘要|拆书摘要|冷读|批次审查|审查报告|审读报告|原书分析|拆解原书)', target_text):
+        delivery_type = 'analysis'
+    # 3. 单集 / 分集细纲（除非用户明确贴回手改全文照存）。
+    elif re.search(r'(?:单集细纲|分集细纲|逐集(?:编)?(?:写)?细纲|细纲|下一批分集细纲)', target_text) or (
+        req_episodes
+        and not re.search(r'(?:全书改编大纲|改编大纲|全书大纲|总纲|小说正文|章节正文|逐章摘要)', target_text)
+        and re.search(r'(?:写出|编写|撰写|创作|生成|输出|续写|改写|修改|修订|继续|接着|写|保存|导出)', target_text)
+    ):
+        delivery_type = 'outline' if author_hand_edited else 'episode_outline'
+    # 4. 全书改编大纲 / 总纲 / 章纲 / 卷纲 / 梗概。
+    elif re.search(r'(?:改编大纲|全书大纲|全书梗概|大纲|章纲|卷纲|总纲|提纲|梗概)', target_text):
+        delivery_type = 'outline'
+    # 5. 设定档案 / 人物小传 / 上架资料。
+    elif re.search(r'(?:设定档案|人物小传|角色档案|世界观|上架资料)', target_text):
+        delivery_type = 'document'
+    else:
+        return None
+
+    return {
+        'delivery_type': delivery_type,
+        'requested_episodes': req_episodes or None,
+        'min_episode': min_episode,
+        'requested_chapters': req_chapters or None,
+        'books': list(directive.get('books') or []),
+        'author_hand_edited': author_hand_edited,
+    }
+
+
+def _novel_v12_save_nudge(state, final_response, session_id, *, attempt=0, total_attempts=0, max_total_attempts=0):
+    """小说 Agent V1.2 写完正文但以纯文本结束本跳时，给一次受控续跳让模型自行调用保存或按规范修订。
+
+    宿主绝不替模型切分或代存稿件：
+    - 仅作用于获批的 novel-1-2，共用可信本轮授权判定（拒存/只读/仅纠正/来源不可信一律放行不催）；
+    - 先从用户原话定交付类型与明确范围，再校验展示文本的顶层结构、集号/章号与单集字数（450–600 汉字），
+      单集解析失败、多集混写或短稿绝不降级成普通大纲保存；
+    - 区分忽略、工具失败与真实入库三态：真实入库后交付下一独立目标时走 delivery_progress 受控额度，
+      临近整轮硬上限前明确提示收批，绝不先展示下一集再无声结束。
+    """
+    if not isinstance(final_response, str) or not final_response.strip():
+        return None
+    turn_id = str(state.get('turn_id') or '').strip()
+    if not turn_id:
+        return None
+
+    from .delivery_authorization import turn_write_authorization
+    auth = turn_write_authorization(session_id, turn_id)
+    if not (auth['trusted'] and auth['allow_nudge'] and auth['write_allowed']):
+        return None
+
+    intent = _resolve_novel12_delivery_intent(auth)
+    if intent is None:
+        return None
+
+    from .agent_delivery import novel_chapter_body
+    from .document_evidence import check_episode_outline_length, episode_outline_from_reply
+    from . import reply_text
+
+    unsaved = reply_text.pending_unsaved_reply_info(session_id, turn_id)
+    if unsaved is None or not unsaved.text:
+        return None
+    cleaned = reply_text._manuscript_text(final_response)
+    compact = reply_text._compact(cleaned)
+    if len(compact) < 80 or reply_text.work_note(None, cleaned):
+        return None
+    if reply_text._compact(reply_text._manuscript_text(unsaved.text)) != compact:
+        return None
+    if _looks_like_direction_menu(cleaned):
+        return None
+
+    with _LOCK:
+        saved_count = int(state.get('self_delivery_saved_count') or 0)
+        saved_targets = set(state.get('self_delivery_saved_targets') or ())
+        saved_digests = set(state.get('self_delivery_saved_digests') or ())
+        awaiting_save = bool(state.get('self_delivery_awaiting_save'))
+        pending_mode = str(state.get('self_delivery_pending_mode') or '')
+        last_event = str(state.get('self_delivery_last_event') or 'none')
+        correction_count = int(state.get('self_delivery_correction_count') or 0)
+        nudged_digests = set(state.get('self_delivery_nudged_digests') or ())
+        state['self_delivery_intent_type'] = intent['delivery_type']
+
+    # 若上次已发出“立即调用保存”的提醒而模型未调工具直接停在纯文本，视为忽略并立即止步防循环。
+    if awaiting_save and pending_mode == 'save':
+        return None
+    if _looks_like_delivery_closing(cleaned, saved_count):
+        return None
+
+    digest = reply_text._text_digest(cleaned)
+    if digest in nudged_digests or digest in saved_digests:
+        return None
+
+    delivery_type = intent['delivery_type']
+    req_episodes = intent['requested_episodes']
+    min_episode = intent.get('min_episode')
+    req_chapters = intent['requested_chapters']
+    book_hint = f'《{intent["books"][0]}》' if intent['books'] else '《书名》'
+    near_cap = bool(max_total_attempts and (total_attempts + 1) >= max_total_attempts)
+    tail_close = (
+        '这是本轮最后一次保存额度：请仅调用保存工具落库本份稿件，保存成功后立即结束本批并清晰说明已交付范围与下一集起点，不要在本轮继续展示下一集。'
+        if near_cap else
+        '保存成功后，若本轮还有未交付的后续集数再继续逐集核验、展示并保存；全部完成后简短收尾并给出下一步建议卡。'
+    )
+
+    nudge = None
+    mode = 'save'  # 'save' 表示合规成稿直接保存；'correct' 表示结构/范围/字数未达标需模型重写
+    target_key = None
+
+    if delivery_type == 'episode_outline':
+        units = reply_text._candidate_heading_units(cleaned)
+        ep_nums = sorted(n for u, n in (units or set()) if u == '集')
+        ep_outline = episode_outline_from_reply(final_response)
+        # 多集混写或单集顶层格式不合规：绝不降级成普通 kind="outline"，要求模型按单集规则重写。
+        if len(ep_nums) > 1 or not ep_outline:
+            mode = 'correct'
+            nudge = (
+                '你刚才展示的单集细纲未满足小说 V1.2 的单集格式要求（每次只能单独展示一集，首行独占一行写“第X集 集名”，'
+                '不能在同一条回复里混写多集，也不能省略独立集标题）。请先用 drama_agent_document(action="check", '
+                'kind="outline", episode_outline_length=true, content=本集完整标题和细纲) 核对单集正文字数至 450–600 汉字，'
+                '通过后再单独完整展示这一集，并用 drama_agent_document(action="save", kind="outline", '
+                f'name="{book_hint}第X集细纲 V1", episode_outline_length=true, from_reply=true) 保存。'
+            )
+        else:
+            title_line = ep_outline.splitlines()[0].strip()
+            ep_units = reply_text._candidate_heading_units(ep_outline, first_line_only=True) or set()
+            ep_num = next((n for u, n in ep_units if u == '集'), None)
+            if (req_episodes and (ep_num is None or ep_num not in req_episodes)) or (
+                min_episode is not None and (ep_num is None or ep_num < min_episode)
+            ):
+                mode = 'correct'
+                wanted = (
+                    '、'.join(f'第{n}集' for n in sorted(req_episodes))
+                    if req_episodes else f'第{min_episode}集起'
+                )
+                nudge = (
+                    f'本轮用户明确要求交付的是 {wanted} 的单集细纲，而刚才展示的是「{title_line}」（不在请求范围内），请勿保存错集。'
+                    f'请按要求改为编写 {wanted} 的单集细纲，先用 episode_outline_length=true 核验正文至 450–600 汉字，再单独展示并保存。'
+                )
+            else:
+                chk = check_episode_outline_length(ep_outline)
+                if not chk.get('ok'):
+                    mode = 'correct'
+                    actual = chk.get('han_characters', 0)
+                    nudge = (
+                        f'刚才展示的单集细纲「{title_line}」正文约 {actual} 个汉字，未达到单集 450–600 汉字要求，不能直接保存。'
+                        '请按字数要求补足或精简后，先调用 drama_agent_document(action="check", kind="outline", '
+                        'episode_outline_length=true, content=修改后完整单集细纲) 核验通过，再单独展示完整细纲并用 '
+                        f'drama_agent_document(action="save", kind="outline", name="{book_hint}第{ep_num or "X"}集细纲 V1", '
+                        'episode_outline_length=true, from_reply=true) 保存。'
+                    )
+                else:
+                    target_key = _delivery_target_key('episode_outline', number=ep_num, name=title_line)
+                    if target_key in saved_targets:
+                        return None
+                    nudge = (
+                        f'你刚才已经在回复中完整展示了单集细纲「{title_line}」，尚未调用保存工具生成稿件卡与 Word。'
+                        f'请现在直接调用 drama_agent_document(action="save", kind="outline", name="{book_hint}第{ep_num or "X"}集细纲 V1", '
+                        'episode_outline_length=true, from_reply=true) 保存刚写出的这份正文（系统会自动承接刚才写出的正文，不要重复输出全文）。'
+                        + tail_close
+                    )
+
+    elif delivery_type == 'novel':
+        novel_body = novel_chapter_body(final_response)
+        # 严格检查章节正文结构，缺少独立章标题时绝不降级成普通大纲。
+        if not novel_body or len(reply_text._compact(novel_body)) < 160:
+            mode = 'correct'
+            nudge = (
+                '本轮要求交付小说章节正文，但刚才回复缺少规范的独立章标题开头（首行独占一行写“第X章 章名”，其后空行写完整故事正文），'
+                '不能按普通大纲保存。请从规范章标题开始完整写出本章正文，再用 drama_agent_document(action="save", kind="novel", '
+                f'name="{book_hint}第X章", from_reply=true) 保存。'
+            )
+        else:
+            title_line = novel_body.splitlines()[0].strip()
+            ch_units = reply_text._candidate_heading_units(novel_body, first_line_only=True) or set()
+            ch_num = next((n for u, n in ch_units if u == '章'), None)
+            if req_chapters and (ch_num is None or ch_num not in req_chapters):
+                mode = 'correct'
+                wanted = '、'.join(f'第{n}章' for n in sorted(req_chapters))
+                nudge = (
+                    f'本轮用户要求的是 {wanted} 的小说正文，刚才展示的是「{title_line}」，请勿保存错章；'
+                    f'请改为完整写出 {wanted} 的小说正文后再按 kind="novel", from_reply=true 保存。'
+                )
+            else:
+                target_key = _delivery_target_key('novel', number=ch_num, name=title_line)
+                if target_key in saved_targets:
+                    return None
+                nudge = (
+                    f'你刚才已经在回复中完整写出了章节正文「{title_line}」，尚未调用保存工具生成稿件卡与 Word。'
+                    f'请现在直接调用 drama_agent_document(action="save", kind="novel", name="{book_hint}第{ch_num or "X"}章", '
+                    'from_reply=true) 保存刚写出的这份正文（系统会自动承接刚才写出的正文，不要重复输出全文）；保存完成后简短收尾并给出下一步建议卡。'
+                )
+
+    elif delivery_type == 'analysis':
+        if req_chapters:
+            units = reply_text._candidate_heading_units(cleaned)
+            actual_chapters = {n for u, n in (units or set()) if u == '章'}
+            if units is None or not req_chapters.issubset(actual_chapters):
+                mode = 'correct'
+                missing = sorted(req_chapters - actual_chapters)
+                miss_text = '、'.join(f'第{n}章' for n in missing) if missing else '部分章节内容不完整'
+                nudge = (
+                    f'本轮要求的逐章摘要范围尚未写全（缺少或为空壳：{miss_text}），暂不能保存。'
+                    '请按每章独立标题加完整摘要正文（或“第X章 章名：完整摘要”）补齐全部目标章节，'
+                    '完整展示后再调用 drama_agent_document(action="save", kind="analysis", name="具体摘要稿件名", from_reply=true) 保存。'
+                )
+        if nudge is None:
+            if len(compact) < 180:
+                return None
+            target_key = _delivery_target_key('analysis')
+            if target_key in saved_targets:
+                return None
+            nudge = (
+                '你刚才已经在回复中完整写出了分析/逐章摘要稿件，尚未调用保存工具生成稿件卡与 Word。'
+                '请现在直接调用 drama_agent_document(action="save", kind="analysis", name="具体稿件名", from_reply=true) '
+                '保存刚写出的这份正文（系统会自动承接刚才写出的正文，不要重复输出全文）；保存完成后简短收尾并给出下一步建议卡。'
+            )
+
+    elif delivery_type == 'outline':
+        if len(compact) < 180:
+            return None
+        # 全书改编大纲 / 总纲 / 手改稿：绝不截取尾部单集，整篇按 kind="outline" 提示保存。
+        target_key = _delivery_target_key('outline')
+        if target_key in saved_targets:
+            return None
+        nudge = (
+            '你刚才已经在回复中完整写出了大纲正文，尚未调用保存工具生成稿件卡与 Word。'
+            f'请现在直接调用 drama_agent_document(action="save", kind="outline", name="{book_hint}改编大纲 V1", from_reply=true) '
+            '保存刚才写出的完整大纲（将书名与版本替换为实际稿名；系统会自动承接完整正文，不要重复输出全文）；保存完成后简短收尾并给出下一步建议卡。'
+        )
+
+    elif delivery_type == 'document':
+        if len(compact) < 180:
+            return None
+        target_key = _delivery_target_key('document')
+        if target_key in saved_targets:
+            return None
+        nudge = (
+            '你刚才已经在回复中完整写出了设定/资料文档，尚未调用保存工具生成稿件卡与 Word。'
+            '请现在直接调用 drama_agent_document(action="save", kind="document", name="具体文档名", from_reply=true) '
+            '保存刚写出的这份正文（系统会自动承接刚才写出的正文，不要重复输出全文）；保存完成后简短收尾并给出下一步建议卡。'
+        )
+
+    if not nudge:
+        return None
+
+    # 纠错类提醒最多给 2 次，且不享真实进展豁免；合规新目标保存提醒仅在首次交付或真实落库后切换到不同目标时享 delivery_progress 额度。
+    if mode == 'correct':
+        if correction_count >= 2:
+            return None
+        delivery_progress = False
+    else:
+        delivery_progress = (
+            last_event != 'tool_failed'
+            and target_key is not None
+            and target_key not in saved_targets
+            and (saved_count == 0 or last_event == 'saved')
+        )
+
+    with _LOCK:
+        nudged = state.setdefault('self_delivery_nudged_digests', set())
+        if digest in nudged:
+            return None
+        nudged.add(digest)
+        state['self_delivery_awaiting_save'] = True
+        state['self_delivery_pending_mode'] = mode
+        state['self_delivery_pending_seq'] = unsaved.seq
+        state['self_delivery_pending_digest'] = digest
+        state['self_delivery_last_event'] = 'nudged'
+        if mode == 'correct':
+            state['self_delivery_correction_count'] = int(state.get('self_delivery_correction_count') or 0) + 1
+    return {'action': 'continue', 'message': nudge, 'delivery_progress': delivery_progress}
+
+
+def _revision_verdict(*,session_id='',final_response='',coding=False,attempt=0,total_attempts=0,max_total_attempts=0):
     """模型准备结束本轮时把关：回复里写了稿件却没保存，就按正常流程保存并核验；未通过且还有返修机会时让本轮继续返修。
 
     重放正式版员工的真实会话时，多集稿件的轮次里模型常常只在回复中写出正文、不调用保存，核验只能在收尾
@@ -1031,10 +1530,15 @@ def _revision_verdict(*,session_id='',final_response='',coding=False):
     try:
         if not _creative(session_id) or active_agent(session_id)=='oa6-1':
             return None
-        # 小说 Agent 只保留它自己用工具保存的稿件。收尾补存按剧本的标题规则切分回复，测试版里把小说 Agent 的
-        # 建项汇总从“3. **《第十三节车厢》**”切开，存成了一份假小说稿。
+        # 小说 Agent 只保留它自己用工具保存的稿件：宿主绝不按剧本标题规则代存；
+        # 仅获批的小说 V1.2 在写完正文停住时启用受控续跳，V1.0/V1.1 保持原收尾逻辑。
         if _self_delivering(session_id):
-            return None
+            if active_agent(session_id) != 'novel-1-2':
+                return None
+            return _novel_v12_save_nudge(
+                state, final_response, session_id,
+                attempt=attempt, total_attempts=total_attempts, max_total_attempts=max_total_attempts,
+            )
         if not state['last'] and not _deliverable_requested(state,session_id):
             return None
         source = (state.get('contract') or {}).get('source') or {}

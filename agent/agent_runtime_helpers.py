@@ -20,7 +20,8 @@ from agent.message_sanitization import (
     _FULL_ARGS_LOG_BOUND, coalesce_tool_call_id, coerce_tool_name, tool_call_id_variants, tool_result_id_variants
 )
 from agent.message_metadata import (
-    TOOL_CALL_UIDS, merge_tool_call_uids, per_occurrence_tool_call_uids, record_absorbed_message)
+    TOOL_CALL_UIDS, VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY,
+    merge_tool_call_uids, per_occurrence_tool_call_uids, record_absorbed_message)
 from agent.prompt_builder import STEER_DISPLAY_KIND, steer_user_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from agent.think_scrubber import THINK_TAG_NAMES
@@ -486,6 +487,86 @@ def _remember_absorbed_row(survivor: Dict[str, Any], dropped: Dict[str, Any], *,
         record_absorbed_message(survivor, dropped)
 
 
+_VERIFY_FOLD_SKIP_KEYS = frozenset({
+    "role", "content", "api_content", "finish_reason", "tool_calls",
+    "reasoning_content", "reasoning", "reasoning_details",
+    "codex_reasoning_items", "codex_message_items",
+    "display_kind", "display_metadata", "_row_id", "_absorbed_row_ids",
+    "_db_persisted", "_db_row_snapshot", "_canonical_row",
+    "message_uid", "_absorbed_message_uids", TOOL_CALL_UIDS,
+})
+
+
+def _is_empty_message_content(content: Any) -> bool:
+    """严格判定消息内容是否确无载荷：仅 None、空白字符串或全部为空白文本块的 list 返回 True，绝不把图片或非文本块当空文本。"""
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                return False
+            if part.get("type") not in ("text", "input_text", "output_text"):
+                return False
+            text = part.get("text")
+            if not isinstance(text, str) or text.strip():
+                return False
+        return True
+    return False
+
+
+def _fold_verify_tool_followup(prev: Dict[str, Any], msg: Dict[str, Any]) -> bool:
+    """将紧随 verify_hook_continue 后的无载荷工具跳或已确认承接前文的过渡语工具跳合入 *prev*。
+
+    保持 *prev* 的正文与 ``api_content`` 原始字节完全不变（不触发 strip、不破坏缓存字节），
+    同时复用发送侧合并原则保留后跳的 ``tool_calls``、工具调用 UID 映射、推理字段与有序签名明细。
+    """
+    prev_calls = list(prev.get("tool_calls") or [])
+    new_calls = list(msg.get("tool_calls") or [])
+    if new_calls:
+        prev["tool_calls"] = prev_calls + new_calls
+        # 保留每次工具调用持久化时生成的逐次内部 UID 映射，确保恢复后调用与结果配对一致。
+        if isinstance(extra := msg.get(TOOL_CALL_UIDS), dict) and extra:
+            prev[TOOL_CALL_UIDS] = merge_tool_call_uids(
+                per_occurrence_tool_call_uids(
+                    own if isinstance(own := prev.get(TOOL_CALL_UIDS), dict) else {}, prev_calls),
+                per_occurrence_tool_call_uids(extra, new_calls))
+    elif prev_calls:
+        prev["tool_calls"] = prev_calls
+    else:
+        prev.pop("tool_calls", None)
+
+    for field in ("reasoning_content", "reasoning"):
+        prev_val = prev.get(field)
+        new_val = msg.get(field)
+        if not prev_val and new_val:
+            prev[field] = new_val
+        elif (
+            isinstance(prev_val, str) and isinstance(new_val, str)
+            and prev_val.strip() and new_val.strip() and new_val != prev_val
+        ):
+            prev[field] = prev_val + "\n" + new_val
+
+    for list_field in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
+        prev_items = prev.get(list_field)
+        new_items = msg.get(list_field)
+        if isinstance(prev_items, list) and isinstance(new_items, list):
+            prev[list_field] = [*prev_items, *new_items]
+        elif not prev_items and new_items is not None:
+            prev[list_field] = list(new_items) if isinstance(new_items, list) else new_items
+
+    for key, value in msg.items():
+        if key not in _VERIFY_FOLD_SKIP_KEYS and key not in prev and value is not None:
+            prev[key] = value
+
+    if msg.get("finish_reason"):
+        prev["finish_reason"] = msg["finish_reason"]
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    prev.pop(_DB_PERSISTED_MARKER, None)
+    return _is_empty_message_content(msg.get("content"))
+
+
 def _merge_consecutive_assistants(messages: List[Dict]) -> Tuple[List[Dict], int]:
     """Pass 0: merge consecutive assistant turns (codex interims exempt)."""
     repairs = 0
@@ -497,8 +578,21 @@ def _merge_consecutive_assistants(messages: List[Dict]) -> Tuple[List[Dict], int
             and isinstance(msg, dict) and msg.get("role") == "assistant"
             and not _is_codex_interim(msg) and not _is_codex_interim(prev)
         ):
-            # A provisional verification candidate is superseded, not unioned.
-            if prev.get("finish_reason") in {"verification_required", "verify_hook_continue"}:
+            # 仅当后继 assistant 确为替代性的新回复时才弃用前置候选；若前置是 pre_verify 续跳留下的正文、
+            # 且后继为确无载荷的纯工具调用或经持久化元数据确认承接前文的保存过渡语工具跳，
+            # 保留前文与 api_content 原字节并合入工具调用及推理字段。
+            msg_meta = msg.get("display_metadata")
+            is_verified_preserve_followup = (
+                prev.get("finish_reason") == "verify_hook_continue"
+                and bool(msg.get("tool_calls"))
+                and (
+                    _is_empty_message_content(msg.get("content"))
+                    or (isinstance(msg_meta, dict) and msg_meta.get(VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY) is True)
+                )
+            )
+            if is_verified_preserve_followup:
+                _remember_absorbed_row(prev, msg, folded=_fold_verify_tool_followup(prev, msg))
+            elif prev.get("finish_reason") in {"verification_required", "verify_hook_continue"}:
                 _remember_absorbed_row(msg, prev, folded=False)
                 collapsed[-1] = msg
             else:

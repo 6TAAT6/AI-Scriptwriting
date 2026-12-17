@@ -12,7 +12,9 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Dict, Optional, Tuple
 
-from agent.message_metadata import append_message
+from agent.message_metadata import (
+    VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY, append_message, consume_verify_followup_preserved,
+)
 from agent.message_sanitization import coalesce_tool_call_id, normalize_provider_tool_call_ids
 from agent.turn_preflight import compress_after_tool_results
 from agent.turn_tool_validation import validate_tool_calls
@@ -161,6 +163,18 @@ def run_tool_round(
             agent.stream_delta_callback(None)
 
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    # 若工具执行中间件确认本跳过渡语/空正文承接了紧邻前一条 verify_hook_continue 的正文，
+    # 则把可持久化元数据写入当前 assistant 行，SessionDB 重载折叠时保留前文而不发往模型。
+    _req_id = getattr(agent, "_current_api_request_id", None) or ""
+    if consume_verify_followup_preserved(agent.session_id or "", _req_id):
+        _meta = dict(assistant_msg.get("display_metadata") or {})
+        _meta[VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY] = True
+        assistant_msg["display_metadata"] = _meta
+        _row_id = assistant_msg.get("_row_id")
+        _db = getattr(agent, "_session_db", None)
+        if _db is not None and isinstance(_row_id, int) and not isinstance(_row_id, bool):
+            with suppress(Exception):
+                _db.merge_message_display_metadata(_row_id, {VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY: True})
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)

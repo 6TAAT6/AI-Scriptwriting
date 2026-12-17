@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+from threading import Lock
 from time import time as wall_time
 from uuid import uuid4
 from typing import Any, List, Mapping, MutableMapping, Optional, TypeVar
@@ -250,6 +251,36 @@ def stamp_message_timestamp(
     if message.get("timestamp") is None:
         message["timestamp"] = wall_time() if timestamp is None else timestamp
     return message
+
+
+# 持久化在 display_metadata 里的内部标记：仅当工具跳经由插件确认承接了紧邻前一条 verify_hook_continue
+# 回复的正文（如纯保存过渡语）时置 True，绝不发往模型；SessionDB 重载折叠时据此保留前跳正文而不凭中文词猜测。
+VERIFY_FOLLOWUP_PRESERVE_PRIOR_KEY = "preserve_prior_verify_content"
+_VERIFY_FOLLOWUP_LOCK = Lock()
+_VERIFY_FOLLOWUP_PRESERVED: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
+
+
+def mark_verify_followup_preserved(session_id: str, api_request_id: str) -> None:
+    """记录本次工具调用跳确已承接同轮前置待核验正文，供工具回合结束后写入可持久化 display_metadata。"""
+    if not session_id or not api_request_id:
+        return
+    from hermes_constants import hermes_home_key
+    key = (hermes_home_key(), str(session_id), str(api_request_id))
+    with _VERIFY_FOLLOWUP_LOCK:
+        _VERIFY_FOLLOWUP_PRESERVED.pop(key, None)
+        _VERIFY_FOLLOWUP_PRESERVED[key] = True
+        while len(_VERIFY_FOLLOWUP_PRESERVED) > 1024:
+            _VERIFY_FOLLOWUP_PRESERVED.popitem(last=False)
+
+
+def consume_verify_followup_preserved(session_id: str, api_request_id: str) -> bool:
+    """原子消费本次工具跳的“保留前跳待核验正文”标记。"""
+    if not session_id or not api_request_id:
+        return False
+    from hermes_constants import hermes_home_key
+    key = (hermes_home_key(), str(session_id), str(api_request_id))
+    with _VERIFY_FOLLOWUP_LOCK:
+        return _VERIFY_FOLLOWUP_PRESERVED.pop(key, False)
 
 
 def append_message(

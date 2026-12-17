@@ -661,6 +661,20 @@ class SessionMessagesMixin:
             return True
         return self._execute_write(_do)
 
+    def merge_message_display_metadata(self, message_row_id: int, updates: Dict[str, Any]) -> bool:
+        """原子合并更新单条消息行的 ``display_metadata`` JSON 字段（不改动正文与模型可见列）。"""
+        if message_row_id is None or not isinstance(updates, dict) or not updates:
+            return False
+        def _do(conn):
+            row = conn.execute("SELECT display_metadata FROM messages WHERE id = ?", (message_row_id,)).fetchone()
+            if row is None:
+                return False
+            meta = self._decode_display_metadata(row[0]) or {}
+            meta.update(updates)
+            conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), message_row_id))
+            return True
+        return self._execute_write(_do)
+
     def _reaction_list(self, meta: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Well-formed (dict) reactions stored under ``REACTIONS_METADATA_KEY``."""
         reactions = (meta or {}).get(self.REACTIONS_METADATA_KEY)

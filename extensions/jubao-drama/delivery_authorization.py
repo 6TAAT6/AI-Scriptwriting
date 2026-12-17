@@ -199,14 +199,19 @@ _QUOTED_TEXT = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|`[
 _BOOK_TITLE = re.compile(r'《([^》\n]{1,80})》')
 _SAVE_LEAD = r'(?:(?:本|这(?:一)?)(?:轮|次)|当前|最后|现在|请|先|再|并且|并|也|且|但是|但|改为|需要|可以|允许|然后|随后|直接|务必|帮我|给我|立即|顺便|重新)'
 _SAVE_ACTION_TAIL = r'(?:保存|另存|存稿|归档|导出|建文件|(?:生成|输出|转(?:化|换)?|写(?:入|进|成)?)(?:成|为|进|入)?(?:新|独立|本地)?(?:稿件|文档|文件|word(?:\s*文档|\s*文件)?|docx))'
-_SAVE_DENY_MID = r'(?:(?:再|另行|自动|重新|先|帮我|给我|替我|为我|帮|给|为)\s*){0,3}'
+_SAVE_DENY_MID = r'(?:(?:再|另行|自动|重新|先|分别|特别|单独|逐集|逐章|帮我|给我|替我|为我|帮|给|为)\s*){0,4}'
 _SAVE_DENY = re.compile(
-    rf'(?:不要|不再|不用|无需|不需要|不必|不需|禁止|不得|(?<!能)不能|请勿|勿|别|先别|先不要|取消|撤回|停止|暂停|暂不|不){_SAVE_DENY_MID}{_SAVE_ACTION_TAIL}'
-    rf'|(?:不要|不再|不用|无需|不需要|不必|不需|禁止|不得|(?<!能)不能|请勿|勿|别|先别|先不要|不)\s*{_SAVE_DENY_MID}(?:把|将)[^:：。！？!?\n]{{1,60}}?{_SAVE_ACTION_TAIL}'
+    rf'(?:不要|不再|不用|无需|不需要|不必|不需|禁止|不得|(?<!能)不能|请勿|勿|先别|先不要|别|取消|撤回|撤销|停止|暂停|暂不|不)\s*{_SAVE_DENY_MID}{_SAVE_ACTION_TAIL}'
+    rf'|(?:不要|不再|不用|无需|不需要|不必|不需|禁止|不得|(?<!能)不能|请勿|勿|先别|先不要|别|取消|撤回|撤销|不)\s*{_SAVE_DENY_MID}(?:把|将)[^:：。！？!?\n]{{1,60}}?{_SAVE_ACTION_TAIL}'
+    rf'|(?:取消|撤回|撤销)(?:刚才|刚刚|之前|先前|关于|这(?:次|轮)?)?(?:的)?[^:：。！？!?\n]{{0,18}}?{_SAVE_ACTION_TAIL}(?:的)?(?:要求|指令|安排|操作)?'
     r'|^(?:算了|不用了|不要了|取消保存|撤回保存|别保存了?|不用保存了?|不要保存了?|先不保存了?|先别保存了?)[。！!.\s]*$',
     re.I,
 )
-_STRONG_DENY_PREFIX = ('不要', '不再', '不用', '无需', '不需要', '不必', '不需', '禁止', '不得', '不能', '请勿', '勿', '别', '先别', '先不要', '取消', '撤回', '停止', '暂停', '暂不', '算了')
+_STRONG_DENY_PREFIX = ('不要', '不再', '不用', '无需', '不需要', '不必', '不需', '禁止', '不得', '不能', '请勿', '勿', '先别', '先不要', '别', '取消', '撤回', '撤销', '停止', '暂停', '暂不', '算了')
+# 仅在“别”确实构成修饰副词“分别/特别”且前字不组成“部分/身份/积分”等名词时，跳过该单字“别”匹配；外层否定与撤回仍优先命中。
+_BIE_ADVERB_PREFIX = re.compile(
+    r'(?:(?<![部水身成积得满年月时天充过十百千万几多少一二三四五六七八九两区划细拆平瓜等总本原自])分|(?<![独奇模特因])特)$'
+)
 # 仅在同一分句存在明确责问“未履行保存”的副词或责怪词时排除单字“不”否定；绝不凭“还是 / 能不能 / 问号”放过拒绝或撤回。
 _SAVE_COMPLAINT_PREFIX = re.compile(
     r'(?:一直|老是|总是|(?:怎么|为啥|为什么|为何)还?|根本|居然|竟然|迟迟|死活)\s*$'
@@ -270,13 +275,15 @@ _REQ_KIND_PATTERNS = (
 
 
 def _is_save_denial(clause):
-    """逐项核对分句内所有否定命中：明确拒绝、撤回和请求不执行优先；仅明确责问助手未履行保存时排除单字“不”否定。"""
-    found = False
+    """逐项核对分句内所有否定命中：先识别整句否定/撤回，再区分修饰副词“分别/特别”，最后仅对明确责问未履行排除单字“不”。"""
     for match in _SAVE_DENY.finditer(clause):
-        found = True
         matched_text = match.group(0)
         prefix = clause[:match.start()]
         tail = clause[match.end():]
+        # 仅当单字“别”确实构成修饰副词“分别/特别”（而非“这个别/这部分别”）时跳过本次子匹配；
+        # 若外层存在“不要分别保存/取消分别保存/撤回刚才分别保存的要求”，外层命中已以强禁止词开头并返回 True。
+        if matched_text.startswith('别') and _BIE_ADVERB_PREFIX.search(prefix):
+            continue
         # 强禁止词或以“了”收尾的撤回（如“还是不保存了”）一律判为禁止。
         if matched_text.startswith(_STRONG_DENY_PREFIX) or re.match(r'^了(?:[。！!？?\s]*)$', tail.strip()):
             return True
@@ -302,7 +309,14 @@ def parse_save_directive(user_message):
     body = normalized.split(marker, 1)[1] if normalized.startswith('【本轮语言偏好】\n') and marker in normalized else normalized
     body = re.split(r'\n\n--- (?:Attached Context|Context Warnings) ---', body, maxsplit=1)[0]
     body = re.sub(r'(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*$|\Z)', '', body)
-    body = re.sub(r'(?:撤回|取消)(?:刚才|之前)?[“「"](?:不保存|不另存|只读|不导出)[”」"](?:的)?(?:要求|限制|指令)', '撤回不保存要求', body)
+    body = re.sub(r'(?:撤回|取消|撤销)(?:刚才|刚刚|之前|先前)?\s*[“「"](?:不保存|不另存|只读|不导出)[”」"](?:的)?(?:要求|限制|指令)', '撤回不保存要求', body)
+    # 仅在明确撤回/取消指令内展开带引号的保存动作（如“撤回刚才‘分别保存’的要求”），继续排除普通对白引号。
+    body = re.sub(
+        r'(撤回|取消|撤销)((?:刚才|刚刚|之前|先前|关于)?)\s*[“「"]([^”」"\n]{1,24}(?:保存|另存|存稿|归档|导出|文件|文档|word|docx)[^”」"\n]{0,12})[”」"]((?:的)?(?:要求|限制|指令|安排|操作)?)',
+        lambda m: f'{m[1]}{m[2]}{m[3]}{m[4]}',
+        body,
+        flags=re.I,
+    )
     # 在切句之前移除完整配对引文，防止多句引号对白被句号劈开后混入指令。
     no_quotes = _QUOTED_TEXT.sub('', body)
     books = []
@@ -338,7 +352,13 @@ def parse_save_directive(user_message):
                 _EVALUATION_ONLY.search(sentence)
                 and not _DELIVERY_ACTION_OR_MISSING.search(sentence)
             )
-            for part in re.split(r'[，,、]', sentence):
+            # 保护集号/章号枚举中的顿号（如“不要把第1、2集分别保存”），避免切句将外层否定与动作劈开。
+            protected_sentence = re.sub(
+                r'(?<=[0-9〇零一二三四五六七八九十百千两第集章回])、(?=[0-9〇零一二三四五六七八九十百千两第])',
+                '和',
+                sentence,
+            )
+            for part in re.split(r'[，,、]', protected_sentence):
                 part = re.sub(r'^\s*(?:[-*+]\s+|\d+[.、]\s*)', '', part).strip()
                 if part:
                     directives.append((part, sentence_is_confirm_q, sentence_is_eval_only))
@@ -351,7 +371,7 @@ def parse_save_directive(user_message):
     for clause, sentence_is_confirm_q, sentence_is_eval_only in directives:
         clean_clause = clause.rstrip('。！!；; ')
         direct = re.sub(rf'^(?:{_SAVE_LEAD}\s*)*', '', clean_clause)
-        if re.match(r'(?:撤回|取消).{0,12}(?:不保存|不另存|只读|不导出)(?:的)?(?:要求|限制|指令)?', direct):
+        if re.match(r'(?:撤回|取消|撤销).{0,12}(?:不保存|不另存|只读|不导出)(?:的)?(?:要求|限制|指令)?', direct):
             auto_allowed = True
             continue
         direct_no_keep = re.sub(r'^(?:不改稿|不重写|不要改稿|不要重写)(?:也|且|并)?', '', direct)
@@ -390,6 +410,116 @@ def parse_save_directive(user_message):
         'books': books,
         'direct_text': direct_text,
         'wants_latest': bool(_LATEST_VERSION_HINT.search(direct_text)),
+    }
+
+
+def turn_write_authorization(session_id: str, turn_id: str = '') -> dict:
+    """基于可信本轮用户原话计算确定性的写库/续跳/跨跳承接授权，供提醒钩子与保存工具共同强制执行。"""
+    from . import requirement_control
+    from .agent_profiles import active_agent
+    from .task_requirement_extract import extract as extract_task
+
+    state = requirement_control._current(session_id) if session_id else None
+    if state is None:
+        return {
+            'has_state': False, 'trusted': False, 'turn_match': False,
+            'write_allowed': True, 'cross_hop_allowed': True, 'allow_nudge': False,
+            'denied_save': False, 'read_only': False, 'correction_only': False, 'explain_only': False,
+            'has_deliverable_creation': False,
+            'reason': '', 'directive': parse_save_directive(''), 'task': {}, 'raw_text': '',
+            'turn_id': str(turn_id or ''),
+        }
+
+    state_turn_id = str(state.get('turn_id') or '').strip()
+    call_turn_id = str(turn_id or '').strip()
+    turn_match = (not call_turn_id) or (not state_turn_id) or (call_turn_id == state_turn_id)
+    contract = state.get('contract') or {}
+    capture_status = str(contract.get('capture_status') or '')
+    source = contract.get('source')
+    raw_text = source.get('original_text') if isinstance(source, dict) and isinstance(source.get('original_text'), str) else ''
+
+    if not turn_match:
+        return {
+            'has_state': True, 'trusted': False, 'turn_match': False,
+            'write_allowed': False, 'cross_hop_allowed': False, 'allow_nudge': False,
+            'denied_save': False, 'read_only': False, 'correction_only': False, 'explain_only': False,
+            'has_deliverable_creation': False,
+            'reason': 'turn_mismatch',
+            'directive': parse_save_directive(''), 'task': dict(contract.get('current_task') or {}),
+            'raw_text': '', 'turn_id': state_turn_id,
+        }
+
+    if (capture_status in {'untrusted_source', 'missing_turn_id', 'delegated_read_only'}
+            or not isinstance(source, dict) or not raw_text.strip()):
+        blocked_write = capture_status == 'delegated_read_only'
+        return {
+            'has_state': True, 'trusted': False, 'turn_match': True,
+            'write_allowed': not blocked_write, 'cross_hop_allowed': False, 'allow_nudge': False,
+            'denied_save': False, 'read_only': blocked_write, 'correction_only': False, 'explain_only': False,
+            'has_deliverable_creation': False,
+            'reason': capture_status or 'untrusted_source',
+            'directive': parse_save_directive(''), 'task': dict(contract.get('current_task') or {}),
+            'raw_text': '', 'turn_id': state_turn_id,
+        }
+
+    cache_key = (state_turn_id, str(source.get('text_sha256') or ''), active_agent(session_id) or '')
+    cached = state.get('_turn_write_auth_cache')
+    if isinstance(cached, tuple) and cached[0] == cache_key:
+        directive, det_task = cached[1], cached[2]
+    else:
+        directive = parse_save_directive(raw_text)
+        _, det_task, _ = extract_task(source, {}, selected_agent=active_agent(session_id) or '')
+        state['_turn_write_auth_cache'] = (cache_key, directive, det_task)
+
+    contract_task = contract.get('current_task') or {}
+    merged_task = {**det_task, **{k: v for k, v in contract_task.items() if v not in (None, '', False)}}
+    # 明确合并双方布尔风控标志（任一确定性提取判为只读/仅纠正即生效，弥补自带协议跳过胶囊提取的空洞）。
+    read_only = bool(contract_task.get('read_only') or det_task.get('read_only'))
+    correction_only = bool(contract_task.get('correction_only') or det_task.get('correction_only'))
+    merged_task['read_only'] = read_only
+    merged_task['correction_only'] = correction_only
+
+    denied_save = not directive.get('auto_allowed', True)
+    explain_only = bool(directive.get('explain_only') and not directive.get('has_edit_or_write'))
+    explicit_save = bool(directive.get('explicit_save'))
+    direct_body = directive.get('direct_text') or ''
+    # 明确区分“先读取原书再交付/写出逐章摘要或稿件”与纯只读核查，避免误杀“请完整读取原书，交付/写出逐章摘要”。
+    has_deliverable_creation = bool(
+        merged_task.get('creative')
+        or (
+            not explain_only
+            and re.search(
+                r'(?:交付|写出|编写|撰写|创作|生成|输出|整理|拆解|拆出|续写|改写|修改|修订|继续|接着)'
+                r'[^。！？\n]{0,32}?'
+                r'(?:逐章摘要|分章摘要|拆书摘要|分集细纲|单集细纲|改编大纲|全书大纲|大纲|细纲|章纲|卷纲|总纲|梗概|'
+                r'小说正文|章节正文|剧本|正文|设定档案|人物小传|冷读|批次审查|审查报告|分析报告|上架资料|第[零〇一二三四五六七八九十百千两\d]+[集章回])',
+                direct_body,
+            )
+        )
+    )
+    if has_deliverable_creation and not denied_save and not correction_only:
+        read_only = False
+        merged_task['read_only'] = False
+
+    reason = ''
+    if denied_save:
+        reason = 'save_denied_by_user'
+    elif correction_only:
+        reason = 'correction_only_turn'
+    elif read_only and not explicit_save:
+        reason = 'read_only_turn'
+    elif explain_only and not explicit_save:
+        reason = 'explain_only_turn'
+
+    write_allowed = not bool(reason)
+    return {
+        'has_state': True, 'trusted': True, 'turn_match': True,
+        'write_allowed': write_allowed, 'cross_hop_allowed': write_allowed, 'allow_nudge': write_allowed,
+        'denied_save': denied_save, 'read_only': read_only,
+        'correction_only': correction_only, 'explain_only': explain_only,
+        'has_deliverable_creation': has_deliverable_creation,
+        'reason': reason, 'directive': directive, 'task': merged_task,
+        'raw_text': raw_text, 'turn_id': state_turn_id,
     }
 
 
