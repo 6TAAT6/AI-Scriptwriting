@@ -194,6 +194,36 @@ test('协议格式轻微偏差与无效单项不会丢掉其他建议，流式�
     { label: '补齐全书设定', prompt: '为《零点站台》整理开书设定档案：世界观规则与人物卡，保存为大纲稿件。' },
     { label: '导入原书 TXT 并对标 V1', prompt: '请分析我上传的小说 TXT，导出 Word，后续再做去 AI 味。' }
   ])
+  // 模型在句号后未先换行直接输出 ```studio-suggestions 代码块时，同样完整剥离为建议卡、不让 JSON 外露。
+  const glued = '前置分析已启动，完成后将直接保存 Word。```studio-suggestions\n' + JSON.stringify(valid) + '\n```'
+  expect(splitSuggestions(glued)).toEqual({
+    text: '前置分析已启动，完成后将直接保存 Word。',
+    suggestions: valid
+  })
+  expect(splitSuggestions('前置分析已启动，完成后将直接保存 Word。```studio-s', true)).toEqual({
+    text: '前置分析已启动，完成后将直接保存 Word。',
+    suggestions: []
+  })
+  // B5：普通代码围栏内注释、四反引号示例、中文引号示例，以及非流式下无效/未闭合的行内示例，均须原样保留且不生成操作卡。
+  const tsCode = '```ts\n// 开头 ```studio-suggestions\nconst x = 1\n```'
+  expect(splitSuggestions(tsCode)).toEqual({ text: tsCode, suggestions: [] })
+  const fourBackticks = '````markdown\n```studio-suggestions\n' + JSON.stringify(valid) + '\n```\n````'
+  expect(splitSuggestions(fourBackticks)).toEqual({ text: fourBackticks, suggestions: [] })
+  const quotedExample = '请不要这样写：“示例：```studio-suggestions\n' + JSON.stringify(valid) + '\n```”'
+  expect(splitSuggestions(quotedExample)).toEqual({ text: quotedExample, suggestions: [] })
+  const invalidGlued = '前置分析已启动。```studio-suggestions\nNOT_JSON\n```'
+  expect(splitSuggestions(invalidGlued)).toEqual({ text: invalidGlued, suggestions: [] })
+  const unclosedGlued = '前置分析已启动。```studio-suggestions\n' + JSON.stringify(valid)
+  expect(splitSuggestions(unclosedGlued)).toEqual({ text: unclosedGlued, suggestions: [] })
+  // B5 复审回归：1) 闭合后仍有说明正文的中段行内示例必须原样保留、零卡；
+  // 2) 无效闭合行内块后的独立标准建议块不得被其闭合围栏吞掉。
+  const midReplyExample = '这是示例，请勿执行。```studio-suggestions\n[{"label":"继续撰写","prompt":"继续撰写下一集。"}]\n```\n上面的数组仅用于说明格式。'
+  expect(splitSuggestions(midReplyExample)).toEqual({ text: midReplyExample, suggestions: [] })
+  const invalidThenValid = '正文。```studio-suggestions\nNOT_JSON\n```\n请继续。\n\n```studio-suggestions\n[{"label":"继续撰写","prompt":"继续撰写下一集。"}]\n```'
+  expect(splitSuggestions(invalidThenValid)).toEqual({
+    text: '正文。```studio-suggestions\nNOT_JSON\n```\n请继续。',
+    suggestions: [{ label: '继续撰写', prompt: '继续撰写下一集。' }]
+  })
 })
 
 test('纯文字行动建议生成可操作卡片；回复里没有建议时不补通用卡片', () => {

@@ -3167,6 +3167,7 @@ export interface SessionActiveItem {
   message_count: number
   model: string
   preview: string
+  provider?: string
   session_key: string
   started_at: number
   status: LiveSessionStatus

@@ -55,6 +55,9 @@ def public_report(report):
     if isinstance(semantic,dict):
         result['semantic_review']={key:deepcopy(semantic[key]) for key in
             ('status','performed','content_sha256','contract_revision','receipt_id') if key in semantic}
+    market_hints=report.get('market_hints')
+    if isinstance(market_hints,list) and market_hints:
+        result['market_hints']=deepcopy(market_hints)
     return result
 
 
@@ -90,12 +93,20 @@ def record(document, session_id, checker=None, *, historical=False):
     return report
 
 
+def apply_quality(document, report):
+    """用最新质量报告统一派生稿件状态与版本范围，并清理不再适用的前稿关联字段。"""
+    document['quality_check'] = report
+    for key in ('previous_document_id', 'previous_content_sha256'):
+        if key in report:
+            document[key] = report[key]
+        else:
+            document.pop(key, None)
+    document['quality_check_scope'] = '记录的用户要求版本 ' + str(report.get('contract_revision', '未知'))
+    document['status'] = 'checked' if report['status'] == 'pass' else 'revision_required'
+
+
 def annotate(document, digest, raw_report):
     if not raw_report or digest != hashlib.sha256(document['content'].encode()).hexdigest():
         return
-    report = json.loads(raw_report)
-    document['quality_check'] = report
-    document.update({key:report[key] for key in ('previous_document_id','previous_content_sha256') if key in report})
-    document['quality_check_scope'] = '记录的用户要求版本 ' + str(report.get('contract_revision', '未知'))
-    document['status'] = 'checked' if report['status'] == 'pass' else 'revision_required'
+    apply_quality(document, json.loads(raw_report))
 

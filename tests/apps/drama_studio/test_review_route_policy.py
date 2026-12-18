@@ -120,13 +120,40 @@ def test_policy_names_operator_endpoints_and_reaches_worker_route(tmp_path, monk
 
 def test_without_policy_or_authorized_endpoint_review_keeps_default_route(tmp_path, monkeypatch):
     home, config = _worker_config(tmp_path, monkeypatch, 'http://127.0.0.1:34001/v1')
-    default = config['auxiliary']['jubao_requirement_extract']
-    assert config['auxiliary']['jubao_requirement_review'] == default
-    # 没有策略接入时仍跟随会话模型，但超时或断连直接换账号默认模型，不在同一接入上再等两轮。
-    assert default['provider'] == 'auto' and default['transient_retries'] == 0 and default['fallback_chain']
+    review_default = config['auxiliary']['jubao_requirement_review']
+    extract_default = config['auxiliary']['jubao_requirement_extract']
+    # 没有策略接入时，审稿保持 auto + 零同接入重试；后台要求提取自动优先直连已授权快模型（低思考、30 秒超时），不再傻等重型主模型。
+    assert review_default['provider'] == 'auto' and review_default['transient_retries'] == 0 and review_default['fallback_chain']
+    assert extract_default['model'] == 'gemini-3.8-flash'
+    assert extract_default['timeout'] == 30 and extract_default['transient_retries'] == 0
+    assert extract_default['reasoning_effort'] == 'low' and 'extra_body' not in extract_default
+    assert extract_default['fallback_chain']
+    assert all((r['provider'], r['model']) != (extract_default['provider'], extract_default['model']) for r in extract_default['fallback_chain'])
+    # 无任何快模型接入时（含 gemini-2.5-pro 这类仅名称带 mini 子串的重型模型与非文本模型），要求提取回退到 auto + 零同接入重试。
+    slow_only_cfg = {
+        **config,
+        'providers': {
+            'p-gemini-pro': {
+                'base_url': 'http://127.0.0.1:34001/scope/g1/v1',
+                'key_env': 'STUDIO_INFERENCE_TOKEN',
+                'transport': 'chat_completions',
+                'models': ['gemini-2.5-pro', 'gemini-embedding-001', 'gemini-2.5-flash-image'],
+            },
+            'p-slow': {
+                'base_url': 'http://127.0.0.1:34001/scope/s1/v1',
+                'key_env': 'STUDIO_INFERENCE_TOKEN',
+                'transport': 'chat_completions',
+                'models': ['gpt-6.2-astra'],
+            },
+        },
+        'model': {'provider': 'p-slow', 'default': 'gpt-6.2-astra', 'api_mode': 'chat_completions'},
+        'auxiliary': {},
+    }
+    slow_extract = profiles._plugin_aux(slow_only_cfg, home)['jubao_requirement_extract']
+    assert slow_extract['provider'] == 'auto' and slow_extract['transient_retries'] == 0
     _write_policy(tmp_path, {'version': 1, 'routes': [{'provider': 'studio-removed', 'model': 'gemini-3.8-flash'},
                                                       {'provider': GEMINI, 'model': 'gpt-6.2-astra'}]})
-    assert profiles._plugin_aux(config, home)['jubao_requirement_review'] == default
+    assert profiles._plugin_aux(config, home)['jubao_requirement_review'] == review_default
 
 
 def test_malformed_or_shared_policy_is_refused(tmp_path):
@@ -181,3 +208,186 @@ def test_primary_failure_switches_to_backup_without_same_provider_retry(tmp_path
     assert primary['reasoning_effort'] == 'low' and primary['response_format']['type'] == 'json_schema'
     assert seen[0][0] != seen[1][0], '主备必须走各自的代理接入'
     assert backup['response_format']['type'] == 'json_schema'
+
+
+def test_b3_fast_extract_excludes_gemini_pro_and_finds_same_provider_and_fourth_provider(tmp_path):
+    """B3：排除 gemini-2.5-pro/嵌入/图片模型，同时不遗漏同接入次选快模型与第 4 个非默认接入的快模型。"""
+    home = tmp_path / 'studio-workers' / ('studio-' + '1' * 20)
+    home.mkdir(parents=True)
+
+    # 1) gemini-2.5-pro 排在 qwen3.8-flash 前面时，绝不能凭 "mini" 子串抢占主路由。
+    cfg_order = {
+        'model': {'provider': 'p-main', 'default': 'gpt-6.2-astra'},
+        'providers': {
+            'p-main': {'base_url': 'http://127.0.0.1:1/m/v1', 'key_env': 'K', 'transport': 'codex_responses', 'models': ['gpt-6.2-astra']},
+            'p-1': {'base_url': 'http://127.0.0.1:1/1/v1', 'key_env': 'K', 'transport': 'chat_completions', 'models': ['gemini-2.5-pro', 'gemini-embedding-001', 'gemini-2.5-flash-image']},
+            'p-2': {'base_url': 'http://127.0.0.1:1/2/v1', 'key_env': 'K', 'transport': 'chat_completions', 'models': ['claude-sonnet-4']},
+            'p-3': {'base_url': 'http://127.0.0.1:1/3/v1', 'key_env': 'K', 'transport': 'chat_completions', 'models': ['deepseek-r1']},
+            'p-4': {'base_url': 'http://127.0.0.1:1/4/v1', 'key_env': 'K', 'transport': 'chat_completions', 'models': ['qwen3.8-flash']},
+        },
+        'auxiliary': {},
+    }
+    ext_4th = profiles._plugin_aux(cfg_order, home)['jubao_requirement_extract']
+    assert ext_4th['provider'] == 'p-4' and ext_4th['model'] == 'qwen3.8-flash'
+
+    # 2) 单接入默认 gpt-6.2-astra、同时授权 gpt-5-mini 时，应直连同接入的 gpt-5-mini。
+    cfg_same = {
+        'model': {'provider': 'p-main', 'default': 'gpt-6.2-astra'},
+        'providers': {
+            'p-main': {'base_url': 'http://127.0.0.1:1/m/v1', 'key_env': 'K', 'transport': 'codex_responses', 'models': ['gpt-6.2-astra', 'gpt-5-mini']},
+        },
+        'auxiliary': {},
+    }
+    ext_same = profiles._plugin_aux(cfg_same, home)['jubao_requirement_extract']
+    assert ext_same['provider'] == 'p-main' and ext_same['model'] == 'gpt-5-mini'
+    assert ext_same['reasoning_effort'] == 'low'
+
+
+def test_b4_fast_extract_reasoning_effort_projects_to_chat_and_responses_wire_and_respects_fallback_efforts(tmp_path, monkeypatch):
+    """B4：无策略快提取任务级 reasoning_effort=low 在 Chat Completions、Responses 适配器及不支持思考的备用接入上各自正确投影。"""
+    import hermes_yaml as yaml
+    from hermes_constants import set_hermes_home_override
+    from agent.auxiliary_client import _build_call_kwargs, _get_task_extra_body, _CodexCompletionsAdapter, CodexAuxiliaryClient
+
+    home = tmp_path / 'studio-workers' / ('studio-' + '2' * 20)
+    home.mkdir(parents=True)
+    cfg = {
+        'model': {'provider': 'p-resp', 'default': 'gpt-6.2-astra', 'api_mode': 'codex_responses'},
+        'providers': {
+            'p-resp': {
+                'base_url': 'https://relay.example/v1',
+                'key_env': 'STUDIO_INFERENCE_TOKEN',
+                'transport': 'codex_responses',
+                'models': {'gpt-6.2-astra': {}, 'gpt-5-mini': {}},
+            },
+            'p-chat': {
+                'base_url': 'https://chat.example/v1',
+                'key_env': 'STUDIO_INFERENCE_TOKEN',
+                'transport': 'chat_completions',
+                'models': {'qwen3.8-flash': {}},
+            },
+            'p-no-reason': {
+                'base_url': 'https://noreason.example/v1',
+                'key_env': 'STUDIO_INFERENCE_TOKEN',
+                'transport': 'chat_completions',
+                'models': {'plain-model': {'supported_efforts': []}},
+            },
+        },
+        'auxiliary': {},
+    }
+    cfg['auxiliary'] = profiles._plugin_aux(cfg, home)
+    (home / 'config.yaml').write_text(yaml.safe_dump(cfg), encoding='utf-8')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('STUDIO_INFERENCE_TOKEN', 'fixture-token')
+    set_hermes_home_override(home)
+
+    task_extra = _get_task_extra_body('jubao_requirement_extract')
+    assert task_extra == {'reasoning': {'enabled': True, 'effort': 'low'}}
+
+    # 1) Chat Completions 目标收到顶层 reasoning_effort="low"。
+    chat_kwargs = _build_call_kwargs(
+        'p-chat', 'qwen3.8-flash', [{'role': 'user', 'content': '提取要求'}],
+        extra_body=task_extra, base_url='https://chat.example/v1', task='jubao_requirement_extract',
+    )
+    assert chat_kwargs.get('reasoning_effort') == 'low'
+    assert 'reasoning_effort' not in (chat_kwargs.get('extra_body') or {})
+
+    # 2) 不支持思考的备用目标（supported_efforts=[]）不泄漏任何思考字段。
+    no_reason_kwargs = _build_call_kwargs(
+        'p-no-reason', 'plain-model', [{'role': 'user', 'content': '提取要求'}],
+        extra_body=task_extra, base_url='https://noreason.example/v1', task='jubao_requirement_extract',
+    )
+    assert 'reasoning_effort' not in no_reason_kwargs
+    assert 'reasoning' not in (no_reason_kwargs.get('extra_body') or {})
+    assert 'reasoning_effort' not in (no_reason_kwargs.get('extra_body') or {})
+
+    # 3) Responses 适配器（_CodexCompletionsAdapter）将低思考正确投影为 reasoning={"effort": "low", ...}。
+    resp_kwargs = _build_call_kwargs(
+        'p-resp', 'gpt-5-mini', [{'role': 'user', 'content': '提取要求'}],
+        extra_body=task_extra, base_url='https://relay.example/v1', task='jubao_requirement_extract',
+    )
+    captured = {}
+
+    class _DummyResponses:
+        def create(self, **kw):
+            captured.update(kw)
+            raise RuntimeError('stop-after-capture')
+
+    fake_real_client = type('FakeOpenAI', (), {
+        'api_key': 'fixture-token',
+        'base_url': 'https://relay.example/v1',
+        'responses': _DummyResponses(),
+        '_hermes_aux_effective_provider': 'p-resp',
+    })()
+    adapter = _CodexCompletionsAdapter(fake_real_client, 'gpt-5-mini')
+    with pytest.raises(RuntimeError, match='stop-after-capture'):
+        adapter.create(**resp_kwargs)
+    assert captured.get('reasoning', {}).get('effort') == 'low', captured
+
+
+def test_b3_r2_fallback_chain_excludes_non_text_models_and_failover_hits_text_backup(tmp_path, monkeypatch):
+    """B3 复审回归：无策略快提取备用链必须过滤图片/嵌入/语音等非文本模型，主路由 500 时下一跳实发给文本模型。"""
+    import httpx
+    import hermes_yaml as yaml
+    from hermes_constants import set_hermes_home_override
+    from agent.auxiliary_client import call_llm
+
+    home = tmp_path / 'studio-workers' / ('studio-' + '3' * 20)
+    home.mkdir(parents=True)
+    cfg = {
+        'model': {'provider': 'p-text', 'default': 'gpt-6.2-astra', 'api_mode': 'chat_completions'},
+        'providers': {
+            'p-fast': {'base_url': 'https://fast.example/v1', 'key_env': 'STUDIO_INFERENCE_TOKEN', 'transport': 'chat_completions', 'models': ['gpt-5-mini']},
+            'p-img': {'base_url': 'https://img.example/v1', 'key_env': 'STUDIO_INFERENCE_TOKEN', 'transport': 'chat_completions', 'models': ['gemini-2.5-flash-image']},
+            'p-emb': {'base_url': 'https://emb.example/v1', 'key_env': 'STUDIO_INFERENCE_TOKEN', 'transport': 'chat_completions', 'models': ['gemini-embedding-001']},
+            'p-tts': {'base_url': 'https://tts.example/v1', 'key_env': 'STUDIO_INFERENCE_TOKEN', 'transport': 'chat_completions', 'models': ['gpt-4o-mini-tts']},
+            'p-text': {'base_url': 'https://text.example/v1', 'key_env': 'STUDIO_INFERENCE_TOKEN', 'transport': 'chat_completions', 'models': ['gpt-6.2-astra']},
+        },
+        'auxiliary': {},
+    }
+    cfg['auxiliary'] = profiles._plugin_aux(cfg, home)
+    extract = cfg['auxiliary']['jubao_requirement_extract']
+    assert extract['model'] == 'gpt-5-mini'
+    backup_models = [row['model'] for row in extract['fallback_chain']]
+    assert backup_models == ['gpt-6.2-astra'], f'备用链不得包含非文本模型：{backup_models}'
+
+    (home / 'config.yaml').write_text(yaml.safe_dump(cfg), encoding='utf-8')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('STUDIO_INFERENCE_TOKEN', 'fixture-token')
+    set_hermes_home_override(home)
+
+    sent_models = []
+
+    def _fake_send(self, request, *args, **kwargs):
+        body = json.loads(request.content.decode('utf-8'))
+        sent_models.append(body.get('model'))
+        if body.get('model') == 'gpt-5-mini':
+            return httpx.Response(500, json={'error': {'message': 'overloaded'}}, request=request)
+        return httpx.Response(
+            200,
+            json={
+                'id': 'cmpl-1',
+                'object': 'chat.completion',
+                'model': body.get('model'),
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': '{"operations":[]}'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 5, 'completion_tokens': 2, 'total_tokens': 7},
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.Client, 'send', _fake_send)
+    resp = call_llm(
+        task='jubao_requirement_extract',
+        messages=[{'role': 'user', 'content': '提取要求'}],
+        temperature=0.0,
+        max_tokens=200,
+        main_runtime={
+            'model': 'gpt-6.2-astra',
+            'provider': 'p-text',
+            'base_url': 'https://text.example/v1',
+            'api_key': 'fixture-token',
+            'api_mode': 'chat_completions',
+        },
+    )
+    assert sent_models == ['gpt-5-mini', 'gpt-6.2-astra'], sent_models
+    assert resp.choices[0].message.content == '{"operations":[]}'

@@ -22,7 +22,7 @@ _KIND_WORDS = (
     ("novel", r"小说|第[零〇一二三四五六七八九十百千两\d]+[章节回]"),
     # “原剧本”指来源稿；“剧本分析、剧本示范”等是分析稿里的小节，都不是新交付的剧本正文。
     ("script", r"(?<!原)剧本(?:正文)?(?!.{0,6}(?:分析|解构|骨架|诊断|评估|示范|方案|定位))|正文(?:剧本)?"),
-    ("document", r"项目档案|项目介绍|人物设定|人物小传|角色档案|世界观(?:设定|规则)?|创作方案|伏笔登记表|故事设定|(?:审稿|审读|审核)报告"),
+    ("document", r"项目档案|项目介绍|人物设定|人物小传|角色档案|世界观(?:设定|规则)?|创作方案|伏笔登记表|故事设定|立项整理稿|整理稿|立项稿|设定稿|(?:审稿|审读|审核)报告"),
 )
 # 章节小标题（如“五、新纲与正文承接边界”“改编原则”）是说明文字，不是稿件标题。
 _NO_DOCUMENT = re.compile(r"建议|下一步|操作说明|格式说明|使用说明|写作技巧|教程|是什么|如何|创作笔记|内部|工具|下载|交付文件|进度|边界|承接|原则|要点|注意事项")
@@ -358,12 +358,28 @@ def _delivery_heading(title):
 
 
 def _title_kind(title):
-    """回复里的标题：向用户提的问题、整句说明不是稿件标题（正式版曾把“3. 你打算融入哪些改编元素？”存成稿件）。"""
+    """回复里的标题：向用户提的问题和整句说明不是稿件标题。"""
     # 屏蔽书名号内部标点后再做长度与句子标点判定，避免《发配死峰后，我靠捡废徒成仙》这类含逗号书名把长标题误判成句子。
     check = re.sub(r"《[^》\n]+》", "《书名》", title)
     if re.search(r"[？?]", check) or (len(check) > 30 and re.search(r"[，。；]", check)):
         return None
     return _kind(title)
+
+
+def _clean_manuscript_name(name):
+    raw = str(name or "")[:120]
+    return raw.rstrip("：: ").strip() or raw
+
+
+def _is_bold_field_label(raw_line, title):
+    """识别整篇整理稿内部的加粗字段标签（如 **世界观：**），保留正式一级标题、范围标题与书名标题。"""
+    stripped = (raw_line or "").strip()
+    if not re.fullmatch(r"\*\*[^*\n]+[：:]\*\*", stripped):
+        return False
+    check = re.sub(r"《[^》\n]+》", "《书名》", title or "")
+    if re.search(r"《书名》|第\s*[零〇一二三四五六七八九十百千两\d]+(?:\s*[—–\-~至到]\s*第?\s*[零〇一二三四五六七八九十百千两\d]+)?\s*[集章回]", check):
+        return False
+    return True
 
 
 def _kind(title):
@@ -657,7 +673,11 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
     verification_summary = (re.match(r"^(?:已|以下|核对|读取|检查)", text)
                             and re.search(r"(?:读取|核对|检查).{0,16}(?:结果|如下)|(?:根据|依据).{0,24}(?:读取核对|核对)", text[:160])
                             and re.search(r"(?m)^\s*\d+[.、．]\s*(?:集数|字符|字数|第.{0,10}集|场头|末句|总计)", text))
-    completion_summary = re.match(r"^(?:(?:本轮|本次|本批)(?:已经|已)(?:完成|修改|修订)|已(?:按|根据).{0,20}(?:完成|修改|修订))", text)
+    first_line = text.splitlines()[0] if text else ""
+    completion_summary = (
+        re.match(r"^(?:(?:本轮|本次|本批)(?:已经|已)(?:完成|修改|修订)|已(?:按|根据).{0,20}(?:完成|修改|修订))", text)
+        and not re.search(r"如下(?:\s*[：:，,。]|$)", first_line)
+    )
     if completion_summary and not has_manuscript_heading:
         return []
     if verification_summary and not has_manuscript_heading:
@@ -675,6 +695,20 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
     # 顶层分析方案包含梗概、世界观等子节，仍按整份方案核验与交付；明确分件时保留各组件。
     user = user_message.rsplit("【用户本轮消息】", 1)[-1] if isinstance(user_message, str) else ""
     separate = re.search(r"(?:分别|独立|各自|单独)[^。！？\n]{0,24}(?:交付|保存|文档|文件)|(?:交付|保存)[^。！？\n]{0,16}(?:两|三|四|\d+)份", user)
+    # 仅在非分件场景、且正文确实呈单篇键值整理稿形态（含行内 **字段**：值 或多个加粗冒号字段标签）时，
+    # 忽略加粗字段标签（如 **世界观：**），保留正式一级标题（如 # 《旧钟巷》立项整理稿：、# 人物小传：）和范围标题。
+    has_kv_brief = (
+        not separate
+        and (
+            any(re.match(r"^\s*(?:[-*+]\s*)?\*\*[^*\n]{1,20}\*\*\s*[：:]\s*\S", line) for line in lines)
+            or sum(1 for row in headings if _is_bold_field_label(lines[row[0]], row[2])) >= 2
+        )
+    )
+    if has_kv_brief:
+        headings = [
+            (idx, lvl, title, None if _is_bold_field_label(lines[idx], title) else knd)
+            for idx, lvl, title, knd in headings
+        ]
     # 总标题常写成“原作理解与戏剧资产分析”“平替改编方向方案”，关键词表认不出；只看子标题会把整篇拆成
     # “1. 故事梗概”“5. 核心期待”等几百字的碎片分别存稿（2026-11-19 测试版，正式版 11-08 起也有）。
     whole_title = bool(headings) and (headings[0][3] == "analysis" or (
@@ -686,7 +720,7 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
                 and not any(row[3] in {"script", "novel"} for row in headings[1:])):
             content = _clean("\n".join(lines[start:]))
             if len("\n".join(content.splitlines()[1:]).strip()) >= 40:
-                return [{"name": name[:120], "content": content, "kind": "analysis"}]
+                return [{"name": _clean_manuscript_name(name), "content": content, "kind": "analysis"}]
     boundaries = []
     for position, item in enumerate(headings):
         start, level, name, kind = item
@@ -727,7 +761,7 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
                 if kind == "script":
                     source = body if _type_caption(lines[start], kind) else content
                     content = "\n".join(_plain_line(line) for line in source.splitlines())
-                manuscripts.append({"name": name[:120], "content": content, "kind": kind})
+                manuscripts.append({"name": _clean_manuscript_name(name), "content": content, "kind": kind})
         merged = manuscripts if separate else _merge_numbered_sections(manuscripts, text)
         if merged:
             return merged
@@ -745,13 +779,68 @@ def _manuscripts(response, user_message="", *, allow_fallback=True):
     chapter = next((i for i, line in enumerate(lines) if _CHAPTER.match(line.strip())), None)
     if chapter is not None and len("\n".join(lines[chapter:])) >= 80:
         return [{"name": lines[chapter].strip()[:100], "content": "\n".join(lines[chapter:]).strip(), "kind": "novel"}]
-    user = user_message.rsplit("【用户本轮消息】", 1)[-1] if isinstance(user_message, str) else ""
-    # 无明确产物标题时，只接纳明确创作请求后的多段长正文，问答与操作建议不触发。
-    requested = _kind(user[:500])
-    if allow_fallback and requested and re.search(r"生成|撰写|续写|改写|写出|输出|请分析|分析一下", user) and len(text) >= 160 and text.count("\n") >= 2:
+    # 无明确产物标题时，历史补存与实时收尾共用同一套肯定交付意图判断：
+    # 先剥离引用、历史定语、否定创作分句和流程/概念询问，再确认存在直接制作、写出或保存目标稿件的肯定请求。
+    requested, direct_user = _fallback_delivery_intent(user_message)
+    if allow_fallback and requested and len(text) >= 160 and text.count("\n") >= 2:
         if not re.match(r"^(?:请|需要你|无法|不能|建议|你可以|我可以|要不要|如何|什么是)", text) and not _CONTROL_HEADING.search(text):
-            return [{"name": {"analysis": "剧情分析", "outline": "分集大纲", "script": "剧本正文", "novel": "小说正文", "document": "创作资料"}[requested], "content": text, "kind": requested}]
+            work_title = (re.search(r"《[^》\n]{1,40}》", text[:400]) or re.search(r"《[^》\n]{1,40}》", direct_user[:500]) or [""])[0]
+            base_label = (
+                "立项整理稿" if requested == "document" and re.search(r"整理稿|立项", direct_user[:500])
+                else {"analysis": "剧情分析", "outline": "分集大纲", "script": "剧本正文", "novel": "小说正文", "document": "创作资料"}[requested]
+            )
+            return [{"name": _clean_manuscript_name(f"{work_title}{base_label}"), "content": text, "kind": requested}]
     return []
+
+
+_FALLBACK_HISTORICAL_MOD = re.compile(
+    r"(?:之前|前面|刚才|刚刚|上面|上文|已有|已经|此前|先前)?(?:生成|输出|写|创作|撰写|修改|修订|润色|调整|整理)(?:过|好|完)的"
+    r"|(?:之前|前面|刚才|刚刚|上面|上文|此前|先前)(?:生成|输出|写|创作|撰写|修改|修订|润色|调整)的"
+)
+_FALLBACK_NEGATED_CREATE = re.compile(
+    r"(?:不要|不再|不用|无需|不需要|不必|禁止|不得|(?<!能)不能|请勿|勿|先别|先不要|别)\s*"
+    r"(?:再|重新|先)?(?:生成|撰写|编写|制作|续写|改写|写出|写|输出|分析|整理|出)[^。！？!?;；\n，,]*"
+)
+_FALLBACK_INQUIRY = re.compile(
+    r"(?:有什么区别|什么区别|需要(?:哪些|什么|几)|有几个|多少个|是什么|什么意思|怎么理解|为何|为什么|如何区分|"
+    r"(?:怎么|如何)(?:写|做|生成|整理|操作)|流程|步骤|规范|标准|只说说|只讲讲|先聊聊)"
+)
+_FALLBACK_READONLY = re.compile(r"^(?:只读|仅(?:做)?(?:读取|阅读|核查|核对|检查|查看)|只(?:做)?(?:读取|阅读|核查|核对|检查|查看))")
+_FALLBACK_CREATE_ACTION = re.compile(
+    r"(?:生成|撰写|编写|制作|续写|改写|写出|输出|整理出|请分析|分析一下|"
+    r"写(?:一?[份篇版个]|一下|完整|出)?|出(?:一?[份篇版个]|完整)?|保存(?:并)?导出|导出\s*word)",
+    re.I,
+)
+
+
+def _fallback_delivery_intent(user_message):
+    """判定无标题正文兜底保存的可信肯定交付意图，返回 (requested_kind, direct_user) 或 (None, '')。"""
+    from .delivery_authorization import parse_save_directive
+
+    directive = parse_save_directive(user_message if isinstance(user_message, str) else "")
+    if not directive.get("auto_allowed", True):
+        return None, ""
+    if directive.get("explain_only") and not directive.get("has_edit_or_write") and not directive.get("explicit_save"):
+        return None, ""
+    direct_user = directive.get("direct_text") or ""
+    if not direct_user.strip():
+        return None, ""
+    cleaned = _FALLBACK_NEGATED_CREATE.sub("", _FALLBACK_HISTORICAL_MOD.sub("", direct_user))
+    for sentence in re.split(r"(?<=[。！？!?；;])\s*|\n+", cleaned):
+        sentence = sentence.strip()
+        if not sentence or _FALLBACK_READONLY.match(sentence):
+            continue
+        is_polite_request = bool(re.search(r"(?:能不能|可不可以|可以帮我|能帮我|帮我|给我)", sentence))
+        if re.search(r"[？?]\s*$", sentence) and not (is_polite_request and not _FALLBACK_INQUIRY.search(sentence)):
+            continue
+        if _FALLBACK_INQUIRY.search(sentence) and not directive.get("explicit_save"):
+            continue
+        if not _FALLBACK_CREATE_ACTION.search(sentence):
+            continue
+        requested = _kind(sentence[:500]) or ("document" if re.search(r"整理稿|立项稿|设定稿", sentence[:500]) else None)
+        if requested:
+            return requested, direct_user
+    return None, ""
 
 
 def _auto_capture_allowed(user_message):

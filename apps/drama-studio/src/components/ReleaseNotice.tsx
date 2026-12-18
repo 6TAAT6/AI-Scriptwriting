@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { version } from '../../package.json'
 
 const releaseLabel = `V${version}`
-const noticeKey = `drama-studio:release-notice:20261217-v${version}`
-const noticeUntil = Date.parse('2027-01-17T00:00:00+08:00')
+const noticeKey = `drama-studio:release-notice:20261218-v${version}`
+const noticeUntil = Date.parse('2027-01-18T00:00:00+08:00')
 
 export function ReleaseNotice() {
   const [visible, setVisible] = useState(() => Date.now() < noticeUntil && !localStorage.getItem(noticeKey))
@@ -15,8 +15,8 @@ export function ReleaseNotice() {
       <button type="button" className="release-notice-dismiss" onClick={dismiss}>知道了</button>
     </div>
     <ul>
-      <li>优化稿件保存与历史记录体验，章纲、正文存稿与导出 Word 更稳定。</li>
-      <li>升级底层创作引擎，发送高清大图或长篇续写时不易超限中断，遇短暂拥挤自动重试。</li>
+      <li>保存长篇大纲、章纲和正文后立即生成 Word，不再因后台审稿等待超时；小说 V1.2 搭 V1.0 存稿更顺畅。</li>
+      <li>右侧创作资料保存后即时刷新，修复偶发建议卡代码外露和立项稿命名过短等细节问题。</li>
     </ul>
   </div>
 }

@@ -214,38 +214,184 @@ function trailingJsonSuggestions(text: string): SuggestionMessage | null {
   return suggestions.length === values.length ? { text: prose, suggestions } : null
 }
 
-/** 展示层兼容明确的末尾操作选项；普通 JSON 和原始记录保持原样。 */
+interface TextLineSpan {
+  start: number
+  end: number
+  next: number
+  text: string
+}
+
+function scanLines(text: string): TextLineSpan[] {
+  const spans: TextLineSpan[] = []
+  let start = 0
+  while (start <= text.length) {
+    const nl = text.indexOf('\n', start)
+    if (nl < 0) {
+      const end = text.endsWith('\r') && start < text.length ? text.length - 1 : text.length
+      spans.push({ start, end, next: text.length, text: text.slice(start, end) })
+      break
+    }
+    const end = nl > start && text[nl - 1] === '\r' ? nl - 1 : nl
+    spans.push({ start, end, next: nl + 1, text: text.slice(start, end) })
+    start = nl + 1
+  }
+  return spans
+}
+
+function hasUnclosedQuoteOrBacktick(segment: string): boolean {
+  let doubleChinese = 0
+  let corner = 0
+  let doubleCorner = 0
+  let asciiDouble = 0
+  let backticks = 0
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (ch === '“') doubleChinese++
+    else if (ch === '”') doubleChinese = Math.max(0, doubleChinese - 1)
+    else if (ch === '「') corner++
+    else if (ch === '」') corner = Math.max(0, corner - 1)
+    else if (ch === '『') doubleCorner++
+    else if (ch === '』') doubleCorner = Math.max(0, doubleCorner - 1)
+    else if (ch === '"' && segment[i - 1] !== '\\') asciiDouble++
+    else if (ch === '`') backticks++
+  }
+  return doubleChinese > 0 || corner > 0 || doubleCorner > 0 || asciiDouble % 2 === 1 || backticks % 2 === 1
+}
+
+function findClosingFence(lines: TextLineSpan[], fromIndex: number, fence: string): number {
+  const ch = fence[0]
+  const minLen = fence.length
+  for (let j = fromIndex; j < lines.length; j++) {
+    const match = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[j].text)
+    if (match && match[1][0] === ch && match[1].length >= minLen) return j
+  }
+  return -1
+}
+
+function consumePrecedingLineBreak(text: string, lineStart: number, cursor: number): number {
+  if (lineStart <= cursor) return lineStart
+  if (lineStart > 0 && text[lineStart - 1] === '\n') {
+    const prev = lineStart > 1 && text[lineStart - 2] === '\r' ? lineStart - 2 : lineStart - 1
+    return prev >= cursor ? prev : lineStart
+  }
+  return lineStart
+}
+
+/** 展示层兼容明确的末尾操作选项；普通代码块、示例引号和原始记录保持原样。 */
 export function splitSuggestions(text: string, streaming = false): SuggestionMessage {
   const inline = trailingInlineSuggestions(text, streaming)
   if (inline) {
     const preceding = splitSuggestions(inline.text, streaming)
     return { text: preceding.text, suggestions: uniqueSuggestions([...preceding.suggestions, ...inline.suggestions]) }
   }
-  const opening = /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*studio-suggestions>?[ \t]*(?:\r?\n|$)/gi
+  const lines = scanLines(text)
+  const lastIndex = lines.length - 1
   const fragments: string[] = []
   const choices: NextStepSuggestion[] = []
   let cursor = 0
-  for (let match = opening.exec(text); match; match = opening.exec(text)) {
-    fragments.push(text.slice(cursor, match.index))
-    const contentStart = match.index + match[0].length
-    const content = text.slice(contentStart)
-    const closing = new RegExp('\\r?\\n[ \\t]*' + match[1][0] + '{' + match[1].length + ',}[ \\t]*(?=\\r?\\n|$)').exec(content)
-    if (!closing) return { text: fragments.join('').trimEnd(), suggestions: streaming ? [] : uniqueSuggestions(choices) }
-    if (!streaming) choices.push(...parseSuggestions(content.slice(0, closing.index)))
-    cursor = contentStart + closing.index + closing[0].length
-    opening.lastIndex = cursor
+  let outerFence = ''
+  let paragraphStart = 0
+  let strippedAny = false
+
+  for (let i = 0; i < lines.length; i++) {
+    const span = lines[i]
+    const rawLine = span.text
+    if (outerFence) {
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(rawLine)
+      if (closeMatch && closeMatch[1][0] === outerFence[0] && closeMatch[1].length >= outerFence.length) {
+        outerFence = ''
+      }
+      continue
+    }
+    if (!rawLine.trim()) {
+      paragraphStart = span.next
+      continue
+    }
+    const lineFence = /^[ \t]*(`{3,}|~{3,})[ \t]*(.*)$/.exec(rawLine)
+    if (lineFence) {
+      const fence = lineFence[1]
+      const info = lineFence[2]
+      if (/^studio-suggestions>?[ \t]*$/i.test(info)) {
+        const cutStart = consumePrecedingLineBreak(text, span.start, cursor)
+        const closeIdx = findClosingFence(lines, i + 1, fence)
+        if (closeIdx < 0) {
+          fragments.push(text.slice(cursor, cutStart))
+          return { text: fragments.join('').trimEnd(), suggestions: streaming ? [] : uniqueSuggestions(choices) }
+        }
+        const blockBody = text.slice(span.next, lines[closeIdx].start)
+        if (!streaming) choices.push(...parseSuggestions(blockBody))
+        fragments.push(text.slice(cursor, cutStart))
+        cursor = lines[closeIdx].end
+        strippedAny = true
+        i = closeIdx
+        continue
+      }
+      const lowerInfo = info.trim().toLowerCase()
+      if (i === lastIndex && MARKER.startsWith(lowerInfo) && (streaming || lowerInfo.startsWith('studio-'))) {
+        fragments.push(text.slice(cursor, span.start))
+        return { text: fragments.join('').trimEnd(), suggestions: uniqueSuggestions(choices) }
+      }
+      if (fence[0] === '~' || !info.includes('`')) {
+        outerFence = fence
+      }
+      continue
+    }
+    if (/^[ \t]*>/.test(rawLine)) continue
+
+    // 兼容模型把建议卡代码围栏紧贴在句尾而未先换行的情况（如“……保存 Word。```studio-suggestions”）：
+    // 必须位于普通代码围栏之外、非引用/非示例引号上下文、位于回复末尾可信建议区（闭合后无正文说明），
+    // 且非流式下必须闭合且解析出合法建议才剥离；若已找到闭合行却判定为示例或无效，跳过其闭合行以免误开外层围栏。
+    const glued = /(?<![`~])(`{3,}|~{3,})[ \t]*studio-suggestions>?[ \t]*$/i.exec(rawLine)
+    if (glued && glued.index > 0) {
+      const gluedOffset = span.start + glued.index
+      const paragraphPrefix = text.slice(paragraphStart, gluedOffset)
+      const linePrefix = rawLine.slice(0, glued.index)
+      const isExampleContext = hasUnclosedQuoteOrBacktick(paragraphPrefix)
+        || /(?:示例|样例|格式|示范|写成|如下)[：:]\s*$/.test(linePrefix.trimEnd())
+      const closeIdx = findClosingFence(lines, i + 1, glued[1])
+      if (closeIdx < 0) {
+        if (!isExampleContext && streaming) {
+          fragments.push(text.slice(cursor, gluedOffset))
+          return { text: fragments.join('').trimEnd(), suggestions: [] }
+        }
+      } else {
+        const trailingText = text.slice(lines[closeIdx].end).trim()
+        const blockBody = text.slice(span.next, lines[closeIdx].start)
+        const parsed = !isExampleContext && !trailingText ? parseSuggestions(blockBody) : []
+        if (parsed.length > 0) {
+          if (!streaming) choices.push(...parsed)
+          fragments.push(text.slice(cursor, gluedOffset))
+          cursor = lines[closeIdx].end
+          strippedAny = true
+        }
+        // 无论是否消费该闭合行内块，均跳过其闭合围栏行，避免后续独立的标准建议卡被误认为处于普通代码块内部。
+        i = closeIdx
+        continue
+      }
+    }
+
+    if (streaming && i === lastIndex) {
+      const trimmedEnd = rawLine.trimEnd()
+      const inlinePartial = /(?<![`~])(`{3,}|~{3,})[ \t]*([a-z-]*)$/i.exec(trimmedEnd)
+      if (inlinePartial && inlinePartial.index > 0) {
+        const tag = inlinePartial[2].toLowerCase()
+        const partialOffset = span.start + inlinePartial.index
+        const paragraphPrefix = text.slice(paragraphStart, partialOffset)
+        if ((tag === '' || MARKER.startsWith(tag)) && !hasUnclosedQuoteOrBacktick(paragraphPrefix)) {
+          fragments.push(text.slice(cursor, partialOffset))
+          return { text: fragments.join('').trimEnd(), suggestions: [] }
+        }
+      }
+    }
   }
+
   fragments.push(text.slice(cursor))
   const visible = fragments.join('')
-  const lineStart = visible.lastIndexOf('\n') + 1
-  const tail = visible.slice(lineStart).trim().toLowerCase()
-  const fenced = /^(?:`{3,}|~{3,})[ \t]*(.*)$/.exec(tail)
-  const partial = fenced && MARKER.startsWith(fenced[1]) && (streaming || fenced[1].startsWith('studio-'))
-  if (!cursor) {
+  if (!strippedAny) {
     const compatible = trailingJsonSuggestions(visible)
     if (compatible) return { text: compatible.text, suggestions: streaming ? [] : compatible.suggestions }
   }
-  return { text: partial ? visible.slice(0, lineStart).trimEnd() : cursor ? visible.trimEnd() : visible, suggestions: uniqueSuggestions(choices) }
+  return { text: strippedAny ? visible.trimEnd() : visible, suggestions: uniqueSuggestions(choices) }
 }
 
 function proseSuggestions(text: string): NextStepSuggestion[] {

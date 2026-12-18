@@ -1,7 +1,7 @@
 """把要求清单、设定库、真实读取及稿件验收接入同一轮工具链，每份稿件最多定向返修一次。
 
 要求来自 ``ledger``（用户亲口提出、经引文校验的条目），不再从用户原话用正则推断；
-本模块只负责本轮的读取证据、确定性检查、独立语义审稿与返修预算。
+本模块只负责本轮的读取证据、确定性检查与返修预算。
 """
 from collections import OrderedDict
 from contextlib import closing
@@ -18,7 +18,6 @@ from plugins.plugin_storage import plugin_db
 from . import ledger, story_bible
 from .creative_scope import scope_for
 from .requirement_checks import check_draft, ending_boundaries
-from .requirement_review import semantic_review
 from .task_requirement_extract import _authored_request, source_for_turn
 from .requirement_policy import source_world_requirements
 from . import requirement_revision
@@ -252,19 +251,142 @@ def pre_llm_call(*,user_message='',conversation_history=None,session_id='',turn_
     return {'context':ending} if ending else None
 
 
+def _same_contract_word_scope(row, constraint):
+    if row.get('kind') != 'min_words' or row.get('origin') == 'default_policy':
+        return False
+    value = row.get('value') or {}
+    scope = row.get('scope') or {}
+    expected_unit = 'per_episode' if constraint.get('unit') == 'per_episode' else 'whole_document'
+    return (
+        value.get('unit') == expected_unit
+        and (scope.get('episodes') or None) == constraint.get('episodes')
+        and scope.get('target', 'script') == constraint.get('target', 'script')
+    )
+
+
+def _merge_sync_deterministic_rules(fresh, contract, session_id, *, turn_extracted, is_extraction_pending):
+    """对照本轮可信原话补齐确定性硬规则：
+    - 提取未落库前：同步合并字数、全剧集数与文风（避免等待 25 秒或短稿误通过）；
+    - 提取无论是否落库：始终按去重与取消语义补齐本次交付范围、修改范围及按编号引用的来源义务
+      （模型返回空操作或提取降级时，ledger._hard_fallback 不会写入这三类本轮规则）。
+    """
+    rows = list(fresh.get('active_requirements') or [])
+    task = dict(fresh.get('current_task') or {})
+    source = contract.get('source') or {}
+    original = source.get('original_text')
+    if contract.get('capture_status') != 'captured' or not isinstance(original, str) or not original.strip():
+        return rows, task
+    clean_text = ledger._strip_control(original)
+    from .agent_profiles import active_agent
+    from .task_requirement_extract import extract as extract_task
+
+    det_ops, det_task, _det_pending = extract_task(
+        source, task, selected_agent=active_agent(session_id) or ''
+    )
+    cancelled_kinds = {op.get('kind') for op in det_ops if op.get('action') == 'cancel' and op.get('kind')}
+    if not turn_extracted:
+        if is_extraction_pending and 'min_words' in cancelled_kinds:
+            rows = [row for row in rows if row.get('kind') != 'min_words']
+
+        det_rules = ledger._deterministic_rules(clean_text)
+        for index, (quote, lifetime, constraint) in enumerate(det_rules):
+            kind = constraint.get('kind')
+            if kind == 'min_words':
+                value = {k: constraint[k] for k in ('metric', 'unit', 'minimum', 'maximum')}
+                value['unit'] = 'per_episode' if value['unit'] == 'per_episode' else 'whole_document'
+                row_scope = {
+                    'lifetime': 'turn' if lifetime == 'turn' else 'conversation',
+                    'episodes': constraint.get('episodes'),
+                    'document_id': None,
+                    'target': constraint.get('target', 'script'),
+                }
+                if row_scope['target'] == 'script' and not row_scope['episodes']:
+                    rows = [row for row in rows if row.get('id') != 'default-script-length']
+                rows = [row for row in rows if not _same_contract_word_scope(row, constraint)]
+                subject = 'length'
+            elif kind == 'series_length':
+                value = {'total': constraint['total']}
+                row_scope = {'lifetime': 'conversation', 'episodes': None, 'document_id': None}
+                rows = [row for row in rows if row.get('kind') != 'series_length']
+                subject = 'episodes'
+            elif kind == 'prose_style':
+                value = {'rule': constraint['rule']}
+                row_scope = {'lifetime': 'conversation', 'episodes': None, 'document_id': None}
+                rows = [row for row in rows if row.get('kind') != 'prose_style']
+                subject = 'style'
+            else:
+                continue
+            identity = 'sync-det-' + hashlib.sha256(
+                f"{session_id}|{contract.get('turn_id', '')}|{kind}|{index}|{quote}".encode()
+            ).hexdigest()[:16]
+            rows.append({
+                'id': identity, 'kind': kind, 'value': value, 'scope': row_scope,
+                'quote': quote, 'subject': subject, 'status': 'active', 'origin': 'user_text',
+            })
+
+    existing_kinds = {row.get('kind') for row in rows if row.get('status', 'active') == 'active'}
+    for index, op in enumerate(det_ops):
+        if op.get('action') != 'set':
+            continue
+        op_kind = op.get('kind')
+        if op_kind in cancelled_kinds:
+            continue
+        if op_kind in {'edit_range', 'episode_range'}:
+            if op_kind in existing_kinds:
+                continue
+            identity = 'sync-det-' + hashlib.sha256(
+                f"{session_id}|{contract.get('turn_id', '')}|{op_kind}|{index}|{op.get('quote', '')}".encode()
+            ).hexdigest()[:16]
+            rows.append({
+                'id': identity, 'kind': op_kind, 'value': deepcopy(op.get('value')),
+                'scope': deepcopy(op.get('scope') or {'lifetime': 'turn', 'episodes': None, 'document_id': None}),
+                'quote': op.get('quote', ''), 'subject': op.get('subject') or op_kind,
+                'status': 'active', 'origin': 'user_text',
+            })
+            existing_kinds.add(op_kind)
+            if op_kind == 'edit_range' and not task.get('edit_range'):
+                task['edit_range'] = deepcopy(op.get('value'))
+            elif op_kind == 'episode_range' and not task.get('episode_range'):
+                task['episode_range'] = deepcopy(op.get('value'))
+        elif op_kind == 'source_read':
+            value = op.get('value')
+            if isinstance(value, dict) and not any(
+                row.get('kind') == 'source_read' and row.get('value') == value for row in rows
+            ):
+                identity = 'sync-det-' + hashlib.sha256(
+                    f"{session_id}|{contract.get('turn_id', '')}|source_read|{index}|{json.dumps(value, sort_keys=True, ensure_ascii=False)}".encode()
+                ).hexdigest()[:16]
+                rows.append({
+                    'id': identity, 'kind': 'source_read', 'value': deepcopy(value),
+                    'scope': deepcopy(op.get('scope') or {'lifetime': 'turn', 'episodes': None, 'document_id': None}),
+                    'quote': op.get('quote', ''), 'subject': 'source_read',
+                    'status': 'active', 'origin': 'user_text',
+                })
+    for flag in ('read_only', 'correction_only'):
+        if det_task.get(flag):
+            task[flag] = True
+    return rows, task
+
+
 def _refresh_contract(state,session_id):
-    """核验前等待本轮要求提取完成，并以最新清单替换合同条目，保留本轮来源与已激活的语义条款。"""
+    """核验在同一快照读取已提交清单与提取状态，并同步补齐本轮可信确定性硬规则，绝不阻塞等待后台提取线程。"""
     contract=state['contract']
     scope=contract.get('scope_id') or scope_for(session_id)
-    ledger.wait_pending(scope)
-    fresh=ledger.check_contract(scope,session_id,state['turn_id'])
+    turn_id=state.get('turn_id') or ''
+    fresh,turn_extracted=ledger.check_contract_snapshot(scope,session_id,turn_id)
+    is_extraction_pending=bool(not turn_extracted and ledger.extraction_pending(scope))
+    merged_rows,merged_task=_merge_sync_deterministic_rules(
+        fresh,contract,session_id,turn_extracted=turn_extracted,is_extraction_pending=is_extraction_pending
+    )
     kept=[row for row in contract.get('active_requirements',[]) if row.get('subject')=='current_user_request']
     updated={**contract,**{key:fresh[key] for key in ('active_requirements','semantic_requirements','current_task','revision')}}
-    updated['active_requirements']=[*fresh['active_requirements'],*kept]
+    updated['active_requirements']=[*merged_rows,*kept]
     updated['semantic_requirements']=[*fresh['semantic_requirements'],*kept]
+    updated['current_task']=merged_task
+    updated['extraction_pending']=is_extraction_pending
     if contract.get('current_task',{}).get('creative'):
-        updated['current_task']={**fresh['current_task'],**{k:v for k,v in contract['current_task'].items()
-                                                              if k not in fresh['current_task']}}
+        updated['current_task']={**updated['current_task'],**{k:v for k,v in contract['current_task'].items()
+                                                              if k not in updated['current_task']}}
     state['contract']=updated
     from .delivery_authorization import apply_contract
     apply_contract(state)
@@ -578,7 +700,7 @@ def _with_story_bible(contract):
 
 
 def _with_market(contract):
-    """北美项目由独立审稿一并核对本土化：词表只能拦明显的中式词，人名、台词口吻、情节习俗要按语境判断。"""
+    """北美项目保留市场上下文供本土化词表提醒核对。"""
     if not (contract.get('current_task') or {}).get('creative'):
         return contract
     from .market import market_for
@@ -595,21 +717,21 @@ def _with_market(contract):
     return result
 
 
-def _semantic_checks(report,semantic):
-    ids={row['id'] for row in report['semantic_requirements']}
-    decisions={row['requirement_id']:row for row in semantic.get('checks',[])}
-    for check in report['checks']:
-        identifier=check['requirement_id']
-        if identifier not in ids:continue
-        decision=decisions.get(identifier)
-        check['status']=decision['status'] if decision else 'unverified'
-        check['evidence']={'text':decision['evidence'],'reason':decision['reason']} if decision else {}
-        check['issues']=[issue for issue in semantic['issues'] if issue.get('requirement_id')==identifier]
-    report['issues']=[issue for check in report['checks'] for issue in check['issues']]
-    report['issues'].extend(issue for issue in semantic['issues'] if not issue.get('requirement_id'))
-    report['semantic_review']=semantic
-    report['status']=('fail' if semantic['status']=='fail' or any(c['status']=='fail' for c in report['checks'])
-                      else 'unverified' if semantic['status']=='unverified' or any(c['status']=='unverified' for c in report['checks']) else 'pass')
+def _readonly_artifact_block(state, session_id):
+    """核验激活前复用可信本轮授权判定：只读或仅记录纠正的回合不得将稿件升级为通过。"""
+    task = (state.get('contract') or {}).get('current_task') or {}
+    if task.get('read_only') or task.get('correction_only'):
+        return {'status': 'unverified', 'issues': [{'kind': 'contract', 'code': 'readonly_artifact_request',
+                 'message': '本轮只读或仅记录纠正，未授权交付新稿，不能将此稿标记为通过。'}]}
+    from .delivery_authorization import turn_write_authorization
+    auth = turn_write_authorization(session_id, state.get('turn_id') or '')
+    if auth.get('has_state') and auth.get('trusted') and (
+        auth.get('read_only') or auth.get('correction_only')
+        or auth.get('reason') in {'read_only_turn', 'correction_only_turn'}
+    ):
+        return {'status': 'unverified', 'issues': [{'kind': 'contract', 'code': 'readonly_artifact_request',
+                 'message': '本轮只读或仅记录纠正，未授权交付新稿，不能将此稿标记为通过。'}]}
+    return None
 
 
 def _activate_artifact_review(state,kind,session_id):
@@ -624,13 +746,13 @@ def _activate_artifact_review(state,kind,session_id):
             or source.get('text_sha256')!=hashlib.sha256(original.encode()).hexdigest()):
         return {'status':'unverified','issues':[{'kind':'contract','code':'untrusted_artifact_request',
                  'message':'本轮稿件操作缺少可核验的真实用户原文，保留为未核验草稿。'}]}
-    if task.get('read_only') or task.get('correction_only'):
-        return {'status':'unverified','issues':[{'kind':'contract','code':'readonly_artifact_request',
-                 'message':'本轮只读或仅记录纠正，未授权交付新稿，不能将此稿标记为通过。'}]}
+    readonly_blocked = _readonly_artifact_block(state, session_id)
+    if readonly_blocked:
+        return readonly_blocked
     authored=_authored_request(original)
     if not authored or len(authored)>8000:
         return {'status':'unverified','issues':[{'kind':'contract','code':'artifact_request_scope_unverified',
-                 'message':'本轮完整用户要求尚未纳入语义核验，不能以截断或空白内容标记通过。'}]}
+                 'message':'本轮用户原文为空或超过 8000 字，未能完整纳入本地核验范围，保留为未核验草稿。'}]}
     updated=deepcopy(contract)
     requirements=updated['active_requirements']
     if not any(row.get('subject')=='current_user_request' for row in requirements):
@@ -655,6 +777,9 @@ def validate(content,kind,session_id,llm=None,document_id=None):
     # 同一轮并行工具调用共享返修预算，审核中的调用不能同时读取旧计数。
     with state['validation_lock']:
         _refresh_contract(state,session_id)
+        readonly_blocked=_readonly_artifact_block(state,session_id)
+        if readonly_blocked:
+            return readonly_blocked
         if not state['active']:
             blocked=_activate_artifact_review(state,kind,session_id)
             if blocked:return blocked
@@ -662,12 +787,7 @@ def validate(content,kind,session_id,llm=None,document_id=None):
 
 
 def _market_check(report,text,scope_id,kind='script'):
-    """把词表命中作为现有语义审稿的上下文线索，不单独判稿件失败。
-
-    词表无法判断“掌门”是宗门身份还是企业负责人，也无法区分正文事实和
-    用户正在讨论的原稿。最终结论必须由同一轮 market-north-america 语义审稿
-    给出；没有有效语义回执时仍保持 unverified。
-    """
+    """把北美本土化词表命中作为非阻塞提醒随质量回执返回，不单独判稿件失败。"""
     from .market import market_for, mismatch
     if market_for(scope_id)[0] != 'north_america' or kind not in {'script', 'outline', 'novel'}:
         return
@@ -700,16 +820,20 @@ def _validate(content,kind,session_id,llm,document_id,state):
             stored=conn.execute('SELECT content_sha256,report FROM agent_document_quality WHERE document_id=?', (document_id,)).fetchone()
         if stored and stored[0]==digest:
             report=json.loads(stored[1])
-            report['revisions_remaining']=0
-            state['last']={'content':text,'content_sha256':digest,'kind':kind,'report':report,
-                           'document_id':document_id,'evidence_fingerprint':None}
-            return deepcopy(report)
+            stale_pending=any(
+                isinstance(issue,dict) and issue.get('code')=='requirement_extraction_pending'
+                for issue in report.get('issues',[])
+            )
+            if report.get('contract_revision')==contract['revision'] and not (stale_pending and not contract.get('extraction_pending')):
+                report['revisions_remaining']=0
+                state['last']={'content':text,'content_sha256':digest,'kind':kind,'report':report,
+                               'document_id':document_id,'evidence_fingerprint':None}
+                return deepcopy(report)
     reads,baseline,fingerprint,contract=_current_evidence(state,session_id)
     contract=_for_document_kind(contract,kind)
     document_contract=_document_contract(contract)
     last=state['last']
-    retry_review=bool(last and llm is not None and _needs_semantic_check(last['report']))
-    if last and not retry_review and last['content_sha256']==digest and last['kind']==kind and last['evidence_fingerprint']==fingerprint:
+    if last and last['content_sha256']==digest and last['kind']==kind and last['evidence_fingerprint']==fingerprint:
         if document_id:
             last['document_id']=document_id
             last['report']['document_id']=document_id
@@ -720,7 +844,7 @@ def _validate(content,kind,session_id,llm,document_id,state):
             cached.pop('previous_document_id',None);cached.pop('previous_content_sha256',None)
         return cached
     limit=_MAX_DRAFTS
-    # 独立稿件分别计算新稿次数；同一正文补语义核验不占用返修预算。
+    # 独立稿件分别计算新稿次数；重复核验同一正文不占用返修预算。
     from .requirement_turn_delivery import draft_identity
     identity_key=draft_identity(document_id,session_id,kind)
     drafts=state.setdefault('draft_versions',{}).setdefault(identity_key,[])
@@ -732,34 +856,28 @@ def _validate(content,kind,session_id,llm,document_id,state):
     _market_check(report,text,document_contract.get('scope_id') or scope_for(session_id),kind)
     semantic_ids={r['id'] for r in report.get('semantic_requirements',[])}
     hard=[c for c in report['checks'] if c['requirement_id'] not in semantic_ids]
-    objective='fail' if any(c['status']=='fail' for c in hard) else 'unverified' if not report['checks'] or any(c['status']=='unverified' for c in hard) else 'pass'
+    objective=('fail' if any(c['status']=='fail' for c in hard)
+               else 'unverified' if any(c['status']=='unverified' for c in hard)
+               else 'pass')
     report['objective_status']=objective
-    # 工具的类型字段只能确认调用意图，正文是否真的写成剧本必须另行审读。
-    report['semantic_requirements'] += [r for r in document_contract['active_requirements']
-                                        if r.get('kind')=='output_kind' and r.get('status','active')=='active']
-    if requirement_revision.repairing(state,document_id,content=content,kind=kind) and report.get('semantic_requirements'):
-        # 修改后仅保留客观统计；不再调用审稿模型，也不把首稿结论冒充修订稿结论。
-        _semantic_checks(report,{'status':'unverified','checks':[],'performed':False,'issues':[
-            {'kind':'semantic','code':'revision_review_not_repeated','message':'本轮一次修改已完成，修订稿不再自动复审。'}]})
-    elif objective=='pass' and report.get('semantic_requirements'):
-        basis=(_relevant_reads(contract,reads,basis_only=True) if _source_read_requirements(contract) else reads)
-        source_text=[{key:row[key] for key in ('path','document_id','sheet','range','file_sha256','content_sha256',
-                                              'start_char','end_char','characters','text') if key in row} for row in reversed(basis)]
-        if baseline:
-            source_text.append({'role':'previous_manuscript','document_id':baseline.get('document_id'),
-                                'content_sha256':baseline['content_sha256'],'text':baseline['content']})
-        review_contract={**contract, 'market_hints': report.get('market_hints', [])}
-        missing_source=[row for row in report['semantic_requirements']
-                        if row.get('kind')=='source_world_continuity' and not source_text]
-        if missing_source:
-            semantic={'status':'unverified','checks':[],'performed':False,'issues':[
-                {'kind':'semantic','code':'source_evidence_missing','requirement_id':row['id'],
-                 'message':'本轮来源正文缺失或读取范围未完整核实，不能判定来源一致性通过。'} for row in missing_source]}
-        else:
-            semantic=semantic_review(llm,text,kind,review_contract,report['semantic_requirements'],source_text,
-                                     objective_evidence={'checks':hard,'statistics':report['statistics']})
-        _semantic_checks(report,semantic)
-    elif objective=='pass':report['status']='pass'
+    # 方案 A（2026-12-18 梅元知拍板）：保存与核验链路关闭同步大模型语义审稿，
+    # 仅执行毫秒级本地客观核验（字数、集数、范围、资料读取与本土化词表），避免大稿件同步审稿拖爆 420 秒超时。
+    report['checks']=hard
+    report['issues']=[issue for issue in report.get('issues',[])
+                      if issue.get('code')!='independent_semantic_review_required'
+                      and issue.get('requirement_id') not in semantic_ids]
+    report['semantic_review']={'status':'disabled','checks':[],'issues':[],'performed':False}
+    if objective == 'fail':
+        report['status']='fail'
+    elif contract.get('extraction_pending'):
+        report['status']='unverified'
+        report['issues'].append({
+            'kind':'contract',
+            'code':'requirement_extraction_pending',
+            'message':'本轮要求提取尚未完成，已先完成导出与本地客观规则核验；待提取完成后可再核验确认。',
+        })
+    else:
+        report['status']=objective
     if new_draft:
         drafts.append(digest)
     attempt=drafts.index(digest)+1
@@ -773,6 +891,15 @@ def _validate(content,kind,session_id,llm,document_id,state):
     return deepcopy(report)
 
 
+_NON_RECORDING_CHECK_CODES = frozenset({
+    'readonly_artifact_request',
+    'untrusted_artifact_request',
+    'untrusted_contract',
+    'no_active_creative_task',
+    'revision_limit',
+})
+
+
 def document_check(args,session_id,llm,*,document_id=None):
     from .requirement_delivery import public_report
     if set(args)-{'action','content','kind','name'}:raise ValueError('check仅接受完整content、kind及可选name')
@@ -780,6 +907,14 @@ def document_check(args,session_id,llm,*,document_id=None):
     if kind not in {'script','outline','analysis','novel','document'}:raise ValueError('核验稿件类型不正确')
     report=validate(args.get('content'),kind,session_id,llm,document_id)
     if document_id:
+        issue_codes={issue.get('code') for issue in report.get('issues',[]) if isinstance(issue,dict)}
+        if issue_codes & _NON_RECORDING_CHECK_CODES:
+            next_text = (
+                requirement_revision.guidance(report,session_id)
+                if 'revision_limit' in issue_codes
+                else '本轮只读或未授权修改稿件核验状态，原有稿件质量记录已保持不变。'
+            )
+            return {'ok':True,'quality_check':public_report(report),'draft_saved':False,'next':next_text}
         from .requirement_delivery import record
         record({'id':document_id,'content':args['content'],'kind':kind},session_id,
                checker=lambda _document,_session:report)
@@ -904,7 +1039,6 @@ def _issue_message(issue,report):
                 '只整段删去重复的动作与说明性台词，不重新创作这一集，剧情与卡点不变，不改动其他集。')
     episodes='、'.join(f'第{number}集' for number in issue.get('episodes',[]))
     descriptions={
-        'independent_semantic_review_required':'语义审稿尚未执行；先处理已列出的字数、范围或资料读取问题，再审核同一份正文。',
         'missing_episodes':f'本次正文缺少要求交付的{episodes}。',
         'missing_scoped_episodes':f'本次正文缺少需核验字数的{episodes}。',
         'unexpected_episodes':f'本次正文包含未授权交付的{episodes}。',
@@ -967,14 +1101,6 @@ def _feedback(report,for_user=False):
     prefix=('本轮草稿需要修订，具体问题如下：' if report.get('status')=='fail'
             else '本轮草稿的核验尚未完成，以下是待处理事项；这不代表这些内容已经判定不合格：')
     return prefix+'\n\n'+'\n'.join('- '+message for message in visible)
-
-
-def _needs_semantic_check(report):
-    """只有此前未获得模型的稿件允许首次补审，已审失败不能自动重复检查。"""
-    semantic=report.get('semantic_review') or {}
-    return (report.get('status')=='unverified' and report.get('objective_status')=='pass'
-            and semantic.get('performed') is False
-            and any(issue.get('code')=='review_not_run' for issue in semantic.get('issues',[])))
 
 
 def _as_requested(manuscript,requested):
@@ -1706,7 +1832,7 @@ def _save_unsaved_reply(state,response_text,session_id):
         if merged or (len(manuscripts)==1 and manuscript['kind'] in {'script','outline'}
                       and reply_text._revises_last_draft(session_id,manuscript['kind'],content)):
             name=reply_text._NAMES.get(key) or name
-        # pre_verify 钩子只有 30 秒，这里仅保存并做客观核验；独立语义审核由下一轮既有 check 工具完成。
+        # pre_verify 钩子只有 30 秒，这里仅保存并做本地客观核验。
         saved=document_action({'action':'save','kind':manuscript['kind'],'name':name,'content':content},session_id,
                               quality_checker=lambda document,session:saved_quality(document,session,None), defer_revision=True)
         reply_text._NAMES[key]=(saved.get('document') or {}).get('name') or name

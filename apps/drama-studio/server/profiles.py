@@ -875,6 +875,161 @@ def _vision_route(config, home, *, compression_route=None, existing=None):
     }
 
 
+_FAST_EXTRACT_MODELS = (
+    "qwen3.8-flash",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gpt-4o-mini",
+    "gpt-5-mini",
+)
+_FAST_EXTRACT_NON_TEXT_SUBSTRINGS = (
+    "image", "seedream", "wan2", "flux", "dall-e",
+    "embed", "rerank", "whisper", "video", "audio",
+    "realtime", "transcribe", "moderation",
+)
+_FAST_EXTRACT_NON_TEXT_SEGMENTS = frozenset({"tts", "asr"})
+_FAST_EXTRACT_SEGMENTS = frozenset({"flash", "mini", "nano", "lite", "haiku"})
+
+
+def _is_text_extract_model(model: str) -> bool:
+    """判定模型是否为可用于文本要求提取的对话文本模型（排除图片、嵌入、重排、语音、视频等非文本模型）。"""
+    slug = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if not slug:
+        return False
+    segments = [seg for seg in re.split(r"[^a-z0-9]+", slug) if seg]
+    return not (
+        any(tok in slug for tok in _FAST_EXTRACT_NON_TEXT_SUBSTRINGS)
+        or any(seg in _FAST_EXTRACT_NON_TEXT_SEGMENTS for seg in segments)
+    )
+
+
+def _fast_extract_candidate(node):
+    """判定路由节点是否适合承担轻量后台要求提取（按完整型号或独立型号段识别，排除非文本及 gemini 子串误伤）。"""
+    model = str((node or {}).get("model") or "").strip().lower().rsplit("/", 1)[-1]
+    if not _is_text_extract_model(model):
+        return False
+    segments = [seg for seg in re.split(r"[^a-z0-9]+", model) if seg]
+    return model in _FAST_EXTRACT_MODELS or any(seg in _FAST_EXTRACT_SEGMENTS for seg in segments)
+
+
+def _text_extract_fallback_routes(config, home, *, policy=None, compression_route=None, exclude=None, max_entries=3):
+    """为后台要求提取构造纯文本备用链：排除全部非文本模型，优先跨接入分散，允许常规文本模型兜底。"""
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    default_provider, _default_model = _config_default_model(config)
+    excluded = set(exclude or ())
+    raw_pool = _aux_fallback_routes(config, home, policy=policy, compression_route=compression_route, max_entries=12)
+    candidates = []
+    seen_pairs = set(excluded)
+
+    def _add(node):
+        if not node or not _is_text_extract_model(node.get("model")):
+            return
+        key = (node["provider"], node["model"])
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            candidates.append(node)
+
+    for row in raw_pool:
+        _add(row)
+    # 若某接入默认模型为非文本模型，仍扫描其已授权的其他文本模型补足备用链。
+    for pid, entry in providers.items():
+        if pid == default_provider or not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        for model in _iter_provider_models(entry):
+            if _is_text_extract_model(model):
+                _add(_provider_aux_node(pid, entry, model))
+    if default_provider and isinstance(providers.get(default_provider), dict):
+        for model in _iter_provider_models(providers[default_provider]):
+            if _is_text_extract_model(model):
+                _add(_provider_aux_node(default_provider, providers[default_provider], model))
+
+    selected = []
+    seen_providers = set()
+    deferred = []
+    for node in candidates:
+        if len(selected) >= max_entries:
+            break
+        if node["provider"] not in seen_providers:
+            seen_providers.add(node["provider"])
+            selected.append(node)
+        else:
+            deferred.append(node)
+    for node in deferred:
+        if len(selected) >= max_entries:
+            break
+        selected.append(node)
+    return selected
+
+
+def _fast_extract_candidates(config, *, compression_route=None):
+    """扫描当前全部已启用接入下的全部已授权模型，按“非默认接入优选 → 预设快模型序 → 默认接入快模型”排序。"""
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    default_provider, _default_model = _config_default_model(config)
+    seen_pairs = set()
+    ordered_nodes = []
+
+    def _collect(pid, model):
+        if not pid or not model:
+            return
+        node = _provider_aux_node(pid, providers.get(pid), model)
+        if node is None or not _fast_extract_candidate(node):
+            return
+        key = (node["provider"], node["model"])
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            ordered_nodes.append(node)
+
+    # 1. 先检查已校验压缩路由里的非默认接入，保证高可用通道优先。
+    comp = compression_route if isinstance(compression_route, dict) else (config.get("auxiliary") or {}).get("compression")
+    if isinstance(comp, dict):
+        comp_pairs = [(comp.get("provider"), comp.get("model"))]
+        for item in comp.get("fallback_chain") or []:
+            if isinstance(item, dict):
+                comp_pairs.append((item.get("provider"), item.get("model")))
+        for pid, model in comp_pairs:
+            if pid and pid != default_provider:
+                _collect(pid, model)
+
+    # 2. 遍历全部已启用非默认接入的所有已授权模型（不受常规备用链 3 项截断限制）。
+    for pid, entry in providers.items():
+        if pid == default_provider or not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        for model in _iter_provider_models(entry):
+            _collect(pid, model)
+
+    # 3. 遍历默认接入的全部已授权模型（覆盖同接入下默认重型模型 + 授权快模型，如 gpt-6.2-astra + gpt-5-mini）。
+    if default_provider and isinstance(providers.get(default_provider), dict):
+        for model in _iter_provider_models(providers[default_provider]):
+            _collect(default_provider, model)
+
+    def _rank(item):
+        idx, node = item
+        slug = str(node["model"]).strip().lower().rsplit("/", 1)[-1]
+        is_default = 1 if node["provider"] == default_provider else 0
+        if slug in _FAST_EXTRACT_MODELS:
+            return (is_default, 0, _FAST_EXTRACT_MODELS.index(slug), idx)
+        return (is_default, 1, 0, idx)
+
+    return [node for _, node in sorted(enumerate(ordered_nodes), key=_rank)]
+
+
+def _extract_reasoning_effort(config, node):
+    """按目标模型已声明的 supported_efforts 选择低思考档位；明确声明空列表时省略该字段。"""
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    entry = providers.get((node or {}).get("provider"))
+    models = entry.get("models") if isinstance(entry, dict) else None
+    meta = models.get(node.get("model")) if isinstance(models, dict) else None
+    if isinstance(meta, dict) and isinstance(meta.get("supported_efforts"), (list, tuple)):
+        supported = [str(item).strip().lower() for item in meta["supported_efforts"] if isinstance(item, str) and item.strip()]
+        if not supported:
+            return None
+        for preferred in ("low", "minimal", "none"):
+            if preferred in supported:
+                return preferred
+        return supported[0]
+    return "low"
+
+
 def _plugin_aux(config, home, *, compression_route=None):
     """为员工工作区与运营账号统一构建全部剧本插件后台辅助任务路由（清空全部接入时也重设为空链 auto）。"""
     if not isinstance(config, dict):
@@ -883,9 +1038,37 @@ def _plugin_aux(config, home, *, compression_route=None):
     policy = _review_policy(home)
     fallbacks = _aux_fallback_routes(config, home, policy=policy, compression_route=compression_route)
     tasks = {task: {"provider": "auto", "fallback_chain": [dict(row) for row in fallbacks]} for task in _PLUGIN_AUX_TASKS}
-    # 没有策略接入时，审稿和提取仍跟随会话模型；超时或断连直接换健康备用模型，不在同一接入上再等两轮。
+    # 没有策略接入时，审稿和提取仍不重试同接入；后台要求整理优先直连已授权快模型（任务级低思考、30 秒超时），
+    # 避免跟随重型思考主模型每轮白等 60 秒超时后再切备用，同时让 Chat Completions 与 Responses 各自正确映射思考强度。
     for task in _POLICY_TASKS:
         tasks[task]["transient_retries"] = 0
+    if not policy:
+        fast_candidates = _fast_extract_candidates(config, compression_route=compression_route)
+        if fast_candidates:
+            fast_primary = fast_candidates[0]
+            text_backups = _text_extract_fallback_routes(
+                config,
+                home,
+                policy=policy,
+                compression_route=compression_route,
+                exclude={(fast_primary["provider"], fast_primary["model"])},
+                max_entries=3,
+            )
+            fast_backups = [{**row, "timeout": _EXTRACT_FALLBACK_TIMEOUT} for row in text_backups]
+            effort = _extract_reasoning_effort(config, fast_primary)
+            extract_route = {
+                **fast_primary,
+                "timeout": _EXTRACT_TIMEOUT,
+                "transient_retries": 0,
+                "fallback_chain": fast_backups,
+            }
+            if effort is not None:
+                extract_route["reasoning_effort"] = effort
+            tasks[_EXTRACT_TASK] = extract_route
+        else:
+            tasks[_EXTRACT_TASK]["fallback_chain"] = _text_extract_fallback_routes(
+                config, home, policy=policy, compression_route=compression_route, max_entries=3
+            )
     for task, (timeout, fallback_timeout) in _POLICY_TASKS.items():
         routed = _review_route(config, policy, timeout, fallback_timeout, is_operator=is_operator) if policy else None
         if routed:

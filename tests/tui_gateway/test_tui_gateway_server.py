@@ -17846,14 +17846,14 @@ def test_session_active_list_reports_live_sessions(monkeypatch):
     server._sessions.clear()
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
     server._sessions["sid-a"] = _session(
-        agent=types.SimpleNamespace(model="model-a"),
+        agent=types.SimpleNamespace(model="model-a", provider="custom"),
         history=[{"role": "user", "content": "find docs"}],
         session_key="key-a",
         created_at=10.0,
         last_active=20.0,
     )
     server._sessions["sid-b"] = _session(
-        agent=types.SimpleNamespace(model="model-b"),
+        agent=types.SimpleNamespace(model="model-b", provider=""),
         history=[{"role": "assistant", "content": "writing code"}],
         running=True,
         session_key="key-b",
@@ -17883,11 +17883,13 @@ def test_session_active_list_reports_live_sessions(monkeypatch):
         "message_count": 1,
         "model": "model-a",
         "preview": "find docs",
+        "provider": "custom",
         "session_key": "key-a",
         "started_at": 10.0,
         "status": "idle",
         "title": "Research",
     }
+    assert rows["sid-b"]["provider"] == ""
     assert rows["sid-b"]["current"] is True
     assert rows["sid-b"]["status"] == "working"
     assert rows["sid-b"]["title"] == "Implement"

@@ -419,4 +419,250 @@ describe('V2.8.5 前端阻断项行为守卫（B14–B17 + 建议 #13）', () =>
     const assistant = ws.conversation.get().entries.find(entry => entry.role === 'assistant')
     expect(assistant?.text).toBe('第一章！')
   })
+
+  test('V2.8.6：首轮新会话仍在 pendingSessions 中收到 message.complete 时，仍立即刷新右侧创作资料', async () => {
+    const materialCalls: Array<{ id: string; documentsOnly?: boolean }> = []
+    const savedProject: ProjectSummary = {
+      id: 'agent-documents',
+      title: '老茶厂',
+      stage: 'M1',
+      agentId: 'oa6-1',
+      artifacts: [
+        { id: 'doc-first', name: '《退婚后我继承了老茶厂》核心人物设定', kind: 'result', content: '人物设定全文', downloadPath: '/assets-data/abc/doc.docx', downloadName: '核心人物设定_第1版.docx', downloadFormat: 'docx' }
+      ]
+    }
+    const ws = new Workspace({
+      profile: 'p-v286',
+      materials: async (id, _prefetched, options) => {
+        materialCalls.push({ id, documentsOnly: options?.documentsOnly })
+        return { project: savedProject, sources: [] }
+      },
+      rpc: (async (method: string) => {
+        if (method === 'session.list') return { sessions: [] }
+        if (method === 'session.active_list') return { sessions: [] }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws.session.set({ storedId: 's-new-first', runtimeId: 'rt-new-first', info: {} })
+    ;(ws as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-new-first', {
+      id: 's-new-first', title: '老茶厂', source: 'web', started_at: Date.now() / 1000, message_count: 1
+    })
+
+    await ws.synchronize({ materials: true, lightMaterials: true, firstPageOnly: true, refreshProjects: false })
+
+    expect(materialCalls).toEqual([{ id: 's-new-first', documentsOnly: true }])
+    expect(ws.project.get()?.artifacts.map(a => a.id)).toEqual(['doc-first'])
+  })
+
+  test('B8：首轮显式刷新与后台会话恢复重叠时仍刷新资料，早退保留意图且切会话不串台', async () => {
+    const materialCalls: Array<{ id: string; documentsOnly?: boolean }> = []
+    let resolveResume!: (val: unknown) => void
+    let resumeCount = 0
+    const savedProject: ProjectSummary = {
+      id: 'agent-documents',
+      title: '老茶厂',
+      stage: 'M1',
+      agentId: 'oa6-1',
+      artifacts: [
+        { id: 'doc-b8', name: '核心人物设定', kind: 'result', content: '设定全文', downloadPath: '/assets-data/b8/doc.docx', downloadName: '核心人物设定.docx', downloadFormat: 'docx' }
+      ]
+    }
+    const ws = new Workspace({
+      profile: 'p-b8',
+      materials: async (id, _prefetched, options) => {
+        materialCalls.push({ id, documentsOnly: options?.documentsOnly })
+        return { project: savedProject, sources: [] }
+      },
+      rpc: (async (method: string) => {
+        if (method === 'session.list') return { sessions: [] }
+        if (method === 'session.active_list') return { sessions: [] }
+        if (method === 'session.resume') {
+          resumeCount += 1
+          if (resumeCount === 1) {
+            return await new Promise<unknown>(resolve => { resolveResume = resolve })
+          }
+          if (resumeCount === 2) {
+            return { session_id: 'rt-b8', stored_session_id: 's-b8', info: {}, messages: [], running: false }
+          }
+          return { session_id: 'rt-b8-other', stored_session_id: 's-b8-other', info: {}, messages: [], running: false }
+        }
+        if (method === 'subagent.list') return { subagents: [], delegations: [] }
+        if (method === 'session.events.since') return { events: [], epoch: '1' }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws.session.set({ storedId: 's-b8', runtimeId: 'rt-b8', info: {} })
+    ws.conversation.set({ runtimeId: 'rt-b8', entries: [], running: false, error: '' })
+    ;(ws as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-b8', {
+      id: 's-b8', title: '老茶厂', source: 'web', started_at: Date.now() / 1000, message_count: 1
+    })
+
+    // 1) 后台恢复期间收到同一运行会话新事件导致提前退出时，必须保留 materials 刷新意图。
+    const sync1 = ws.synchronize({ restore: true, materials: true, lightMaterials: true, firstPageOnly: true, refreshProjects: false })
+    await waitFor(() => expect(resolveResume).toBeTypeOf('function'))
+    ws.receive({ type: 'message.complete', session_id: 'rt-b8', payload: { text: '已完成' } })
+    resolveResume({ session_id: 'rt-b8', stored_session_id: 's-b8', info: {}, messages: [], running: false })
+    await sync1
+    expect(materialCalls).toEqual([])
+
+    // 2) 下一次后台恢复顺利完成时，即使 s-b8 仍在 pendingSessions，也要用最新标识刷一次轻量资料。
+    await ws.synchronize({ firstPageOnly: true, refreshProjects: false })
+    expect(materialCalls).toEqual([{ id: 's-b8', documentsOnly: true }])
+    await waitFor(() => expect(ws.project.get()?.artifacts.map(a => a.id)).toEqual(['doc-b8']))
+
+    // 3) 切换到另一会话时，旧会话残余待刷新意图不得串带到新会话。
+    ;(ws as unknown as { materialsRefreshPending: string }).materialsRefreshPending = 's-b8'
+    ;(ws as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-b8-other', {
+      id: 's-b8-other', title: '新会话', source: 'web', started_at: Date.now() / 1000, message_count: 1
+    })
+    await ws.open('s-b8-other')
+    expect(materialCalls).toEqual([{ id: 's-b8', documentsOnly: true }])
+  })
+
+  test('A3：首轮 pending 会话收到 404 不误弹错误并待列表确认后补读，其余错误照常展示', async () => {
+    let phase: '404' | 'ok' | '500' = '404'
+    let listHasSession = false
+    const materialCalls: string[] = []
+    const ws = new Workspace({
+      profile: 'p-a3',
+      materials: async (id) => {
+        materialCalls.push(id)
+        if (phase === '404') throw Object.assign(new Error('not found'), { status: 404 })
+        if (phase === '500') throw Object.assign(new Error('boom'), { status: 500 })
+        return {
+          project: { id: 'agent-documents', title: '新会话', stage: 'M1', agentId: 'oa6-1', artifacts: [{ id: 'doc-a3', name: '稿件', kind: 'result', content: '内容' }] },
+          sources: []
+        }
+      },
+      rpc: (async (method: string) => {
+        if (method === 'session.list') {
+          return { sessions: listHasSession ? [{ id: 's-a3', title: '新会话', source: 'web', started_at: 1, message_count: 2 }] : [] }
+        }
+        if (method === 'session.active_list') return { sessions: [] }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws.session.set({ storedId: 's-a3', runtimeId: 'rt-a3', info: {} })
+    ;(ws as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-a3', {
+      id: 's-a3', title: '新会话', source: 'web', started_at: 1, message_count: 1
+    })
+
+    await ws.loadMaterials(ws.session.get(), undefined, { documentsOnly: true })
+    expect(ws.materialError.get()).toBe('')
+
+    // 列表首次确认该 ID 后自动补读一次，并成功回填右侧资料。
+    phase = 'ok'
+    listHasSession = true
+    await ws.refresh({ firstPageOnly: true })
+    await waitFor(() => expect(ws.project.get()?.artifacts.map(a => a.id)).toEqual(['doc-a3']))
+    expect(materialCalls).toEqual(['s-a3', 's-a3'])
+    expect(ws.materialError.get()).toBe('')
+
+    // 非 404 错误照常展示错误提示。
+    phase = '500'
+    await ws.loadMaterials(ws.session.get(), undefined, { documentsOnly: true })
+    expect(ws.materialError.get()).toContain('部分历史资料暂未读取')
+  })
+
+  test('B8 & A3 复审回归：切模型期间保留同会话刷新、排队刷新不串台到另一会话、列表确认与显式刷新合并为单次读取', async () => {
+    // 1) 切模型在途触发 synchronize({restore:true, materials:true})，切模型结束后普通 restore 仍消费该刷新。
+    const calls1: Array<{ id: string; documentsOnly?: boolean }> = []
+    let resolveModelSet!: (val: unknown) => void
+    const ws1 = new Workspace({
+      profile: 'p-b8-r2-1',
+      materials: async (id, _p, opts) => {
+        calls1.push({ id, documentsOnly: opts?.documentsOnly })
+        return { project: null, sources: [] }
+      },
+      rpc: (async (method: string) => {
+        if (method === 'config.set') return await new Promise<unknown>(r => { resolveModelSet = r })
+        if (method === 'session.list') return { sessions: [] }
+        if (method === 'session.active_list') return { sessions: [] }
+        if (method === 'session.resume') return { session_id: 'rt-m1', stored_session_id: 's-m1', info: { model: 'm2', provider: 'p' }, messages: [], running: false }
+        if (method === 'subagent.list') return { subagents: [], delegations: [] }
+        if (method === 'session.events.since') return { events: [], epoch: '1' }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws1.connection.set('open')
+    ws1.models.set({ providers: [{ slug: 'p', name: 'P', models: ['m1', 'm2'] }] } as never)
+    ws1.session.set({ storedId: 's-m1', runtimeId: 'rt-m1', info: { model: 'm1', provider: 'p' } })
+    ;(ws1 as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-m1', {
+      id: 's-m1', title: 'T', source: 'web', started_at: 1, message_count: 1
+    })
+    const switchPromise = ws1.selectModel('m2', 'p')
+    await waitFor(() => expect(resolveModelSet).toBeTypeOf('function'))
+    await ws1.synchronize({ restore: true, materials: true, lightMaterials: true, firstPageOnly: true, refreshProjects: false })
+    expect(calls1).toEqual([])
+    resolveModelSet({ key: 'model', value: 'm2', info: { model: 'm2', provider: 'p' } })
+    await switchPromise
+    await ws1.synchronize({ restore: true, firstPageOnly: true, refreshProjects: false })
+    expect(calls1).toEqual([{ id: 's-m1', documentsOnly: true }])
+
+    // 2) 甲后台恢复在途收到甲的 message.complete 排队后，切到乙并放行甲，乙不得收到甲触发的资料请求。
+    const calls2: Array<{ id: string; documentsOnly?: boolean }> = []
+    let resolveResumeA!: (val: unknown) => void
+    const ws2 = new Workspace({
+      profile: 'p-b8-r2-2',
+      materials: async (id, _p, opts) => {
+        calls2.push({ id, documentsOnly: opts?.documentsOnly })
+        return { project: null, sources: [] }
+      },
+      rpc: (async (method: string, params: Record<string, unknown>) => {
+        if (method === 'session.list') return { sessions: [] }
+        if (method === 'session.active_list') return { sessions: [] }
+        if (method === 'session.resume') {
+          if (params.session_id === 's-a') return await new Promise<unknown>(r => { resolveResumeA = r })
+          return { session_id: 'rt-b', stored_session_id: 's-b', info: {}, messages: [], running: false }
+        }
+        if (method === 'subagent.list') return { subagents: [], delegations: [] }
+        if (method === 'session.events.since') return { events: [], epoch: '1' }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws2.session.set({ storedId: 's-a', runtimeId: 'rt-a', info: {} })
+    ;(ws2 as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-a', {
+      id: 's-a', title: 'A', source: 'web', started_at: 1, message_count: 1
+    })
+    ;(ws2 as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-b', {
+      id: 's-b', title: 'B', source: 'web', started_at: 2, message_count: 1
+    })
+    const syncA = ws2.synchronize({ restore: true, firstPageOnly: true, refreshProjects: false })
+    await waitFor(() => expect(resolveResumeA).toBeTypeOf('function'))
+    ws2.receive({ type: 'message.complete', session_id: 'rt-a', payload: { text: '甲完成' } })
+    await ws2.open('s-b')
+    resolveResumeA({ session_id: 'rt-a', stored_session_id: 's-a', info: {}, messages: [], running: false })
+    await syncA
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(calls2).toEqual([])
+
+    // 3) A3：首次 404 后，若列表首次确认恰由显式轻量刷新触发，总计只发 1 次 404 + 1 次补读（共 2 次，不再发第 3 次）。
+    let a3Step = 0
+    const a3Calls: string[] = []
+    let a3Listed = false
+    const ws3 = new Workspace({
+      profile: 'p-a3-r2',
+      materials: async (id) => {
+        a3Calls.push(id)
+        a3Step++
+        if (a3Step === 1) throw Object.assign(new Error('not found'), { status: 404 })
+        return { project: null, sources: [] }
+      },
+      rpc: (async (method: string) => {
+        if (method === 'session.list') return { sessions: a3Listed ? [{ id: 's-a3-coalesce', title: 'C', source: 'web', started_at: 1, message_count: 2 }] : [] }
+        if (method === 'session.active_list') return { sessions: [] }
+        return {}
+      }) as WorkspaceApi['rpc']
+    })
+    ws3.session.set({ storedId: 's-a3-coalesce', runtimeId: 'rt-a3-c', info: {} })
+    ;(ws3 as unknown as { pendingSessions: Map<string, unknown> }).pendingSessions.set('s-a3-coalesce', {
+      id: 's-a3-coalesce', title: 'C', source: 'web', started_at: 1, message_count: 1
+    })
+    await ws3.synchronize({ materials: true, lightMaterials: true, firstPageOnly: true, refreshProjects: false })
+    expect(a3Calls).toEqual(['s-a3-coalesce'])
+    expect(ws3.materialError.get()).toBe('')
+    a3Listed = true
+    await ws3.synchronize({ materials: true, lightMaterials: true, firstPageOnly: true, refreshProjects: false })
+    expect(a3Calls).toEqual(['s-a3-coalesce', 's-a3-coalesce'])
+  })
 })

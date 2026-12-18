@@ -277,6 +277,7 @@ class SessionActiveItem(Result):
     message_count: int
     model: str
     preview: str
+    provider: str = ""
     session_key: str
     started_at: float
     status: LiveSessionStatus

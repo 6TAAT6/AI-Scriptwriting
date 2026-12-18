@@ -275,7 +275,7 @@ def _kind_check(req, kind):
         return _result(req,'unverified',kind,expected,[{'code':'invalid_output_kind'}])
     return _result(req,'pass' if kind==expected else 'fail',kind,expected,
                    [] if kind==expected else [{'code':'output_kind_mismatch','actual':kind,'target':expected}],
-                   {'scope':'交付类型字段；是否为合格正文仍需独立语义审核'})
+                   {'scope':'交付类型字段（仅核对所报类型）'})
 
 
 def _same_owner(record, contract):

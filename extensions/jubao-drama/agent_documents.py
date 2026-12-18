@@ -337,6 +337,11 @@ def _document_action(args, session_id, *, quality_checker=None, automatic_captur
         raise ValueError("当前 Agent 会话中没有这份稿件")
     if action == "export" and document["kind"] == "internal":
         raise ValueError("内部稿件不生成 Word，请把要交付的正文另存为用户稿件")
+    # 写库后立即生成并导出 Word，绝不让质量核验阻塞文件交付。
+    if action in {"save", "export"} and document["export_status"] in {"pending", "failed"}:
+        _export(document, owner_session, agent_id)
+        documents, project = _snapshot(owner_session, agent_id, identifier)
+        document = next(row for row in documents if row["id"] == identifier)
     if automatic_capture:
         from .requirement_control import automatic_quality
         quality_checker = automatic_quality
@@ -347,13 +352,7 @@ def _document_action(args, session_id, *, quality_checker=None, automatic_captur
         from .requirement_revision import repairing
         if repairing(_current(session_id),document['id'],content=document['content'],kind=document['kind']):
             quality = {**quality, 'revisions_remaining': 0}
-        document['quality_check'] = quality
-        document['status'] = 'checked' if quality['status'] == 'pass' else 'revision_required'
-    passed = quality is None or quality['status'] == 'pass'
-    if action in {"save", "export"} and document["export_status"] in {"pending", "failed"}:
-        _export(document, owner_session, agent_id)
-        documents, project = _snapshot(owner_session, agent_id, identifier)
-        document = next(row for row in documents if row["id"] == identifier)
+        requirement_delivery.apply_quality(document, quality)
     metadata = document_metadata(document)
     result = {"ok": document["export_status"] != "failed", "document": metadata,
               "project": project_summary(session_id, agent_id, [metadata], project["exports"])}

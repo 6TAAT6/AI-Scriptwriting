@@ -137,17 +137,21 @@ def _own_turn_rows(items, chain):
     return [item for item in items if item["lifetime"] != "turn" or not item["source_session"] or item["source_session"] in chain]
 
 
-def list_requirements(scope_id: str, *, include_inactive=False, session_id=None) -> list[dict]:
-    """本作品要求与账号长期要求；长期要求排在前面，``lasting`` 标明归属。给出 session_id 时只保留本对话的“仅本轮”条目。"""
-    with closing(plugin_db("jubao-drama")) as conn:
-        _tables(conn)
-        where = "" if include_inactive else " AND status='active'"
-        rows = conn.execute(f"SELECT {_COLUMNS} FROM creative_requirements WHERE scope_id IN (?,?){where} "
-                            "ORDER BY scope_id<>?, pinned DESC, created_at", (ACCOUNT_SCOPE, scope_id, ACCOUNT_SCOPE)).fetchall()
+def _list_requirements_in_conn(conn, scope_id: str, *, include_inactive=False, session_id=None) -> list[dict]:
+    where = "" if include_inactive else " AND status='active'"
+    rows = conn.execute(f"SELECT {_COLUMNS} FROM creative_requirements WHERE scope_id IN (?,?){where} "
+                        "ORDER BY scope_id<>?, pinned DESC, created_at", (ACCOUNT_SCOPE, scope_id, ACCOUNT_SCOPE)).fetchall()
     items = _own_turn_rows([_row(row) for row in rows], _session_chain(session_id))
     for item in items:
         item["lasting"] = item["scope_id"] == ACCOUNT_SCOPE
     return items
+
+
+def list_requirements(scope_id: str, *, include_inactive=False, session_id=None) -> list[dict]:
+    """本作品要求与账号长期要求；长期要求排在前面，``lasting`` 标明归属。给出 session_id 时只保留本对话的“仅本轮”条目。"""
+    with closing(plugin_db("jubao-drama")) as conn:
+        _tables(conn)
+        return _list_requirements_in_conn(conn, scope_id, include_inactive=include_inactive, session_id=session_id)
 
 
 # ----- 约束校验：只接受确定性检查模块能执行的形状，其余要求按文字交给语义审稿 -----
@@ -219,9 +223,7 @@ def general_length(items, target="script"):
     return max(rows, key=lambda item: (item["lifetime"] == "turn", item["updated_at"])) if rows else None
 
 
-def check_contract(scope_id: str, session_id: str, turn_id: str) -> dict:
-    """把生效要求转换为 requirement_checks.check_draft 的输入；语义要求原样交给独立审稿。"""
-    active = list_requirements(scope_id, session_id=session_id)
+def _build_check_contract(active: list[dict], session_id: str, turn_id: str) -> dict:
     # 同一类稿件只保留一条通用每集字数要求，避免新旧两条区间同时核验、怎么写都不达标。
     stale = {item["id"] for target in ("script", "outline", "novel") for item in active
              if (item.get("constraint") or {}).get("kind") == "min_words" and item["constraint"].get("unit") == "per_episode"
@@ -263,12 +265,37 @@ def check_contract(scope_id: str, session_id: str, turn_id: str) -> dict:
             kind, value = "semantic", item["text"] + (f"\n执行细则：{item['detail']}" if item.get("detail") else "")
         rows.append({"id": item["id"], "kind": kind, "value": value, "scope": scope, "quote": item["quote"],
                      "subject": item["category"], "status": "active", "origin": item["origin"]})
-    # 版本号取生效条目及其修订的摘要：新增、修改、取消任何一条都会改变，旧审稿结论随之失效。
+    # 版本号取生效条目及其修订的摘要：新增、修改、取消任何一条都会改变，旧核验结论随之失效。
     revision = "L" + hashlib.sha256(json.dumps([[item["id"], item["revision"]] for item in active]).encode()).hexdigest()[:12]
     return {"capture_status": "captured", "home_key": hermes_home_key(), "session_id": session_id, "turn_id": turn_id,
             "revision": revision, "active_requirements": rows,
             "semantic_requirements": [row for row in rows if row["kind"] == "semantic"],
             "current_task": task, "pending": []}
+
+
+def check_contract_snapshot(scope_id: str, session_id: str, turn_id: str) -> tuple[dict, bool]:
+    """在同一 SQLite 读事务快照中原子读取生效清单与本轮提取完成标志，消除跨连接读旧清单配新标志的竞态。"""
+    with closing(plugin_db("jubao-drama")) as conn:
+        _tables(conn)
+        conn.execute("BEGIN DEFERRED")
+        try:
+            active = _list_requirements_in_conn(conn, scope_id, session_id=session_id)
+            turn_extracted = bool(
+                turn_id
+                and conn.execute(
+                    "SELECT 1 FROM creative_requirement_turns WHERE scope_id=? AND turn_id=?",
+                    (scope_id, turn_id),
+                ).fetchone()
+                is not None
+            )
+        finally:
+            conn.rollback()
+    return _build_check_contract(active, session_id, turn_id), turn_extracted
+
+
+def check_contract(scope_id: str, session_id: str, turn_id: str) -> dict:
+    """把生效要求转换为 requirement_checks.check_draft 的输入。"""
+    return check_contract_snapshot(scope_id, session_id, turn_id)[0]
 
 
 # ----- 写入 -----

@@ -63,6 +63,7 @@ export interface WorkspaceRefreshOptions {
   projectsReady?: Promise<void>
   firstPageOnly?: boolean
   onFirstPage?: () => void
+  deferMaterialsRetry?: boolean
 }
 
 export interface WorkspaceProjects {
@@ -78,6 +79,10 @@ const MAX_MEMORY_DRAFTS = 50
 const MAX_CLEARED_DRAFT_KEYS = 64
 const MAX_SESSION_META_ENTRIES = 30
 const draftHasContent = (draft: ComposerState) => Boolean(draft.text.trim() || draft.attachments.length || draft.capabilityCommands?.length)
+
+function isHttpNotFoundError(reason: unknown): boolean {
+  return Boolean(reason && typeof reason === 'object' && 'status' in reason && (reason as { status?: unknown }).status === 404)
+}
 
 /** 校验消息列表中的工具回执全部完整，严禁将含 content_omitted/null 的裁剪报文写入本地自属缓存或参与增量短路。 */
 function hasCompleteToolResults(messages: TranscriptMessage[] | undefined): boolean {
@@ -146,6 +151,7 @@ export class Workspace {
   private refreshGeneration = 0
   private materialRequest = 0
   private restorePending = ''
+  private materialsRefreshPending: { epoch: number; storedId: string; lightMaterials: boolean } | null = null
   private opening = ''
   private creationKey = randomId()
   private creating: Promise<SessionSelection> | null = null
@@ -154,6 +160,7 @@ export class Workspace {
     models: boolean
     restore: boolean
     materials: boolean
+    materialsTarget: { epoch: number; storedId: string } | null
     firstPageOnly: boolean
     lightMaterials: boolean
     refreshProjects: boolean
@@ -170,6 +177,7 @@ export class Workspace {
   private readonly draftAliases = new Map<string, string>()
   private readonly pendingProjects = new Map<string, string | null>()
   private readonly pendingSessions = new Map<string, SessionListRow>()
+  private readonly pendingMaterialsRetry = new Set<string>()
   private readonly forgottenSessions = new Map<string, number>()
   private readonly cancelledRestores = new Set<string>()
   // 将完整文稿库快照与 ETag/revision、profile、会话及主 Agent 原子绑定，仅完整匹配时允许发 304 条件请求。
@@ -357,6 +365,7 @@ export class Workspace {
     this.synchronizing = null
     this.queuedSync = null
     this.restorePending = ''
+    this.materialsRefreshPending = null
     this.opening = ''
     this.drafts.clear()
     this.clearedDraftKeys.clear()
@@ -368,6 +377,7 @@ export class Workspace {
     clearSessionRootAliases()
     this.pendingProjects.clear()
     this.pendingSessions.clear()
+    this.pendingMaterialsRetry.clear()
     this.forgottenSessions.clear()
     this.cancelledRestores.clear()
     this.deletionGeneration = 0
@@ -530,7 +540,7 @@ export class Workspace {
     this.editComposer({ imageModel: { model, provider } })
   }
 
-  async refresh({ background = false, restoreId = '', projectsReady, firstPageOnly = false, onFirstPage }: WorkspaceRefreshOptions = {}): Promise<void> {
+  async refresh({ background = false, restoreId = '', projectsReady, firstPageOnly = false, onFirstPage, deferMaterialsRetry = false }: WorkspaceRefreshOptions = {}): Promise<void> {
     const epoch = this.accountGeneration
     const refreshGeneration = ++this.refreshGeneration
     const activity = this.refreshActivity()
@@ -544,9 +554,17 @@ export class Workspace {
       if (epoch !== this.accountGeneration || refreshGeneration !== this.refreshGeneration) return false
       const consistent = complete && !driftDetected && startDeletionGen === this.deletionGeneration
       const serverIds = new Set<string>()
+      let retryConfirmedMaterials = false
+      const activeStoredId = this.session.get().storedId
       for (const row of sessions) {
         serverIds.add(row.id)
         this.pendingSessions.delete(row.id)
+        if (this.pendingMaterialsRetry.has(row.id)) {
+          this.pendingMaterialsRetry.delete(row.id)
+          if (activeStoredId && (activeStoredId === row.id || activeStoredId === row.resolved_id)) {
+            retryConfirmedMaterials = true
+          }
+        }
       }
       if (consistent) {
         this.hasCompletedFullHistory = true
@@ -580,6 +598,9 @@ export class Workspace {
         historyIncomplete: !this.hasCompletedFullHistory,
         error: ''
       })
+      if (retryConfirmedMaterials && !deferMaterialsRetry && epoch === this.accountGeneration && this.session.get().storedId === activeStoredId) {
+        void this.loadMaterials(this.session.get(), undefined, { documentsOnly: true })
+      }
       const draft = this.composer.get()
       if (restoreId && !restored && !this.opening && !this.cancelledRestores.has(restoreId) && !this.forgottenSessions.has(restoreId)
         && !this.session.get().storedId && !draft.text.trim() && !draft.attachments.length && !draft.busy
@@ -816,16 +837,29 @@ export class Workspace {
     models = false,
     restore = false,
     materials = false,
+    materialsTarget = null as { epoch: number; storedId: string } | null,
     firstPageOnly = false,
     lightMaterials = false,
     refreshProjects = true
   } = {}): Promise<void> {
+    const requestedTarget = materials
+      ? (materialsTarget ?? (this.session.get().storedId ? { epoch: this.accountGeneration, storedId: this.session.get().storedId } : null))
+      : null
     if (this.synchronizing) {
       const prev = this.queuedSync
+      const activeStoredId = this.session.get().storedId
+      const prevTargetValid = Boolean(
+        prev?.materials
+        && prev.materialsTarget
+        && prev.materialsTarget.epoch === this.accountGeneration
+        && prev.materialsTarget.storedId === activeStoredId
+      )
+      const nextTarget = requestedTarget ?? (prevTargetValid ? prev!.materialsTarget : null)
       this.queuedSync = {
         models: models || Boolean(prev?.models),
         restore: restore || Boolean(prev?.restore),
-        materials: materials || Boolean(prev?.materials),
+        materials: Boolean(nextTarget),
+        materialsTarget: nextTarget,
         firstPageOnly: prev ? (firstPageOnly && prev.firstPageOnly) : firstPageOnly,
         lightMaterials: prev ? (lightMaterials && prev.lightMaterials) : lightMaterials,
         refreshProjects: prev ? (refreshProjects || prev.refreshProjects) : refreshProjects
@@ -833,16 +867,38 @@ export class Workspace {
       return this.synchronizing
     }
     const epoch = this.accountGeneration, generation = this.generation, selected = this.session.get()
+    const explicitMaterialsForSelected = Boolean(
+      requestedTarget
+      && requestedTarget.epoch === epoch
+      && requestedTarget.storedId === selected.storedId
+    )
+    const hasPendingMaterials = Boolean(
+      this.materialsRefreshPending
+      && this.materialsRefreshPending.epoch === epoch
+      && this.materialsRefreshPending.storedId === selected.storedId
+    )
+    const wantMaterialsAtStart = explicitMaterialsForSelected || hasPendingMaterials
+    const effectiveLightMaterials = explicitMaterialsForSelected
+      ? lightMaterials
+      : (hasPendingMaterials ? this.materialsRefreshPending!.lightMaterials : lightMaterials)
     const before = this.navigation.get().sessions.find(row => row.id === selected.storedId)?.message_count
     const operation = (async () => {
-      const refreshPromise = this.refresh({ firstPageOnly })
+      const refreshPromise = this.refresh({ firstPageOnly, deferMaterialsRetry: wantMaterialsAtStart })
       const syncRefreshGen = this.refreshGeneration
       const tasks: Promise<unknown>[] = [refreshPromise]
       if (refreshProjects && this.projects) tasks.push(this.projects.load())
       if (models) tasks.push(this.refreshModels())
       const results = await Promise.allSettled(tasks)
-      if (epoch !== this.accountGeneration || generation !== this.generation) return
+      if (epoch !== this.accountGeneration || generation !== this.generation) {
+        if (wantMaterialsAtStart && epoch === this.accountGeneration && selected.storedId && this.session.get().storedId === selected.storedId) {
+          this.materialsRefreshPending = { epoch, storedId: selected.storedId, lightMaterials: effectiveLightMaterials }
+        }
+        return
+      }
       if (results[0].status === 'rejected') {
+        if (wantMaterialsAtStart && selected.storedId && this.session.get().storedId === selected.storedId) {
+          this.materialsRefreshPending = { epoch, storedId: selected.storedId, lightMaterials: effectiveLightMaterials }
+        }
         if (syncRefreshGen === this.refreshGeneration) {
           this.navigation.set({
             ...this.navigation.get(),
@@ -853,16 +909,36 @@ export class Workspace {
         }
         return
       }
-      if (syncRefreshGen !== this.refreshGeneration) return
-      if (!selected.storedId || this.navigation.get().loading || this.modelSwitch.get().saving) return
+      if (syncRefreshGen !== this.refreshGeneration) {
+        if (wantMaterialsAtStart && selected.storedId && this.session.get().storedId === selected.storedId) {
+          this.materialsRefreshPending = { epoch, storedId: selected.storedId, lightMaterials: effectiveLightMaterials }
+        }
+        return
+      }
+      if (!selected.storedId || this.session.get().storedId !== selected.storedId) return
+      if (this.navigation.get().loading || this.modelSwitch.get().saving) {
+        if (wantMaterialsAtStart) {
+          this.materialsRefreshPending = { epoch, storedId: selected.storedId, lightMaterials: effectiveLightMaterials }
+        }
+        if (restore) this.restorePending = selected.storedId
+        return
+      }
       const after = this.navigation.get().sessions.find(row => row.id === selected.storedId)?.message_count
+      const pendingNow = Boolean(
+        this.materialsRefreshPending
+        && this.materialsRefreshPending.epoch === epoch
+        && this.materialsRefreshPending.storedId === selected.storedId
+      )
+      const wantMaterials = explicitMaterialsForSelected || pendingNow
       const needsRestore = restore || this.restorePending === selected.storedId || this.conversation.get().turn?.state === 'unknown'
-      if (!this.composer.get().busy && (needsRestore || !materials && before !== after && !this.conversation.get().running && !this.conversation.get().asyncPending)) {
-        await this.open(selected.storedId, { background: true })
+      if (!this.composer.get().busy && (needsRestore || !wantMaterials && before !== after && !this.conversation.get().running && !this.conversation.get().asyncPending)) {
+        await this.open(selected.storedId, { background: true, forceMaterials: wantMaterials })
       } else {
-        if ((materials || before !== after) && !this.pendingSessions.has(selected.storedId)) {
+        // 回合完成显式要求刷新资料（materials=true）时，即使首轮新会话仍在 pendingSessions 中也必须立即同步右侧创作资料。
+        if (wantMaterials || (before !== after && !this.pendingSessions.has(selected.storedId))) {
+          if (pendingNow) this.materialsRefreshPending = null
           // 轻量同步仅调用文档库接口，避免不传 prefetchedMessages 触发 16 页历史消息全量翻页。
-          await this.loadMaterials(selected, undefined, lightMaterials ? { documentsOnly: true } : undefined)
+          await this.loadMaterials(selected, undefined, effectiveLightMaterials ? { documentsOnly: true } : undefined)
         }
         if (this.conversation.get().asyncPending) {
           const beforeSubagents = this.conversation.get().entries.filter(row => row.subagent).map(row => row.subagent)
@@ -1061,15 +1137,28 @@ export class Workspace {
     this.draftChanges.set(this.draftChanges.get() + 1)
   }
 
-  async open(storedId: string, { background = false } = {}): Promise<void> {
-    if (this.composer.get().busy) return
-    if (background && this.modelSwitch.get().saving) return
+  async open(storedId: string, { background = false, forceMaterials = false } = {}): Promise<void> {
+    const entryEpoch = this.accountGeneration
+    if (this.composer.get().busy || (background && this.modelSwitch.get().saving)) {
+      if (forceMaterials && this.session.get().storedId === storedId) {
+        this.materialsRefreshPending = { epoch: entryEpoch, storedId, lightMaterials: true }
+      }
+      return
+    }
     const currentSession = this.session.get()
     const isSameStoredSession = Boolean(
       currentSession.storedId
       && (currentSession.storedId === storedId
         || sessionAliasFamily(storedId, this.navigation.get().sessions).has(currentSession.storedId))
     )
+    if (!isSameStoredSession) {
+      if (this.materialsRefreshPending && (this.materialsRefreshPending.epoch !== entryEpoch || this.materialsRefreshPending.storedId !== storedId)) {
+        this.materialsRefreshPending = null
+      }
+      if (this.queuedSync?.materialsTarget && (this.queuedSync.materialsTarget.epoch !== entryEpoch || this.queuedSync.materialsTarget.storedId !== storedId)) {
+        this.queuedSync = { ...this.queuedSync, materials: false, materialsTarget: null }
+      }
+    }
     const keepInput = background && isSameStoredSession
     const preserveLiveRuntime = isSameStoredSession && Boolean(currentSession.runtimeId)
     // 重开当前已有实时运行态的会话时保留已排队正文增量，避免丢失 32ms 批处理窗口内的实时 delta；
@@ -1172,6 +1261,7 @@ export class Workspace {
       // 后台静默重读期间若收到同一运行会话的实时事件，让步并标记待同步，避免旧快照覆盖新进展。
       if (keepInput && liveAdvancedSameRuntime) {
         this.restorePending = storedId
+        if (forceMaterials) this.materialsRefreshPending = { epoch: accountEpoch, storedId, lightMaterials: true }
         return
       }
       this.restorePending = ''
@@ -1216,6 +1306,7 @@ export class Workspace {
       // 绝不用迟到的旧快照回退正文或丢失 seenEvents 去重记录，改为保留领先状态并标记后台同步。
       if (liveAdvancedSameRuntime) {
         this.restorePending = selected.storedId
+        if (forceMaterials) this.materialsRefreshPending = { epoch: accountEpoch, storedId: selected.storedId, lightMaterials: true }
       } else {
         const convUnchanged = Boolean(
           cachedHit
@@ -1283,6 +1374,13 @@ export class Workspace {
           sources: this.sources.get()
         }, profile)
       }
+      const hadPendingMaterials = Boolean(
+        this.materialsRefreshPending
+        && this.materialsRefreshPending.epoch === accountEpoch
+        && (this.materialsRefreshPending.storedId === storedId || this.materialsRefreshPending.storedId === selected.storedId)
+      )
+      const shouldForceMaterials = forceMaterials || hadPendingMaterials
+      if (hadPendingMaterials && !liveAdvancedSameRuntime) this.materialsRefreshPending = null
       if (!this.pendingSessions.has(selected.storedId)) {
         const resumedLatestRowId = extractLatestRowId(result.messages)
         // 仅当本地缓存本身工具回执完整且无省略时才允许走 since_row_id 增量短路，否则全量补拉避免回执与稿件永久缺失。
@@ -1304,6 +1402,9 @@ export class Workspace {
             incrementalSync: canIncrementalSync
           }
         )
+      } else if (shouldForceMaterials) {
+        // 恢复路径与首轮显式刷新重叠时，即便新会话仍在 pendingSessions，恢复完成后仍须用最新会话标识刷新一次轻量资料。
+        void this.loadMaterials(selected, undefined, { documentsOnly: true })
       }
       void this.loadNativeActivity(selected, generation)
     } catch (error) {
@@ -1517,11 +1618,19 @@ export class Workspace {
           }, this.api.profile)
         }
       }
+      this.pendingMaterialsRetry.delete(selected.storedId)
       this.materialError.set('')
     } catch (reason) {
       // 切换会话或卸载主动取消在途资料请求时静默退出，不弹出误报提示。
       if (controller.signal.aborted || isAbortError(reason)) return
-      if (matches()) this.materialError.set('部分历史资料暂未读取，请刷新资料重试。')
+      if (!matches()) return
+      // 首轮新会话已分配 storedId 但服务端尚未完成落库时，/session-documents 可能短暂返回 404：
+      // 仅对仍在 pendingSessions 的当前会话记一次待补读，待列表首次确认该 ID 时静默补读；其余错误照常提示。
+      if (isHttpNotFoundError(reason) && this.pendingSessions.has(selected.storedId)) {
+        this.pendingMaterialsRetry.add(selected.storedId)
+        return
+      }
+      this.materialError.set('部分历史资料暂未读取，请刷新资料重试。')
     } finally {
       if (this.materialAbortController === controller) this.materialAbortController = null
     }
@@ -1628,12 +1737,14 @@ export class Workspace {
     if (this.projects) this.pendingProjects.set(selected.storedId, projectId)
     localStorage.setItem(this.storageKey(), selected.storedId)
     await this.bindSessionProject(selected)
+    this.materialsRefreshPending = null
     if (this.synchronizing) {
       const prev = this.queuedSync
       this.queuedSync = {
         models: Boolean(prev?.models),
         restore: Boolean(prev?.restore),
-        materials: Boolean(prev?.materials),
+        materials: false,
+        materialsTarget: null,
         firstPageOnly: prev ? prev.firstPageOnly : true,
         lightMaterials: prev ? prev.lightMaterials : true,
         refreshProjects: Boolean(prev?.refreshProjects)
@@ -1829,10 +1940,15 @@ export class Workspace {
     this.conversation.set(next)
     if (event.type === 'request.cancel') this.requests.set(this.requests.get().filter(request => request.id !== event.payload.id))
     if (['message.complete', 'session.title', 'background.complete', 'subagent.complete'].includes(event.type)) {
-      const isCurrent = event.session_id === this.session.get().runtimeId
+      const currentSession = this.session.get()
+      const isCurrent = event.session_id === currentSession.runtimeId
+      const wantMaterials = isCurrent && event.type !== 'session.title'
       // 回合完成仅做轻量更新：刷会话列表第 1 页 + 直接同步文档库，不再全量重拉最多 16 页历史消息。
       void this.synchronize({
-        materials: isCurrent && event.type !== 'session.title',
+        materials: wantMaterials,
+        materialsTarget: wantMaterials && currentSession.storedId
+          ? { epoch: this.accountGeneration, storedId: currentSession.storedId }
+          : null,
         lightMaterials: true,
         firstPageOnly: true,
         refreshProjects: false
